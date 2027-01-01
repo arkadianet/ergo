@@ -327,6 +327,13 @@ fn classify_storage_error(error: &redb::StorageError) -> Option<StorageFailure<'
 }
 
 fn classify_storage_failure<'a>(error: &'a (dyn Error + 'static)) -> Option<StorageFailure<'a>> {
+    use crate::store::StateError;
+    if matches!(
+        error.downcast_ref::<StateError>(),
+        Some(StateError::TreeFilesStopped { .. } | StateError::BlockFilesStopped(_))
+    ) {
+        return Some(StorageFailure::PreviousIo);
+    }
     if let Some(error) = error.downcast_ref::<io::Error>() {
         return Some(classify_io(error));
     }

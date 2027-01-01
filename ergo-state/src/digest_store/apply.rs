@@ -306,6 +306,7 @@ impl crate::backend::HeaderSectionStore for DigestStateStore {
             },
         )?;
         self.chain_state = cs_after;
+        self.block_files.discard_headers(&invalidated);
         Ok(invalidated)
     }
     fn best_valid_header(&self) -> Result<Option<crate::BestHeader>, StateError> {
@@ -342,7 +343,9 @@ impl crate::backend::HeaderSectionStore for DigestStateStore {
         crate::reader::ChainStoreReader::new(self.db.clone())
     }
     fn shutdown_cleanly(&mut self) -> Result<(), StateError> {
-        // No persist pipeline to drain.
+        // Even without a persist worker, light section writes can
+        // still be unsynced. Surface a failed barrier to the caller.
+        crate::begin_write_qr(&self.db)?.commit()?;
         Ok(())
     }
 }

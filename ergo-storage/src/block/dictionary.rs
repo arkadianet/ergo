@@ -13,6 +13,7 @@ pub const MAX_DICTIONARY: usize = 128 * 1024;
 pub struct Dictionary {
     bytes: Box<[u8]>,
     hash: [u8; 32],
+    pub(super) zstd_id: u32,
     pub(super) compress: EncoderDictionary<'static>,
     pub(super) decompress: DecoderDictionary<'static>,
 }
@@ -23,6 +24,7 @@ impl Dictionary {
         check_length(bytes.len())?;
         Ok(Self {
             hash: hash(&bytes),
+            zstd_id: zstd::zstd_safe::get_dict_id_from_dict(&bytes).map_or(0, |id| id.get()),
             compress: EncoderDictionary::try_copy(&bytes, 3)?,
             decompress: DecoderDictionary::try_copy(&bytes)?,
             bytes,

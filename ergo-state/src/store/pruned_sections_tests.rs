@@ -170,3 +170,34 @@ fn a_pruned_store_opens_again_without_the_first_blocks_of_past_epochs() {
     assert_eq!(store.chain_state().best_full_block_height, 14);
     assert_eq!(store.active_params().epoch_start_height, 12);
 }
+
+#[test]
+fn a_prune_between_delivery_and_side_assembly_retires_the_section() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_with_leftovers(&dir.path().join("state.redb"), []);
+    let (ids, header, _) = header_at(12);
+    let id = ids[0];
+    let tx = crate::begin_write_qr(&store.db).unwrap();
+    tx.open_table(crate::store::SECTION_HEIGHT_INDEX)
+        .unwrap()
+        .insert(id.as_slice(), 12)
+        .unwrap();
+    tx.commit().unwrap();
+    assert!(store
+        .receive_block_section(id, header.to_vec(), 102)
+        .unwrap()
+        .is_empty());
+    assert!(store.get_block_section(&id).unwrap().is_some());
+    let tx = crate::begin_write_qr(&store.db).unwrap();
+    tx.open_table(STATE_META)
+        .unwrap()
+        .insert(
+            MINIMAL_FULL_BLOCK_HEIGHT_KEY,
+            13u32.to_le_bytes().as_slice(),
+        )
+        .unwrap();
+    tx.commit().unwrap();
+    store.preserve_side_block(&header).unwrap();
+    assert_eq!(store.get_block_section(&id).unwrap(), None);
+    assert!(!store.reader_handle().block_sections_exist(&[id]).unwrap());
+}

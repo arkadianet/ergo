@@ -98,15 +98,19 @@ pub(crate) fn tree_files_of(db: &Database) -> Option<Arc<TreeFiles>> {
 /// Why `db` refuses every write, if it does. redb keeps refusing them after an
 /// I/O error until the database is opened again. Another transaction in
 /// progress is no failure and is not waited for. Nothing is written.
-pub(crate) fn write_refusal(db: &Database) -> Option<redb::TransactionError> {
+pub(crate) fn write_refusal(db: &Database) -> Option<String> {
     match db.try_begin_write() {
         Ok(txn) => {
-            // An error here is found by the next call.
+            // Keep the same writer order as a real commit. Even a light
+            // write would be refused after an earlier file sync failed.
+            let rejected = crate::block_files::of(db)
+                .and_then(|f| f.ensure_writable().err())
+                .or_else(|| tree_files_of(db).and_then(|f| f.ensure_writable().err()));
             let _ = txn.abort();
-            None
+            rejected.map(|e| e.to_string())
         }
         Err(redb::TransactionError::WouldBlock) => None,
-        Err(error) => Some(error),
+        Err(error) => Some(error.to_string()),
     }
 }
 

@@ -205,6 +205,7 @@ fn failed_sync_stops_every_writer_and_recovery_clears_only_owned_orphans() -> Re
     assert!(crate::begin_write_qr(&db).is_err());
     assert!(crate::redb_util::begin_write_light(&db).is_err());
     assert!(files.sync().is_err());
+    assert!(crate::redb_util::write_refusal(&db).is_some());
     let orphan = files.dir.join(Stream::Body.name(1));
     assert!(orphan.exists());
     let other = files.dir.join("notes.blk");

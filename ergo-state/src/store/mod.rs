@@ -3103,6 +3103,7 @@ impl StateStore {
         self.chain_state.best_header_id = cs_after.best_header_id;
         self.chain_state.best_header_height = cs_after.best_header_height;
         self.chain_state.best_header_score = cs_after.best_header_score;
+        self.block_files.discard_headers(&invalidated);
         Ok(invalidated)
     }
 

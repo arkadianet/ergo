@@ -80,7 +80,7 @@ impl StateStore {
             bytes: bytes.into_boxed_slice(),
         };
         self.block_files
-            .stage(delivery, || self.flush_persist_pipeline())
+            .stage(delivery, self.height(), || self.flush_persist_pipeline())
     }
 
     /// Preserve all the sections together under their IDs. They can
@@ -92,13 +92,21 @@ impl StateStore {
             return Ok(());
         }
         let tx = crate::redb_util::begin_write_light(&self.db)?;
-        let batch = sections::publish(
+        let batch = match sections::publish(
             &tx,
             Some(&self.block_files),
             downloads.iter().map(|d| d.input()),
             false,
             false,
-        )?;
+        ) {
+            Err(StateError::PrunedSection { .. }) => {
+                // Pruning advanced while this assembly was queued.
+                // Nothing at this height is eligible for redelivery.
+                self.block_files.published(&downloads);
+                return Ok(());
+            }
+            result => result?,
+        };
         tx.commit()?;
         if let Some(batch) = batch {
             batch.committed();

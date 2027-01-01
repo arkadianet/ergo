@@ -513,9 +513,8 @@ impl StateBackendKind {
     /// write. That finds a failure nobody reported, for a few microseconds of
     /// work; meant to be asked about once a second.
     pub fn probe_storage(&self) -> Option<String> {
-        self.storage_failure().or_else(|| {
-            crate::redb_util::write_refusal(&self.db_arc()).map(|error| error.to_string())
-        })
+        self.storage_failure()
+            .or_else(|| crate::redb_util::write_refusal(&self.db_arc()))
     }
 
     /// The 33-byte authenticated state-root digest at the node's CURRENT tip,

@@ -64,7 +64,7 @@ impl Waiting {
         Some(d)
     }
 
-    fn add(&mut self, d: Download, limit: usize) -> Vec<(u8, Id)> {
+    fn add(&mut self, d: Download, limit: usize, tip: u32) -> Vec<(u8, Id)> {
         let mut dropped = Vec::new();
         if self.by_id.contains_key(&d.id) {
             return dropped;
@@ -72,6 +72,8 @@ impl Waiting {
         if d.charge() > limit || self.by_header.contains_key(&(d.header, d.kind)) {
             return vec![(d.kind, d.id)];
         }
+        let incoming = d.id;
+        let next = (tip.checked_add(1) == Some(d.height) && !d.side).then_some(d.header);
         self.used += d.charge();
         self.by_header.insert((d.header, d.kind), d.id);
         self.priority.insert(d.priority());
@@ -79,13 +81,24 @@ impl Waiting {
         while self.used > limit {
             // Never discard a pinned block. The newly inserted item is
             // always eligible, even if every previous block is pinned.
-            let (_, _, id) = self
+            // Retire obsolete partial branches before future blocks.
+            // For equal heights a fork could have changed the best
+            // header since admission. Protect the next selected header
+            // as a unit, including the section just received.
+            let eligible = |id: &Id| {
+                let item = &self.by_id[id];
+                Arc::strong_count(item) == 1 && Some(item.header) != next
+            };
+            let id = self
                 .priority
-                .iter()
-                .rev()
+                .range(..=(tip, true, [u8::MAX; 32]))
+                .chain(self.priority.iter().rev())
+                .map(|(_, _, id)| id)
+                .find(|&id| eligible(id))
                 .copied()
-                .find(|(_, _, id)| Arc::strong_count(&self.by_id[id]) == 1)
-                .expect("an unpinned delivery");
+                // Only possible for an oversized block. The caller
+                // must still be told to request this delivery again.
+                .unwrap_or(incoming);
             let removed = self.take(&id).expect("indexed delivery");
             dropped.push((removed.kind, id));
         }
@@ -103,6 +116,7 @@ impl BlockFiles {
     pub(crate) fn stage(
         &self,
         d: Download,
+        tip: u32,
         drain: impl FnOnce() -> Result<()>,
     ) -> Result<Vec<(u8, Id)>> {
         self.ensure_writable()?;
@@ -114,7 +128,7 @@ impl BlockFiles {
             drain()?;
             w = self.waiting();
         }
-        Ok(w.add(d, LIMIT))
+        Ok(w.add(d, LIMIT, tip))
     }
 
     pub(crate) fn missing_downloads(&self, ids: &[Id]) -> Vec<Id> {
@@ -139,6 +153,20 @@ impl BlockFiles {
 
     pub(crate) fn discard(&self, id: &Id) -> bool {
         self.waiting().take(id).is_some()
+    }
+
+    pub(crate) fn discard_headers(&self, headers: &[Id]) {
+        let mut w = self.waiting();
+        for header in headers {
+            let ids: Vec<_> = w
+                .by_header
+                .range((*header, 0)..=(*header, u8::MAX))
+                .map(|(_, id)| *id)
+                .collect();
+            for id in ids {
+                w.take(&id);
+            }
+        }
     }
 
     pub(crate) fn published(&self, downloads: &Downloads) {
@@ -195,20 +223,41 @@ mod tests {
         let mut w = Waiting::default();
         let limit = 3 * part(1, false).charge();
         for n in [17, 21, 9] {
-            assert!(w.add(part(n, false), limit).is_empty());
+            assert!(w.add(part(n, false), limit, 0).is_empty());
         }
         let pinned = w.by_id[&[21; 32]].clone();
-        assert_eq!(w.add(part(1, false), limit), [(102, [17; 32])]);
-        assert_eq!(w.add(part(40, false), limit), [(102, [40; 32])]);
+        assert_eq!(w.add(part(1, false), limit, 0), [(102, [17; 32])]);
+        assert_eq!(w.add(part(40, false), limit, 0), [(102, [40; 32])]);
         assert_eq!(w.used, limit);
         drop(pinned);
-        assert_eq!(w.add(part(2, false), limit), [(102, [21; 32])]);
+        assert_eq!(w.add(part(2, false), limit, 0), [(102, [21; 32])]);
         let mut next = part(3, false);
         next.bytes = vec![0; 800].into();
-        assert_eq!(w.add(next, limit), [(102, [9; 32]), (102, [3; 32])]);
+        assert_eq!(w.add(next, limit, 0), [(102, [9; 32]), (102, [3; 32])]);
         assert_eq!(w.by_id.len(), 2);
         assert_eq!(w.by_header.len(), 2);
         assert_eq!(w.priority.len(), 2);
         assert!(w.used <= limit);
+    }
+
+    #[test]
+    fn old_heights_cannot_crowd_out_the_next_block() {
+        let mut w = Waiting::default();
+        let limit = part(1, false).charge() * 8;
+        for h in 1..=8 {
+            assert!(w.add(part(h, false), limit, 0).is_empty());
+        }
+        assert_eq!(w.add(part(11, false), limit, 10), [(102, [1; 32])]);
+        assert!(w.by_id.contains_key(&[11; 32]));
+        // Start a fork at the same height. An older delivery may
+        // still have been marked as canonical when it arrived.
+        let mut replacement = part(200, false);
+        replacement.height = 11;
+        for h in 2..=8 {
+            w.take(&[h; 32]);
+        }
+        let one = part(1, false).charge();
+        assert_eq!(w.add(replacement, one, 10), [(102, [11; 32])]);
+        assert!(w.by_id.contains_key(&[200; 32]));
     }
 }

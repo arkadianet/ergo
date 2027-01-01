@@ -280,13 +280,17 @@ impl Frame {
 /// One decompression context per reader, borrowing the store dictionary.
 pub struct Decoder<'a> {
     zstd: Decompressor<'a>,
+    dictionary_id: u32,
 }
 
 impl<'a> Decoder<'a> {
     pub fn new(dictionary: &'a Dictionary) -> Result<Self> {
         let mut zstd = Decompressor::with_prepared_dictionary(&dictionary.decompress)?;
         zstd.window_log_max(20)?;
-        Ok(Self { zstd })
+        Ok(Self {
+            zstd,
+            dictionary_id: dictionary.zstd_id,
+        })
     }
 
     /// Decode exactly one frame. For read-back, backup and repair, also
@@ -328,6 +332,7 @@ impl<'a> Decoder<'a> {
             return Err(invalid("invalid Zstd header"));
         };
         if h.frameType != FrameType::ZSTD_frame
+            || (h.dictID != 0 && h.dictID != self.dictionary_id)
             || h.windowSize > MAX_RAW as u64
             || (h.frameContentSize != zstd_safe::CONTENTSIZE_UNKNOWN
                 && h.frameContentSize != length as u64)

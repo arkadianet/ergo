@@ -278,6 +278,23 @@ fn tree_sync_errors_wrapped_for_redb_keep_the_cause_and_poisoned_state() {
 }
 
 #[test]
+fn stopped_file_writers_are_previous_io_even_without_a_redb_wrapper() {
+    for stopped in [
+        StateError::TreeFilesStopped {
+            reason: "sync".into(),
+        },
+        StateError::BlockFilesStopped("sync".into()),
+    ] {
+        let reporter = StorageFailureReporter::new(Duration::from_secs(30));
+        reporter.record_at(&context("stopped"), &stopped, UNIX_EPOCH);
+        let health = reporter.health_snapshot();
+        assert_eq!(health.health, StorageHealth::Poisoned);
+        assert_eq!(health.previous_io_failures_total, 1);
+        assert_eq!(health.io_failures_total, 0);
+    }
+}
+
+#[test]
 fn diagnostics_nested_previous_io_classifies_poisoned_handle() {
     let diagnostics = ErrorDiagnostics::from_error(&previous_io_incident());
 
