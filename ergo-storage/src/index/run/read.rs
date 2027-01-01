@@ -40,21 +40,46 @@ impl Value {
     }
 }
 
-struct Leaf {
-    first: Vec<u8>,
-    last: Vec<u8>,
+// A separator or reconstructed key never outlives a lookup or cursor.
+// Its encoded length is already bounded by MAX_KEY.
+struct Key {
+    bytes: [u8; MAX_KEY],
+    len: usize,
+}
+
+impl Key {
+    fn empty() -> Self {
+        Self {
+            bytes: [0; MAX_KEY],
+            len: 0,
+        }
+    }
+
+    fn replace_suffix(&mut self, prefix: usize, suffix: &[u8]) {
+        self.len = prefix + suffix.len();
+        self.bytes[prefix..self.len].copy_from_slice(suffix);
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+struct Leaf<'a> {
+    first: &'a [u8],
+    last: Key,
     count: u64,
     next: u32,
 }
 
 /// Reconstruct keys in one bounded scratch buffer. Never trust a recorded
 /// length to skip to an unrelated page, even for a value not requested.
-fn leaf(
-    page: &Page,
+fn leaf<'a>(
+    page: &'a Page,
     index: u32,
     pages: u32,
     mut visit: impl FnMut(&[u8], Value) -> Result<()>,
-) -> Result<Leaf> {
+) -> Result<Leaf<'a>> {
     let bytes = page.expect(LEAF)?;
     let mut c = Cursor::new(bytes);
     let count = u64::from(c.u16()?);
@@ -62,18 +87,18 @@ fn leaf(
         return Err(invalid("invalid leaf entry count"));
     }
     let mut next = index + 1;
-    let mut first = Vec::new();
-    let mut key = Vec::with_capacity(MAX_KEY);
+    let mut first = &[][..];
+    let mut key = Key::empty();
     for i in 0..count {
-        let prefix = c.size(key.len())?;
+        let prefix = c.size(key.len)?;
         let suffix = c.blob(MAX_KEY - prefix)?;
-        if suffix.is_empty() || (prefix < key.len() && suffix[0] <= key[prefix]) {
+        if suffix.is_empty() || (prefix < key.len && suffix[0] <= key.bytes[prefix]) {
             return Err(invalid("unordered or noncanonical leaf key"));
         }
-        key.truncate(prefix);
-        key.extend_from_slice(suffix);
+        key.replace_suffix(prefix, suffix);
         if i == 0 {
-            first.extend_from_slice(&key);
+            // The first prefix can only be zero.
+            first = suffix;
         }
         let code = c.size(MAX_VALUE + 1)?;
         let value = if code == 0 {
@@ -92,7 +117,7 @@ fn leaf(
             next += n;
             Value::Large { first, len }
         };
-        visit(&key, value)?;
+        visit(key.as_slice(), value)?;
     }
     c.end()?;
     Ok(Leaf {
@@ -112,14 +137,14 @@ enum Target<'a> {
 struct Found {
     page: Page,
     index: u32,
-    first: Option<Vec<u8>>,
+    first: Key,
     count: u64,
     before: u64,
 }
 
 impl Found {
-    fn check(&self, l: &Leaf) -> Result<()> {
-        if l.count != self.count || self.first.as_ref().is_some_and(|f| *f != l.first) {
+    fn check(&self, l: &Leaf<'_>) -> Result<()> {
+        if l.count != self.count || (self.first.len != 0 && self.first.as_slice() != l.first) {
             return Err(invalid("leaf disagrees with its branch"));
         }
         Ok(())
@@ -165,7 +190,7 @@ impl Run {
         let mut found = Found {
             page: self.data.read(h.root)?,
             index: h.root,
-            first: None,
+            first: Key::empty(),
             count: h.records,
             before: 0,
         };
@@ -191,15 +216,18 @@ impl Run {
                     || index <= prev_page
                     || index >= found.index
                     || count == 0
-                    || (i == 0 && found.first.as_ref().is_some_and(|k| k != key))
+                    || (i == 0 && found.first.len != 0 && found.first.as_slice() != key)
                 {
                     return Err(invalid("invalid index branch entry"));
                 }
+                // Keys and child ranks increase strictly. After crossing
+                // the target, keep validating without comparing it again.
                 if i == 0
-                    || match target {
-                        Target::Key(k) => key <= k,
-                        Target::Rank(r) => at <= r,
-                    }
+                    || (right.is_none()
+                        && match target {
+                            Target::Key(k) => key <= k,
+                            Target::Rank(r) => at <= r,
+                        })
                 {
                     chosen = Some((key, index, count, at));
                 } else if right.is_none() {
@@ -219,13 +247,11 @@ impl Run {
                 fence(key);
             }
             let (key, index, count, before) = chosen.expect("nonempty branch");
-            found = Found {
-                page: self.data.read(index)?,
-                index,
-                first: Some(key.to_vec()),
-                count,
-                before,
-            };
+            found.first.replace_suffix(0, key);
+            self.data.reload(index, &mut found.page)?;
+            found.index = index;
+            found.count = count;
+            found.before = before;
         }
         Err(invalid("index branch depth limit exceeded"))
     }
@@ -236,18 +262,25 @@ impl Run {
         };
         let mut rank = found.before;
         let mut matched = None;
+        let mut passed = false;
         let l = leaf(&found.page, found.index, self.pages(), |key, value| {
+            if passed {
+                return Ok(());
+            }
             let order = match target {
                 Target::Key(k) => key.cmp(k),
                 Target::Rank(r) => rank.cmp(&r),
             };
             if order.is_lt() {
                 rank += 1;
-            } else if order.is_eq() && matched.is_none() && load {
-                matched = Some(Record {
-                    key: key.to_vec(),
-                    value: value.load(&self.data, &found.page)?,
-                });
+            } else {
+                passed = true;
+                if order.is_eq() && load {
+                    matched = Some(Record {
+                        key: key.to_vec(),
+                        value: value.load(&self.data, &found.page)?,
+                    });
+                }
             }
             Ok(())
         })?;
@@ -335,7 +368,7 @@ impl Run {
             queue: VecDeque::new(),
             next: 0,
             remaining: 0,
-            last: vec![],
+            last: Key::empty(),
         };
         if let Some(found) = self.descend(Target::Key(key))? {
             let mut remaining = self.header().records - found.before;
@@ -366,16 +399,16 @@ impl Run {
         let mut count = 0;
         let mut index = 1;
         let mut children = Vec::new();
-        let mut previous = Vec::new();
+        let mut previous = Key::empty();
         let mut used = 0;
         while count < self.header().records {
             let page = self.data.read(index)?;
             let mut first = true;
             let l = leaf(&page, index, self.pages(), |key, value| {
                 if first
-                    && !previous.is_empty()
+                    && previous.len != 0
                     && (key <= previous.as_slice()
-                        || used + leaf_cost(&previous, key, value.code()) <= PAYLOAD)
+                        || used + leaf_cost(previous.as_slice(), key, value.code()) <= PAYLOAD)
                 {
                     return Err(invalid("unordered or prematurely split index leaf"));
                 }
@@ -386,7 +419,7 @@ impl Run {
                 })
             })?;
             children.push(Child {
-                key: l.first,
+                key: l.first.to_vec(),
                 page: index,
                 count: l.count,
             });
@@ -418,7 +451,7 @@ pub struct Records<'a> {
     queue: VecDeque<(Vec<u8>, Value)>,
     next: u32,
     remaining: u64,
-    last: Vec<u8>,
+    last: Key,
 }
 
 impl Records<'_> {
@@ -429,7 +462,7 @@ impl Records<'_> {
                 self.queue.push_back((k.to_vec(), v));
                 Ok(())
             })?;
-            if l.first <= self.last || l.count > self.remaining {
+            if l.first <= self.last.as_slice() || l.count > self.remaining {
                 return Err(invalid("invalid leaf sequence"));
             }
             self.next = l.next;

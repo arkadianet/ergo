@@ -37,9 +37,19 @@ pub(super) struct Page {
 
 impl Page {
     fn read(file: &File, index: u32) -> Result<Self> {
-        let mut bytes = [0; PAGE];
-        fs::read_exact_at(file, &mut bytes, u64::from(index) * PAGE as u64)?;
-        let mut c = Cursor::new(&bytes);
+        let mut page = Self {
+            kind: HEADER,
+            bytes: [0; PAGE],
+            n: 0,
+        };
+        page.load(file, index)?;
+        Ok(page)
+    }
+
+    fn load(&mut self, file: &File, index: u32) -> Result<()> {
+        fs::read_exact_at(file, &mut self.bytes, u64::from(index) * PAGE as u64)?;
+        let bytes = &self.bytes;
+        let mut c = Cursor::new(bytes);
         c.expect(b"EIP1")?;
         c.expect(&index.to_le_bytes())?;
         let kind = c.u8()?;
@@ -53,7 +63,9 @@ impl Page {
         {
             return Err(invalid("corrupt index page"));
         }
-        Ok(Self { kind, bytes, n })
+        self.kind = kind;
+        self.n = n;
+        Ok(())
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -188,10 +200,21 @@ impl Reader {
     }
 
     pub(super) fn read(&self, index: u32) -> Result<Page> {
+        self.check_index(index)?;
+        Page::read(&self.file, index)
+    }
+
+    /// Reuse one buffer while descending a run. Discard it on any error.
+    pub(super) fn reload(&self, index: u32, page: &mut Page) -> Result<()> {
+        self.check_index(index)?;
+        page.load(&self.file, index)
+    }
+
+    fn check_index(&self, index: u32) -> Result<()> {
         if index >= self.descriptor.seal.pages() {
             return Err(invalid("index page beyond data"));
         }
-        Page::read(&self.file, index)
+        Ok(())
     }
 }
 

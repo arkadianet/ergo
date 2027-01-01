@@ -203,6 +203,26 @@ fn multilevel_ranks_and_boundaries_match_an_ordered_map() -> Result<()> {
 }
 
 #[test]
+fn a_match_does_not_hide_a_bad_suffix_in_the_same_leaf() -> Result<()> {
+    let first = example(SIMPLE, 2, 1)?.at(0)?.unwrap();
+    let mut bytes = SIMPLE.to_vec();
+    // This example starts with a ten-byte key and an empty value. Give
+    // the second key a prefix longer than the entire first key.
+    let second = PAGE + 12 + 2 + 2 + first.key.len() + 1;
+    assert_eq!(bytes[second], 1);
+    bytes[second] = (first.key.len() + 1) as u8;
+    let end = 2 * PAGE - 4;
+    let crc = crc32fast::hash(&bytes[PAGE..end]);
+    bytes[end..end + 4].copy_from_slice(&crc.to_le_bytes());
+    let run = example(&bytes, 2, 1)?;
+    assert!(run.get(&first.key).is_err());
+    assert!(run.at(0).is_err());
+    assert!(run.before(&[]).is_err());
+    assert!(run.bounds(&[], &[]).is_err());
+    Ok(())
+}
+
+#[test]
 fn invalid_tree_structure_is_rejected_even_with_fresh_checksums() -> Result<()> {
     // These offsets cover a removed key, shared prefix, overflow chain,
     // child references, subtree counts, and root separator.
