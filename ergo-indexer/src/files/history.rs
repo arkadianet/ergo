@@ -137,7 +137,7 @@ impl View {
     /// the run that created the box so a historical spend usually needs
     /// one seek and no walk through the unsealed layers.
     pub(super) fn spent(&self, number: u64) -> Result<Option<(u64, u16)>> {
-        let key = rows::list(rows::SPENT, &[], number);
+        let key = spend_key(number);
         for run in &self.prefix().runs {
             if number >= run.header().span.next_box()? {
                 continue;
@@ -147,8 +147,71 @@ impl View {
                 return spend(&value).map(Some);
             }
         }
+        self.tail_spend(number, &key)
+    }
+
+    /// Resolve neighbouring box numbers together. A payout can have
+    /// thousands of outputs. Keep only a small window of spend keys
+    /// and deliver matches in caller order, including repeated numbers.
+    pub(super) fn visit_spends(
+        &self,
+        numbers: &[u64],
+        mut visit: impl FnMut(usize, u64, u16) -> Result<()>,
+    ) -> Result<()> {
+        const BATCH: usize = 128;
+        let mut pending = Vec::new();
+        let mut base = 0;
+        for neighbours in numbers.chunk_by(|a, b| a.abs_diff(*b) <= 1) {
+            for group in neighbours.chunks(BATCH) {
+                if let &[number] = group {
+                    if let Some((tx, ordinal)) = self.spent(number)? {
+                        visit(base, tx, ordinal)?;
+                    }
+                    base += 1;
+                    continue;
+                }
+                pending.clear();
+                for (slot, &number) in group.iter().enumerate() {
+                    pending.push(SpendKey {
+                        key: spend_key(number),
+                        slot,
+                    });
+                }
+                pending.sort_unstable_by_key(|p| p.key);
+                let mut hits = [None; BATCH];
+                for run in &self.prefix().runs {
+                    let next = run.header().span.next_box()?;
+                    let n = pending.partition_point(|p| group[p.slot] < next);
+                    if n == 0 {
+                        continue;
+                    }
+                    run.visit_sorted(&pending[..n], |p, value| {
+                        let value = value.ok_or_else(|| invalid("removal in history"))?;
+                        hits[p.slot] = Some(spend(value)?);
+                        Ok(())
+                    })?;
+                    pending.retain(|p| hits[p.slot].is_none());
+                    if pending.is_empty() {
+                        break;
+                    }
+                }
+                for p in &pending {
+                    hits[p.slot] = self.tail_spend(group[p.slot], &p.key)?;
+                }
+                for (slot, hit) in hits[..group.len()].iter().enumerate() {
+                    if let Some((tx, ordinal)) = *hit {
+                        visit(base + slot, tx, ordinal)?;
+                    }
+                }
+                base += group.len();
+            }
+        }
+        Ok(())
+    }
+
+    fn tail_spend(&self, number: u64, key: &[u8]) -> Result<Option<(u64, u16)>> {
         if let Some(spill) = self.spill.as_ref().filter(|s| number < s.tip().next_box) {
-            if let Some(row) = spill.latest(&key)? {
+            if let Some(row) = spill.latest(key)? {
                 let value = row.ok_or_else(|| invalid("removal in private history"))?;
                 return spend(&value).map(Some);
             }
@@ -156,12 +219,29 @@ impl View {
         let layers = self.layers();
         let start = layers.partition_point(|layer| layer.tip.next_box <= number);
         for layer in &layers[start..] {
-            if let Some(value) = layer.history.get(&key) {
+            if let Some(value) = layer.history.get(key) {
                 return spend(value).map(Some);
             }
         }
         Ok(None)
     }
+}
+
+struct SpendKey {
+    key: [u8; 9],
+    slot: usize,
+}
+
+impl AsRef<[u8]> for SpendKey {
+    fn as_ref(&self) -> &[u8] {
+        &self.key
+    }
+}
+
+fn spend_key(number: u64) -> [u8; 9] {
+    let mut key = [rows::SPENT; 9];
+    key[1..].copy_from_slice(&number.to_be_bytes());
+    key
 }
 
 fn spend(value: &[u8]) -> Result<(u64, u16)> {

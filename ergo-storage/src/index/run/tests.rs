@@ -41,6 +41,30 @@ fn independent_examples_match_every_byte_and_every_lookup() -> Result<()> {
             Ok(())
         })?;
         assert_eq!(run.records_from(&[])?.collect::<Result<Vec<_>>>()?, all);
+        let mut keys = vec![vec![], vec![0xff]];
+        for row in &all {
+            keys.push(row.key.clone());
+            keys.push(row.key.clone());
+            let mut after = row.key.clone();
+            after.push(0);
+            keys.push(after);
+        }
+        keys.sort_unstable();
+        let mut rows = vec![];
+        run.visit_sorted(&keys, |k, v| {
+            rows.push(Record {
+                key: k.clone(),
+                value: v.map(<[u8]>::to_vec),
+            });
+            Ok(())
+        })?;
+        let expected = keys
+            .iter()
+            .filter_map(|k| all.iter().find(|r| &r.key == k).cloned())
+            .collect::<Vec<_>>();
+        assert_eq!(rows, expected);
+        keys.reverse();
+        assert!(run.visit_sorted(&keys, |_, _| Ok(())).is_err());
         let n = all.len() as u64;
         for range in [0..n, 0..0, n..n, n / 3..n - n / 4, 1..n] {
             let mut expected = all[range.start as usize..range.end as usize].to_vec();
@@ -103,6 +127,7 @@ fn empty_present_and_removed_are_distinct() -> Result<()> {
     run.inspect(|_| unreachable!())?;
     assert_eq!(run.before(&[1])?, 0);
     assert_eq!(run.bounds(&[], &[0xff])?, 0..0);
+    run.visit_sorted(&[[1]], |_, _| unreachable!())?;
     assert!(run.at(0)?.is_none());
     assert!(run.get(&[1])?.is_none());
     assert!(run.records_from(&[])?.next().is_none());
@@ -153,6 +178,14 @@ fn multilevel_ranks_and_boundaries_match_an_ordered_map() -> Result<()> {
     assert!(expected.next().is_none());
     assert_eq!(run.records_from(&[])?.count(), map.len());
     assert_eq!(run.bounds(&[], &[0xff])?, 0..map.len() as u64);
+    let keys = map.keys().collect::<Vec<_>>();
+    let mut expected = map.iter();
+    run.visit_sorted(&keys, |key, value| {
+        let (k, v) = expected.next().unwrap();
+        assert_eq!((*key, value), (k, v.as_deref()));
+        Ok(())
+    })?;
+    assert!(expected.next().is_none());
     assert_eq!(run.bounds(&[], &[])?, 0..0);
     assert_eq!(run.bounds(&[0xfe], &[0xff])?, 6000..6000);
     assert!(run.bounds(&[2], &[1]).is_err());
@@ -216,6 +249,7 @@ fn a_match_does_not_hide_a_bad_suffix_in_the_same_leaf() -> Result<()> {
     bytes[end..end + 4].copy_from_slice(&crc.to_le_bytes());
     let run = example(&bytes, 2, 1)?;
     assert!(run.get(&first.key).is_err());
+    assert!(run.visit_sorted(&[first.key], |_, _| Ok(())).is_err());
     assert!(run.at(0).is_err());
     assert!(run.before(&[]).is_err());
     assert!(run.bounds(&[], &[]).is_err());

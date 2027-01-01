@@ -143,6 +143,8 @@ fn deep_pages_and_live_removals_agree_across_a_merge_and_a_rollback() -> Result<
             assert_eq!(two.spent(0)?, Some((1, 0)));
             assert!(two.spent(u64::from(GROUP - 1)).is_err());
             assert_eq!(two.spent(u64::from(end - 1))?, None);
+            check_spend_page(&two, &[0, 1, 0, u64::from(end - 1), u64::from(end - 1)])?;
+            assert!(two.visit_spends(&[510, 511], |_, _, _| Ok(())).is_err());
             Ok(())
         })?;
     }
@@ -153,6 +155,10 @@ fn deep_pages_and_live_removals_agree_across_a_merge_and_a_rollback() -> Result<
     index.collect()?;
     for view in [&ram, &two, &merged] {
         check_lists(view, end)?;
+        let mut page: Vec<_> = (370..=580).rev().collect();
+        page.extend([0, 1, 0, 1, 511, 512, 512, 511, 1023, 1024]);
+        page.extend(1025..u64::from(end));
+        check_spend_page(view, &page)?;
         let mut lookup = view.lookup();
         for number in [0, 510, 511, 512, 1023, 1024, u64::from(end) - 1] {
             let tx = lookup.transaction(number)?.unwrap();
@@ -176,6 +182,23 @@ fn deep_pages_and_live_removals_agree_across_a_merge_and_a_rollback() -> Result<
         assert!(lookup.transaction(u64::MAX)?.is_none());
     }
     check_lists(&index.view(), end - 1)?;
+    check_spend_page(&index.view(), &[u64::from(end - 3), u64::from(end - 2)])?;
+    Ok(())
+}
+
+fn check_spend_page(view: &View, numbers: &[u64]) -> Result<()> {
+    let mut got = vec![];
+    view.visit_spends(numbers, |slot, tx, ordinal| {
+        got.push((slot, tx, ordinal));
+        Ok(())
+    })?;
+    let mut expected = vec![];
+    for (slot, &number) in numbers.iter().enumerate() {
+        if let Some((tx, ordinal)) = view.spent(number)? {
+            expected.push((slot, tx, ordinal));
+        }
+    }
+    assert_eq!(got, expected);
     Ok(())
 }
 

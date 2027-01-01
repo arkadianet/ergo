@@ -229,9 +229,18 @@ impl Lookup<'_> {
     /// A spending row must point back to exactly this box number. The
     /// caller also checks the full box ID in the input before using a proof.
     pub fn spending_input(&mut self, number: u64) -> Result<Option<InputLocation>> {
-        let Some((transaction, ordinal)) = self.view.spent(number)? else {
-            return Ok(None);
-        };
+        self.view
+            .spent(number)?
+            .map(|(tx, ordinal)| self.input_at(number, tx, ordinal))
+            .transpose()
+    }
+
+    pub(super) fn input_at(
+        &mut self,
+        number: u64,
+        transaction: u64,
+        ordinal: u16,
+    ) -> Result<InputLocation> {
         let at = self
             .numbered(transaction, false)?
             .ok_or_else(|| invalid("unknown spending transaction"))?;
@@ -248,13 +257,13 @@ impl Lookup<'_> {
             .positions(bytes.start)?
             .map(|p| p.input(usize::from(ordinal)))
             .transpose()?;
-        Ok(Some(InputLocation {
+        Ok(InputLocation {
             body: at.hint,
             ordinal,
             transaction,
             id: tx.id,
             direct,
-        }))
+        })
     }
 }
 

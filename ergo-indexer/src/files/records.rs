@@ -210,11 +210,11 @@ impl View {
         // (and adjacent inputs of a consolidation) reuse that block.
         let split = ranges.len();
         if spent {
-            for (output, spend) in &mut rows {
-                if let Some(input) = lookup.spending_input(output.source.number)? {
-                    *spend = Some(plan_input(&mut lookup, &mut ranges, input)?);
-                }
-            }
+            self.visit_spends(numbers, |slot, tx, ordinal| {
+                let input = lookup.input_at(numbers[slot], tx, ordinal)?;
+                rows[slot].1 = Some(plan_input(&mut lookup, &mut ranges, input)?);
+                Ok(())
+            })?;
         }
         drop(lookup);
         let mut bytes = snapshot.pieces(&ranges)?;

@@ -293,6 +293,54 @@ impl Run {
         Ok(self.locate(Target::Key(key), true)?.1)
     }
 
+    /// Visit matches in nondecreasing key order, including duplicate requests
+    /// and deletions. Missing keys are skipped. As with `inspect`, use the
+    /// results only after the full operation succeeds.
+    pub fn visit_sorted<K: AsRef<[u8]>>(
+        &self,
+        mut keys: &[K],
+        mut visit: impl FnMut(&K, Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
+        if !keys.is_sorted_by(|a, b| a.as_ref() <= b.as_ref()) {
+            return Err(invalid("unsorted index lookup"));
+        }
+        while let Some(first) = keys.first() {
+            // Every key below all of these separators takes the same path.
+            let mut n = keys.len();
+            let Some(found) = self.descend_with(Target::Key(first.as_ref()), |right| {
+                n = 1 + keys[1..n].partition_point(|k| k.as_ref() < right);
+            })?
+            else {
+                break;
+            };
+            let (mut requests, rest) = keys.split_at(n);
+            let l = leaf(&found.page, found.index, self.pages(), |key, value| {
+                while requests.first().is_some_and(|k| k.as_ref() < key) {
+                    requests = &requests[1..];
+                }
+                if requests.first().is_some_and(|k| k.as_ref() == key) {
+                    let overflow;
+                    let bytes = match value {
+                        Value::Inline(range) => Some(&found.page.bytes()[range]),
+                        Value::Deleted => None,
+                        Value::Large { .. } => {
+                            overflow = value.load(&self.data, &found.page)?;
+                            overflow.as_deref()
+                        }
+                    };
+                    while let Some(k) = requests.first().filter(|k| k.as_ref() == key) {
+                        visit(k, bytes)?;
+                        requests = &requests[1..];
+                    }
+                }
+                Ok(())
+            })?;
+            found.check(&l)?;
+            keys = rest;
+        }
+        Ok(())
+    }
+
     /// Number of entries strictly below a lexicographic key.
     pub fn before(&self, key: &[u8]) -> Result<u64> {
         Ok(self.locate(Target::Key(key), false)?.0)
