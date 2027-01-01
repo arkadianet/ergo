@@ -27,6 +27,12 @@ fn check_lists(view: &View, end: u32) -> Result<()> {
     assert_eq!(view.count(List::Boxes(token))?, n);
     assert_eq!(view.count(touched)?, n);
     for dir in [SortDir::Asc, SortDir::Desc] {
+        for after in [None, Some(n / 2)] {
+            let empty = selection(dir, 0, 0, after);
+            assert_eq!(view.numbers(list, empty)?, Numbers::default());
+            assert_eq!(view.numbers(touched, empty)?, Numbers::default());
+            assert_eq!(view.unspent(token, empty)?, Numbers::default());
+        }
         for (offset, after) in [
             (0, None),
             (250, None),

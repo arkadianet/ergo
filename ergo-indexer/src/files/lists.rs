@@ -77,6 +77,9 @@ impl View {
     }
 
     fn page(&self, list: List, selection: Selection, live: bool) -> Result<Numbers> {
+        if selection.page.limit == 0 {
+            return Ok(Numbers::default());
+        }
         let bounds = selection.bounds(list.key(live));
         let mut page = Numbers::default();
         let mut remaining = if live { selection.page.offset } else { 0 };
