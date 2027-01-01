@@ -194,6 +194,9 @@ impl Index {
         applied: impl FnMut(u32) -> Result<Option<Id>>,
     ) -> Result<()> {
         if let Some(m) = self.files.pending().cloned() {
+            // A reader may have released a retired run since the disk
+            // filled. Keep everything named by either manifest.
+            self.files.collect()?;
             self.files.publish(m, durable, keep, applied)?;
         }
         if self.needs_refresh() {
