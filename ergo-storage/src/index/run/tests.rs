@@ -120,6 +120,26 @@ fn bounds_check_the_other_leaf_when_crossing_a_separator() -> Result<()> {
 }
 
 #[test]
+fn ranked_checks_order_across_leaves_in_both_directions() -> Result<()> {
+    // Make the last key on leaf 1 equal the first on leaf 4.
+    // Both leaves and the branch are still individually ordered.
+    let mut bytes = BRANCHES.to_vec();
+    let page = &mut bytes[PAGE..2 * PAGE];
+    assert_eq!(&page[2227..2230], &[32, 1, 2]);
+    page[2229] = 3;
+    let check = crc32fast::hash(&page[..PAGE - 4]);
+    page[PAGE - 4..].copy_from_slice(&check.to_le_bytes());
+    let run = example(&bytes, 6, 3)?;
+    for desc in [false, true] {
+        let mut rows = run.ranks(2..4, desc)?;
+        rows.next().unwrap()?;
+        assert!(rows.next().unwrap().is_err());
+        assert!(rows.next().is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn empty_present_and_removed_are_distinct() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("empty");

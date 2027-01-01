@@ -608,6 +608,17 @@ impl Ranked<'_> {
                 Ok(())
             })?;
             found.check(&l)?;
+            // Within each page leaf() checked consecutive keys. When
+            // crossing a page we enter at its first or last rank.
+            if self.last.as_deref().is_some_and(|last| {
+                if self.descending {
+                    last <= l.last.as_slice()
+                } else {
+                    last >= l.first
+                }
+            }) {
+                return Err(invalid("out-of-order ranked entries"));
+            }
             self.page = Some(found.page);
         }
         let pair = if self.descending {
@@ -618,16 +629,9 @@ impl Ranked<'_> {
             self.queue.pop_front()
         };
         let (key, value) = pair.ok_or_else(|| invalid("missing ranked entry"))?;
-        if self.last.as_ref().is_some_and(|last| {
-            if self.descending {
-                last <= &key
-            } else {
-                last >= &key
-            }
-        }) {
-            return Err(invalid("out-of-order ranked entries"));
+        if self.queue.is_empty() && !self.range.is_empty() {
+            self.last = Some(key.clone());
         }
-        self.last = Some(key.clone());
         let value = value.load(&self.run.data, self.page.as_ref().expect("current leaf"))?;
         Ok(Record { key, value })
     }
