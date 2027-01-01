@@ -195,7 +195,29 @@ fn applied_feedback_sequential_batch_records_height_order_and_drains() {
         DifficultyParams::mainnet(),
     );
     let mut coordinator = SyncCoordinator::new(0);
+    let (send, received) = std::sync::mpsc::channel();
+    executor.set_index_feed(move |block| send.send(block).unwrap());
     executor.try_apply_next_blocks(&mut store, &mut coordinator, Instant::now());
+    for (i, id) in ids.iter().enumerate() {
+        let block = received.try_recv().unwrap();
+        assert_eq!((block.height, block.header_id), ((i + 1) as u32, *id));
+        let held = store.as_utxo().unwrap();
+        assert_eq!(block.header, held.get_header(id).unwrap().unwrap());
+        let header = read_header(&mut VlqReader::new(&block.header)).unwrap();
+        let expected = ExpectedSections::from_header(
+            id,
+            header.transactions_root.as_bytes(),
+            header.extension_root.as_bytes(),
+            header.ad_proofs_root.as_bytes(),
+        );
+        assert_eq!(
+            block.transactions,
+            held.get_block_section(&expected.transactions_id)
+                .unwrap()
+                .unwrap()
+        );
+    }
+    assert!(received.try_recv().is_err());
     assert_eq!(
         store.chain_state_meta().best_full_block_height,
         3,

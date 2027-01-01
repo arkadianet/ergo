@@ -232,7 +232,15 @@ impl ChainStoreReader {
         Ok(reader)
     }
 
-    /// Open a [`CommittedSnapshot`] over the committed (durable) state — the
+    /// Conservative anchor for publishing derived files without forcing
+    /// a state flush. It can trail a visible light commit. Check the ID
+    /// against the same applied-chain snapshot used for publication.
+    pub fn durable_applied_tip(&self) -> Option<(u32, [u8; 32])> {
+        let block = self.tree_files.as_ref()?.durable_block()?;
+        Some((block.height, block.header_id))
+    }
+
+    /// Open a [`CommittedSnapshot`] over the committed state — the
     /// single-read-transaction view the off-loop mining-candidate engine
     /// builds from. Returns `Ok(None)` for a store with no committed state.
     ///

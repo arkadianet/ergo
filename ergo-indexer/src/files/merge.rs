@@ -86,13 +86,21 @@ pub(super) fn layers(writer: &mut RunWriter, blocks: &[Arc<Layer>]) -> Result<()
 
 /// Stream the two on-disk inputs in order with one current record per
 /// input. Overflow values do not accumulate while merging.
-pub(super) fn runs(writer: &mut RunWriter, a: &Run, b: &Run) -> Result<()> {
+pub(super) fn runs(
+    writer: &mut RunWriter,
+    a: &Run,
+    b: &Run,
+    cancelled: impl Fn() -> bool,
+) -> Result<()> {
     let from_start = a.header().span.first == 1;
     let mut left = a.records_from(&[])?;
     let mut right = b.records_from(&[])?;
     let mut old = left.next().transpose()?;
     let mut new = right.next().transpose()?;
     while old.is_some() || new.is_some() {
+        if cancelled() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
         let ordering = match (&old, &new) {
             (Some(l), Some(r)) => l.key.cmp(&r.key),
             (None, _) => Ordering::Greater,

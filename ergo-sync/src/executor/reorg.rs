@@ -627,6 +627,9 @@ impl SyncExecutor {
                         .section_copies_mut()
                         .forget_header(&processed.header_id);
                     self.record_applied_block(processed.header_id);
+                    if let (Some(feed), Some(block)) = (&self.index_feed, processed.source) {
+                        feed(block);
+                    }
                     progressed = true;
                     if processed.height % 100 == 0 {
                         info!(height = processed.height, "block applied");

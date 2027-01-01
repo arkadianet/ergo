@@ -421,6 +421,18 @@ pub trait IndexerQuery: Send + Sync + 'static {
         ))
     }
 
+    /// Oldest eligible boxes after a mining cursor. Production readers
+    /// seek directly to the cursor and stop without counting the range.
+    fn rent_candidates(
+        &self,
+        cutoff: u32,
+        after: Option<(u32, i64)>,
+        limit: u32,
+    ) -> Result<Vec<StorageRentEligibleDto>, IndexerReadError> {
+        self.storage_rent_after(0, cutoff, after, limit, SortDir::Asc, u32::MAX)
+            .map(|(rows, _)| rows)
+    }
+
     /// Up to `limit` boxes with `creationHeight ∈ [height_lo, height_hi]` that
     /// follow the row `after` (creation height, global index), and how many
     /// boxes the whole range holds. Bounded like

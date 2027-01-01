@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use ergo_indexer::store::IndexerStore;
+use ergo_indexer::{files, store::IndexerStore, IndexedErgoBox};
 use ergo_primitives::digest::Digest32;
 use ergo_ser::ergo_box::ErgoBox;
 use ergo_state::reader::ChainStoreReader;
@@ -64,10 +64,24 @@ const CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Failures kept in the report. The count is always complete.
 const MAX_REPORTED_FAILURES: usize = 100;
 
+enum BoxReader<'a> {
+    Legacy(Box<IndexerStore>),
+    Files(files::Offline<'a>, files::View),
+}
+
+impl BoxReader<'_> {
+    fn read_box(&self, id: &Digest32) -> Result<Option<IndexedErgoBox>> {
+        match self {
+            Self::Legacy(index) => Ok(index.read_box(id)?),
+            Self::Files(chain, view) => Ok(view.box_by_id(chain, id.as_bytes())?),
+        }
+    }
+}
+
 /// The boxes that were unspent just before the block at `height`, read from
 /// the index.
 struct BoxesBefore<'a> {
-    index: &'a IndexerStore,
+    index: &'a BoxReader<'a>,
     /// The network's genesis boxes. The index holds only boxes a transaction
     /// created, as the reference's does, so a spend of a genesis box (the
     /// foundation box at mainnet height 3,850) reads it from here.
@@ -175,7 +189,9 @@ pub fn revalidate(
     ergo_ser::ergo_box::set_script_sharing(request.script_sharing);
     let state_path = request.data_dir.join("state.redb");
     let index_path = request.data_dir.join("indexer.redb");
-    if !index_path.is_file() {
+    let dir = files::directory(&index_path);
+    let has_files = dir.try_exists()?;
+    if !has_files && !index_path.is_file() {
         return Err(format!(
             "{} not found: revalidation reads spent boxes from the extra index",
             index_path.display()
@@ -190,29 +206,43 @@ pub fn revalidate(
     let (tip, _) = reader
         .committed_tip()?
         .ok_or("the chain store holds no applied block")?;
-    // Read-only use: an index awaiting a schema migration is read as it is
-    // and left for the node to migrate.
-    let index = IndexerStore::open_existing_unmigrated(&index_path, CACHE_BYTES)?;
-    let meta = index.read_meta()?;
-    let indexed = meta.indexed_height;
-    // The index follows the chain store and can be left on another branch.
-    // Its boxes then carry that branch's spending heights.
-    if let (Some(index_tip), Ok(height)) = (meta.indexed_header_id, u32::try_from(indexed)) {
-        let applied = reader.applied_header_id_at_height(height)?;
-        if applied.as_ref() != Some(index_tip.as_bytes()) {
-            return Err(format!(
-                "the extra index stopped at height {indexed} on a block the chain store did not \
-                 apply; start the node so the index follows the applied chain, then stop it"
-            )
-            .into());
-        }
-    }
-
     let from = request.from.unwrap_or(1).max(1);
     let to = request.to.unwrap_or(tip).min(tip);
     if from > to {
         return Err(format!("empty range: from {from}, to {to} (tip {tip})").into());
     }
+    let (index, indexed) = if has_files {
+        let chain = files::Offline::new(&reader)?;
+        let genesis: Vec<_> = crate::genesis::genesis_boxes_for(request.network)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let view = files::View::offline(&dir, &chain, to, &genesis, 512 << 20, || {
+            interrupted.load(Ordering::Relaxed)
+        })?;
+        let indexed = u64::from(view.tip().anchor.height);
+        (BoxReader::Files(chain, view), indexed)
+    } else {
+        // Read-only use: an index awaiting a schema migration is read as it is
+        // and left for the node to migrate.
+        let index = IndexerStore::open_existing_unmigrated(&index_path, CACHE_BYTES)?;
+        let meta = index.read_meta()?;
+        let indexed = meta.indexed_height;
+        // The index follows the chain store and can be left on another branch.
+        // Its boxes then carry that branch's spending heights.
+        if let (Some(index_tip), Ok(height)) = (meta.indexed_header_id, u32::try_from(indexed)) {
+            let applied = reader.applied_header_id_at_height(height)?;
+            if applied.as_ref() != Some(index_tip.as_bytes()) {
+                return Err(format!(
+                "the extra index stopped at height {indexed} on a block the chain store did not \
+                 apply; start the node so the index follows the applied chain, then stop it"
+            )
+                .into());
+            }
+        }
+
+        (BoxReader::Legacy(Box::new(index)), indexed)
+    };
     if indexed < u64::from(to) {
         // The index waits below a block whose transactions it cannot read.
         let next = indexed as u32 + 1;

@@ -86,6 +86,50 @@ pub struct View {
 }
 
 impl View {
+    /// Reconstruct just the unsealed part needed for offline revalidation.
+    /// Never advance a manifest, repair a file or announce an event here.
+    pub fn offline(
+        dir: &Path,
+        chain: &impl super::Snapshot,
+        through: u32,
+        genesis: &[Id],
+        memory: usize,
+        mut interrupted: impl FnMut() -> bool,
+    ) -> Result<Self> {
+        if through > chain.durable().height {
+            return Err(invalid("offline range extends beyond durable state"));
+        }
+        let generation = Store::open_offline(dir, chain.durable(), |h| chain.applied(h))?;
+        let prefix = Arc::new(Prefix::open(generation)?);
+        let mut window = Window::new(prefix.tip(), memory);
+        while window.tip().anchor.height < through {
+            if interrupted() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "offline index replay interrupted",
+                ));
+            }
+            let height = window.tip().anchor.height + 1;
+            let head = chain
+                .applied(height)?
+                .ok_or_else(|| invalid("missing offline applied header"))?;
+            let expected = Anchor { height, head };
+            let block = chain.block(expected)?;
+            if !window.apply(&*prefix, genesis, block.source())? {
+                return Err(invalid(
+                    "offline replay exceeded the index memory limit, start the node to catch up",
+                ));
+            }
+            if window.tip().anchor != expected {
+                return Err(invalid("offline replay left the applied branch"));
+            }
+        }
+        Ok(Self {
+            prefix,
+            layers: window.layers().iter().cloned().collect(),
+        })
+    }
+
     pub fn tip(&self) -> Tip {
         self.layers.last().map_or_else(
             || {
@@ -395,11 +439,15 @@ pub struct Merged {
 
 impl Merge {
     pub fn build(self) -> Result<Merged> {
+        self.build_while(|| false)
+    }
+
+    pub(super) fn build_while(self, cancelled: impl Fn() -> bool) -> Result<Merged> {
         let left = &self.prefix.runs[self.index];
         let right = &self.prefix.runs[self.index + 1];
         let span = left.header().span.join(right.header().span)?;
         let mut run = RunWriter::create(&self.tmp.0, span)?;
-        merge::runs(&mut run, left, right)?;
+        merge::runs(&mut run, left, right, cancelled)?;
         let merged = run.finish()?;
         Ok(Merged { job: self, merged })
     }

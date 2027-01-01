@@ -297,6 +297,24 @@ fn mixed_unspent_and_rent_pages_apply_the_cursor_after_removals() -> Result<()> 
         if dir == SortDir::Desc {
             all.reverse();
         }
+        if dir == SortDir::Asc {
+            let first = view.rent_candidates(1, None, 8)?;
+            assert_eq!(first, view.rent_candidates(1, Some((1, -1)), 8)?);
+            assert!(view.rent_candidates(0, None, 1)?.is_empty());
+            assert!(view.rent_candidates(1, None, 0)?.is_empty());
+            assert!(view.rent_candidates(1, Some((2, 0)), 9)?.is_empty());
+            let after = (1, first.last().unwrap().global_box_index);
+            let second = view.rent_candidates(1, Some(after), 14)?;
+            assert_eq!(
+                first
+                    .iter()
+                    .chain(&second)
+                    .map(|r| r.global_box_index as u64)
+                    .collect::<Vec<_>>(),
+                all[..22]
+            );
+            assert_eq!(view.rent_candidates(1, Some((1, 512)), 28)?[5..], rent);
+        }
         all.retain(|n| dir.follows(n, &512));
         assert_eq!(
             rent.iter()

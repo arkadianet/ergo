@@ -252,6 +252,17 @@ impl BlockProcessError {
     }
 }
 
+/// The bytes already read to validate a UTXO block. The follower must
+/// wait for the matching applied identity in a committed snapshot before
+/// consuming them. A rollback can overtake this notification.
+#[derive(Debug)]
+pub struct AppliedBlock {
+    pub header_id: [u8; 32],
+    pub height: u32,
+    pub header: Vec<u8>,
+    pub transactions: Vec<u8>,
+}
+
 /// Result of successfully processing a block.
 #[derive(Debug)]
 pub struct ProcessedBlock {
@@ -260,6 +271,7 @@ pub struct ProcessedBlock {
     /// The validated header. None for genesis (uses apply_block_unchecked).
     /// Used by the executor to update the rolling block-context cache.
     pub checked_header: Option<CheckedHeader>,
+    pub(crate) source: Option<AppliedBlock>,
 }
 
 /// Process a full block against the runtime state backend.
