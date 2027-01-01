@@ -2539,8 +2539,8 @@ impl StateStore {
     }
 
     /// Side-effect-free section eligibility read for network serving/relay.
-    /// Section tables commit independently of the AVL persist pipeline. Never
-    /// drain its results here: the next apply must still observe PersistFailed.
+    /// Downloads remain visible until the state writer commits them. Leave
+    /// its results for the next apply so it can observe PersistFailed.
     pub fn read_section_for_serving(
         &self,
         id: &[u8; 32],

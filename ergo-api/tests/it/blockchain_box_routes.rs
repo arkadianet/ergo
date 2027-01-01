@@ -164,6 +164,23 @@ async fn token_holders_are_read_once_and_within_the_budget() {
 }
 
 #[tokio::test]
+async fn a_pinned_miss_stays_temporary_if_the_live_index_finishes_during_the_gate() {
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let app = build_app_with(StoredBox {
+        height: 1233,
+        finish_during_health: Some(finished.clone()),
+        ..Default::default()
+    });
+    let (status, body) = json_get(app.clone(), "/blockchain/box/byIndex/8").await;
+    assert!(finished.load(Ordering::SeqCst));
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["reason"], "indexer-syncing");
+    // The next request pins the new height. A real miss is now final.
+    let (status, _) = json_get(app, "/blockchain/box/byIndex/8").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn the_status_gate_and_box_lookup_use_one_view_per_request() {
     let index = StoredBox {
         height: 1233,
@@ -230,11 +247,7 @@ async fn halt_reason_kebab_case_covers_every_variant() {
 
 #[tokio::test]
 async fn box_by_id_404_when_caught_up_and_record_absent() {
-    let directory = tempfile::tempdir().unwrap();
-    let (store, _) =
-        ergo_indexer::IndexerStore::open(&directory.path().join("indexer.redb")).unwrap();
-    let handle = IndexerHandle::with_store(store, 700_000);
-    handle.set_status(IndexerStatus::CaughtUp);
+    let (_directory, handle) = crate::empty_index_at(1234);
     let app = build_app(|| handle);
     let (status, body) = json_get(app, &format!("/blockchain/box/byId/{HEX_64_AA}")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -245,11 +258,7 @@ async fn box_by_id_404_when_caught_up_and_record_absent() {
 
 #[tokio::test]
 async fn box_by_index_404_when_caught_up_and_record_absent() {
-    let directory = tempfile::tempdir().unwrap();
-    let (store, _) =
-        ergo_indexer::IndexerStore::open(&directory.path().join("indexer.redb")).unwrap();
-    let handle = IndexerHandle::with_store(store, 700_000);
-    handle.set_status(IndexerStatus::CaughtUp);
+    let (_directory, handle) = crate::empty_index_at(1234);
     let app = build_app(|| handle);
     let (status, body) = json_get(app, "/blockchain/box/byIndex/123456789").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -313,6 +322,7 @@ where
 struct StoredBox {
     height: u64,
     repair_pending: bool,
+    finish_during_health: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// The holder pages read.
     holder_pages: Arc<AtomicU32>,
     branch: Arc<AtomicU8>,
@@ -347,6 +357,15 @@ impl IndexerQuery for StoredBox {
         assert!(self.view.is_none());
         self.views.fetch_add(1, Ordering::SeqCst);
         Some(Arc::new(Self {
+            height: if self
+                .finish_during_health
+                .as_ref()
+                .is_some_and(|v| v.load(Ordering::SeqCst))
+            {
+                1234
+            } else {
+                self.height
+            },
             view: Some(self.branch.load(Ordering::SeqCst)),
             ..self.clone()
         }))
@@ -359,7 +378,13 @@ impl IndexerQuery for StoredBox {
         self.height
     }
     fn status(&self) -> IndexerStatus {
-        if self.height == 1234 && !self.repair_pending {
+        if (self.height == 1234
+            || self
+                .finish_during_health
+                .as_ref()
+                .is_some_and(|v| v.load(Ordering::SeqCst)))
+            && !self.repair_pending
+        {
             IndexerStatus::CaughtUp
         } else {
             IndexerStatus::Syncing
@@ -500,6 +525,9 @@ impl IndexerQuery for StoredBox {
     }
     fn health(&self) -> Result<IndexerHealthDto, IndexerReadError> {
         assert!(self.view.is_some(), "health check used the live reader");
+        if let Some(finished) = &self.finish_during_health {
+            finished.store(true, Ordering::SeqCst);
+        }
         Ok(IndexerHealthDto {
             repair_pending: self.repair_pending,
             ..Default::default()

@@ -121,6 +121,93 @@ fn decode_header_id(hex_id: &str) -> Option<[u8; 32]> {
     bytes.try_into().ok()
 }
 
+fn committed_header(
+    store: &StateBackendKind,
+    id: &[u8; 32],
+    height: u32,
+) -> Option<(Header, usize)> {
+    let header_bytes = match store.get_header(id) {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            tracing::warn!(height, "recent_blocks: header bytes absent; stopping walk");
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, height, "recent_blocks: header read failed; stopping walk");
+            return None;
+        }
+    };
+    let header = match read_header(&mut VlqReader::new(&header_bytes)) {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!(error = %e, height, "recent_blocks: header parse failed; stopping walk");
+            return None;
+        }
+    };
+    if header.height != height {
+        tracing::warn!(
+            height,
+            actual = header.height,
+            "recent_blocks: unexpected header height"
+        );
+        return None;
+    }
+    Some((header, header_bytes.len()))
+}
+
+/// A short catch-up can commit more than the dashboard's 32 rows between
+/// snapshots. Extend only that tick, following the same committed chain.
+/// A header-only fork can be ahead of it and cannot supply these events.
+pub(super) fn event_blocks(
+    store: &StateBackendKind,
+    recent: &[ApiRecentBlock],
+    prev: &super::super::event_feed::FeedPrev,
+    best_header: u32,
+) -> Vec<(u32, String, u32, u64)> {
+    use super::super::event_feed::EVENT_WINDOW;
+    let mut out: Vec<_> = recent
+        .iter()
+        .map(|b| (b.height, b.header_id.clone(), b.txs, b.size_bytes))
+        .collect();
+    let (Some(tip), Some(oldest)) = (recent.first(), recent.last()) else {
+        return out;
+    };
+    let first = prev
+        .tip_height
+        .saturating_add(1)
+        .max(tip.height.max(best_header).saturating_sub(EVENT_WINDOW - 1));
+    if !prev.primed || oldest.height <= first {
+        return out;
+    }
+    let floor = match store.read_minimal_full_block_height() {
+        Ok(h) => h.max(first),
+        Err(error) => {
+            tracing::warn!(%error, "event feed: cannot read prune floor");
+            return out;
+        }
+    };
+    if oldest.height <= floor {
+        return out;
+    }
+    let Some((anchor, _)) = decode_header_id(&oldest.header_id)
+        .and_then(|id| committed_header(store, &id, oldest.height))
+    else {
+        return out;
+    };
+    let sections = ChainStoreReader::new_from_db(store.db_arc());
+    let mut id = *anchor.parent_id.as_bytes();
+    for height in (floor..oldest.height).rev() {
+        let Some((header, len)) = committed_header(store, &id, height) else {
+            break;
+        };
+        if let Some((size, txs, _)) = block_numbers(&sections, &id, height, &header, len, false) {
+            out.push((height, hex::encode(id), txs, size));
+        }
+        id = *header.parent_id.as_bytes();
+    }
+    out
+}
+
 /// Walk the canonical full-block chain backwards from the best full block,
 /// newest-first. Return the rows read and whether every expected height was read.
 ///
@@ -182,23 +269,8 @@ fn build_recent_blocks_reusing(
         // back, and an applied full block always retains its header. A
         // miss or parse fault here means we cannot continue the walk
         // (older entries become unreachable), so stop.
-        let header_bytes = match store.get_header(&id) {
-            Ok(Some(b)) => b,
-            Ok(None) => {
-                tracing::warn!(height, "recent_blocks: header bytes absent; stopping walk");
-                break;
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, height, "recent_blocks: header read failed; stopping walk");
-                break;
-            }
-        };
-        let header = match read_header(&mut VlqReader::new(&header_bytes)) {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::warn!(error = %e, height, "recent_blocks: header parse failed; stopping walk");
-                break;
-            }
+        let Some((header, header_len)) = committed_header(store, &id, height) else {
+            break;
         };
         let parent = *header.parent_id.as_bytes();
         let id_hex = hex::encode(id);
@@ -209,7 +281,7 @@ fn build_recent_blocks_reusing(
         {
             out.push(cached.clone());
         } else if let Some(block) =
-            try_recent_block(&sections, &id, height, &header, header_bytes.len(), network)
+            try_recent_block(&sections, &id, height, &header, header_len, network)
         {
             out.push(block);
         }
@@ -260,6 +332,20 @@ fn try_recent_block(
     header_len: usize,
     network: NetworkPrefix,
 ) -> Option<ApiRecentBlock> {
+    let (size, txs, fees) = block_numbers(sections, id, height, header, header_len, true)?;
+    Some(recent_block(id, height, header, size, txs, fees, network))
+}
+
+/// Events only need the transaction count. Skip fee calculation and full
+/// transaction decoding for rows outside the dashboard.
+fn block_numbers(
+    sections: &ChainStoreReader,
+    id: &[u8; 32],
+    height: u32,
+    header: &Header,
+    header_len: usize,
+    with_fees: bool,
+) -> Option<(u64, u32, Option<ApiBlockFeeObservation>)> {
     let expected = ExpectedSections::from_header(
         id,
         header.transactions_root.as_bytes(),
@@ -282,24 +368,29 @@ fn try_recent_block(
             return None;
         }
     };
-    let (section_header, txs, fee_observation) = match read_stored_block_transactions(&tx_bytes) {
-        Ok(bt) => (
-            bt.header_id,
-            bt.transactions.len() as u32,
-            block_fee_observation(&bt.transactions, tx_bytes.len() as u64),
-        ),
-        // A block an earlier version applied can hold a transaction this one
-        // does not read. The section still says how many it has.
-        Err(e) => match read_block_transactions_count(&tx_bytes) {
-            Ok((id, count)) => {
-                tracing::warn!(error = %e, height, "recent_blocks: cannot read the transactions of a block; showing it without its fees");
-                (id, count, None)
-            }
-            Err(_) => {
-                tracing::warn!(error = %e, height, "recent_blocks: blockTransactions parse failed; omitting block");
-                return None;
-            }
-        },
+    let (section_header, txs, fee_observation) = if with_fees {
+        match read_stored_block_transactions(&tx_bytes) {
+            Ok(bt) => (
+                bt.header_id,
+                bt.transactions.len() as u32,
+                block_fee_observation(&bt.transactions, tx_bytes.len() as u64),
+            ),
+            // A block an earlier version applied can hold a transaction this one
+            // does not read. The section still says how many it has.
+            Err(e) => match read_block_transactions_count(&tx_bytes) {
+                Ok((id, count)) => {
+                    tracing::warn!(error = %e, height, "recent_blocks: cannot read the transactions of a block; showing it without its fees");
+                    (id, count, None)
+                }
+                Err(_) => {
+                    tracing::warn!(error = %e, height, "recent_blocks: blockTransactions parse failed; omitting block");
+                    return None;
+                }
+            },
+        }
+    } else {
+        let (header, count) = read_block_transactions_count(&tx_bytes).ok()?;
+        (header, count, None)
     };
     // Defense-in-depth: the section was looked up by the id derived from the
     // header's `transactions_root`, so its embedded `header_id` must point
@@ -338,14 +429,10 @@ fn try_recent_block(
             return None;
         }
     };
-    Some(recent_block(
-        id,
-        height,
-        header,
+    Some((
         (header_len + tx_bytes.len() + ext_len + adp_len) as u64,
         txs,
         fee_observation,
-        network,
     ))
 }
 
@@ -669,7 +756,8 @@ mod tests {
     fn recent_blocks_caps_walk_at_recent_blocks_cap() {
         let (_tmp, store) = open_store();
         let ext = vec![0xEEu8; 3];
-        let total = RECENT_BLOCKS_CAP as u32 + 8;
+        use crate::node::event_feed::{FeedPrev, EVENT_WINDOW};
+        let total = EVENT_WINDOW + 8;
         let mut parent = [0u8; 32];
         let mut tip_id = [0u8; 32];
         for h in 1..=total {
@@ -688,6 +776,29 @@ mod tests {
             out[RECENT_BLOCKS_CAP - 1].height,
             total - RECENT_BLOCKS_CAP as u32 + 1,
         );
+
+        // Boot seeds only. A later jump uses all 200 eligible heights,
+        // leaving the dashboard tail unchanged.
+        let mut prev = FeedPrev::default();
+        assert_eq!(
+            event_blocks(&backend, &out, &prev, total).len(),
+            RECENT_BLOCKS_CAP
+        );
+        prev.primed = true;
+        let rows = event_blocks(&backend, &out, &prev, total);
+        assert_eq!(rows.len(), EVENT_WINDOW as usize);
+        for (i, (height, _, count, size)) in rows.iter().enumerate() {
+            assert_eq!(*height, total - i as u32);
+            assert_eq!(*count, out[0].txs);
+            assert!(*size > 0);
+        }
+        let rows = event_blocks(&backend, &out, &prev, total + 100);
+        assert_eq!(rows.len(), 100);
+        prev.tip_height = total - 45;
+        let rows = event_blocks(&backend, &out, &prev, total);
+        assert_eq!(rows.len(), 45);
+        assert_eq!(rows.last().unwrap().0, prev.tip_height + 1);
+        assert_eq!(out.len(), RECENT_BLOCKS_CAP);
     }
 
     /// No full block applied yet (`tip_height == 0`) → empty, no reads.

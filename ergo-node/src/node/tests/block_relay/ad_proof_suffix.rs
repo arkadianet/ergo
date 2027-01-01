@@ -378,3 +378,72 @@ fn blocks_left_below_the_pruning_floor_are_removed_by_the_sync_tick() {
     assert_eq!(state.store.chain_state_meta().best_full_block_height, 8);
     assert_eq!(heights_with_sections(&state, &blocks), [5, 6, 7, 8]);
 }
+
+#[test]
+fn rest_serves_the_applied_tip_while_its_sections_wait_for_commit() {
+    use ergo_api::NodeChainQuery;
+    use std::sync::mpsc;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut source, handle) = named_devnet_node(dir.path(), "miner");
+    let (mut target, _) = named_devnet_node(dir.path(), "peer");
+    let parent = mine_and_apply(&mut source, &handle);
+    copy_remote_block(&source, &mut target, parent);
+    drain_prepared(&mut target);
+    let id = mine_and_apply(&mut source, &handle);
+    copy_remote_block(&source, &mut target, id);
+    let header_bytes = source.store.get_header(&id).unwrap().unwrap();
+    let header = read_header(&mut VlqReader::new(&header_bytes)).unwrap();
+    let expected = ExpectedSections::from_header(
+        &id,
+        header.transactions_root.as_bytes(),
+        header.extension_root.as_bytes(),
+        header.ad_proofs_root.as_bytes(),
+    );
+    let store = target.store.as_utxo_mut().unwrap();
+    store.enable_persist_pipeline(4).unwrap();
+    let reader = store.reader_handle();
+    let db = store.db_arc();
+    let api = compat_bridge(&target);
+    // Hold the one redb writer, so the API is queried between application
+    // and commit without a race against the persist thread.
+    let (locked, ready) = mpsc::channel();
+    let (release, unblock) = mpsc::channel();
+    let guard = std::thread::spawn(move || {
+        let _txn = db.begin_write().unwrap();
+        locked.send(()).unwrap();
+        unblock.recv_timeout(std::time::Duration::from_secs(10))
+    });
+    ready.recv().unwrap();
+    apply(&mut target, id);
+    assert_eq!(reader.committed_tip().unwrap(), Some((1, parent)));
+    assert!(reader
+        .get_block_section(&expected.transactions_id)
+        .unwrap()
+        .is_none());
+    let block_id = hex::encode(id);
+    let before = api
+        .try_full_block_by_id(&block_id)
+        .unwrap()
+        .expect("applied tip");
+    for section in [expected.transactions_id, expected.extension_id] {
+        assert!(api.modifier_by_id(&hex::encode(section)).is_some());
+    }
+    release.send(()).unwrap();
+    guard.join().unwrap().unwrap();
+    target
+        .store
+        .as_utxo()
+        .unwrap()
+        .flush_persist_pipeline()
+        .unwrap();
+    assert_eq!(reader.committed_tip().unwrap(), Some((2, id)));
+    assert!(reader
+        .get_block_section(&expected.transactions_id)
+        .unwrap()
+        .is_some());
+    let after = api.try_full_block_by_id(&block_id).unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(before).unwrap(),
+        serde_json::to_value(after).unwrap()
+    );
+}

@@ -287,12 +287,7 @@ fn syncing_handle(indexed_height: u64) -> IndexerHandle {
 }
 
 fn caught_up_handle() -> (tempfile::TempDir, IndexerHandle) {
-    let directory = tempfile::tempdir().unwrap();
-    let (store, _) =
-        ergo_indexer::IndexerStore::open(&directory.path().join("indexer.redb")).unwrap();
-    let handle = IndexerHandle::with_store(store, 700_000);
-    handle.set_status(IndexerStatus::CaughtUp);
-    (directory, handle)
+    crate::empty_index_at(1234)
 }
 
 fn fixture_tx(height: i32) -> IndexedErgoTransaction {
