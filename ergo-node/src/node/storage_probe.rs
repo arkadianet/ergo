@@ -155,13 +155,20 @@ fn report_space(paths: &HostPaths, space: Space, free: u64) {
     }
 }
 
-/// On-disk sizes of the two redb stores, read by the sampler. Plain
-/// files, so the on-disk size is `metadata().len()`. The indexer
-/// file is absent when `[indexer] enabled = false`, which produces
-/// `None` for that half.
+/// The state gauge retains its original meaning. Prefer the published
+/// index generation once its directory exists, even if the operator kept
+/// the old table database. No directory walk or per-page probe is needed.
 fn db_sizes(paths: &HostPaths) -> (Option<u64>, Option<u64>) {
     let state = std::fs::metadata(&paths.state_db).map(|m| m.len()).ok();
-    let index = std::fs::metadata(&paths.index_db).map(|m| m.len()).ok();
+    let dir = ergo_indexer::files::directory(&paths.index_db);
+    let index = match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() => ergo_indexer::files::published_bytes(&dir).ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::metadata(&paths.index_db)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len()),
+        _ => None,
+    };
     (state, index)
 }
 
@@ -319,6 +326,21 @@ mod tests {
             .expect("tempdir is on a mounted volume");
         assert!(free <= total);
         assert!(total > 0);
+    }
+
+    #[test]
+    fn a_retained_table_cannot_mask_a_new_empty_or_damaged_file_index() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        std::fs::write(&paths.index_db, b"retained").unwrap();
+        assert_eq!(db_sizes(&paths).1, Some(8));
+        let dir = ergo_indexer::files::directory(&paths.index_db);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("unfinished.new"), b"private").unwrap();
+        assert_eq!(db_sizes(&paths).1, Some(0));
+        std::fs::write(dir.join("MANIFEST.A"), b"torn").unwrap();
+        assert_eq!(db_sizes(&paths).1, None);
+        assert_eq!(std::fs::read(&paths.index_db).unwrap(), b"retained");
     }
 
     #[test]

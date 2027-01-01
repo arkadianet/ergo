@@ -15,7 +15,7 @@ mod store_tests;
 pub use directory::{Directory, DirectoryWriter, Located};
 pub use manifest::{Anchor, Manifest, MAX_MANIFEST};
 pub use page::{Header, Reader, PAYLOAD};
-pub use store::{Generation, Store};
+pub use store::{published_bytes, Generation, Store};
 
 use crate::{invalid, seal::Seal};
 use std::io::Result;

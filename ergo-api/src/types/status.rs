@@ -126,9 +126,8 @@ pub struct ApiStatus {
     /// The `ergo_state_db_bytes` Prometheus gauge source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_db_bytes: Option<u64>,
-    /// On-disk size of the indexer redb in bytes, from the background
-    /// storage sampler. `None` before the first sample, when
-    /// `[indexer] enabled = false`, or when the file is absent. The `ergo_index_db_bytes` Prometheus gauge source.
+    /// Bytes in the published directory and run files. Before migration this
+    /// reports the table database size. Unavailable before the first sample.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_db_bytes: Option<u64>,
     /// Free bytes on the filesystem holding the data dir, from the

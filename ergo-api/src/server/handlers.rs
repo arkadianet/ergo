@@ -155,7 +155,7 @@ ergo_rss_kb {rss_kb}
 # HELP ergo_state_db_bytes On-disk size of state.redb (0 when absent).
 # TYPE ergo_state_db_bytes gauge
 ergo_state_db_bytes {state_db_bytes}
-# HELP ergo_index_db_bytes On-disk size of indexer.redb (0 when indexer disabled/absent).
+# HELP ergo_index_db_bytes Bytes in the published index files or previous table database (0 when unavailable).
 # TYPE ergo_index_db_bytes gauge
 ergo_index_db_bytes {index_db_bytes}
 # HELP ergo_disk_free_bytes Free bytes on the filesystem holding the data dir (0 when undetermined).

@@ -79,7 +79,7 @@ error; poll `GET /api/v1/indexer/status` for that.
 | `ergo_node_storage_errors_indexer_total` | counter | Failed writes to the index database. The indexer stops on the first one. |
 | `ergo_node_storage_errors_peers_total` | counter | Failed writes to the peer address book. |
 | `ergo_state_db_bytes` | gauge | Size of `state.redb`. |
-| `ergo_index_db_bytes` | gauge | Size of `indexer.redb`. |
+| `ergo_index_db_bytes` | gauge | Bytes in published index directories and runs, including parity. Excludes manifests, temporary files and retired generations. Before a file index exists this shows the table database size. |
 | `ergo_disk_free_bytes` | gauge | Free space on the filesystem that holds the data directory. |
 | `ergo_disk_total_bytes` | gauge | Size of that filesystem. |
 | `ergo_rss_kb` | gauge | Resident memory of the process (the working set on Windows). |
