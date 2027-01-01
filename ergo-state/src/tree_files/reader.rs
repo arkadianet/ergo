@@ -192,6 +192,19 @@ impl NodeReader {
         })
     }
 
+    pub(crate) fn begin_at(
+        db: &Database,
+        files: Option<&TreeFiles>,
+        offline: Option<&Path>,
+    ) -> Result<(ReadTransaction, Self), StateError> {
+        if let (None, Some(path)) = (files, offline) {
+            let txn = db.begin_read()?;
+            let nodes = Self::open_offline(path, &txn)?;
+            return Ok((txn, nodes));
+        }
+        Self::begin_read(db, files)
+    }
+
     /// The tree at the block of `txn`, for a command that has `database` open
     /// while no node runs. Changes nothing.
     pub fn open_offline(database: &Path, txn: &ReadTransaction) -> Result<Self, StateError> {

@@ -58,6 +58,7 @@ pub struct ChainStoreReader {
     /// The state tree of `db`; not there if only the database was opened.
     tree_files: Option<Arc<TreeFiles>>,
     block_files: Option<Arc<crate::block_files::BlockFiles>>,
+    offline_path: Option<std::path::PathBuf>,
 }
 
 /// Committed best-full-block tip `(height, id)` decoded from `chain_state_meta`,
@@ -219,7 +220,21 @@ impl ChainStoreReader {
             db,
             tree_files,
             block_files,
+            offline_path: None,
         }
+    }
+
+    /// Open the section files of an exclusively locked offline database.
+    /// This path only inspects the published prefix. It does not run
+    /// block writer recovery.
+    pub fn offline(db: Arc<Database>, path: &std::path::Path) -> Result<Self, StateError> {
+        let mut reader = Self::new_from_db(db);
+        if reader.block_files.is_none() {
+            reader.block_files =
+                crate::block_files::BlockFiles::offline(&reader.db.begin_read()?, path)?;
+        }
+        reader.offline_path = Some(path.to_owned());
+        Ok(reader)
     }
 
     /// Open a [`CommittedSnapshot`] over the committed (durable) state — the
@@ -232,7 +247,11 @@ impl ChainStoreReader {
     /// the in-memory applied tip by the persist-pipeline depth; callers
     /// compare `best_full_block_id()` to their expected parent and retry.
     pub fn committed_snapshot(&self) -> Result<Option<CommittedSnapshot>, StateError> {
-        CommittedSnapshot::open(&self.db)
+        CommittedSnapshot::open_with_blocks(
+            &self.db,
+            self.block_files.clone(),
+            self.offline_path.as_deref(),
+        )
     }
 
     /// Committed best-full-block tip, read directly from `chain_state_meta`.
@@ -930,7 +949,11 @@ impl ChainStoreReader {
     /// Does NOT consult the mempool — that overlay belongs to a
     /// higher-level seam.
     pub fn lookup_box(&self, box_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
-        let (read_txn, nodes) = NodeReader::begin_read(&self.db, self.tree_files.as_deref())?;
+        let (read_txn, nodes) = NodeReader::begin_at(
+            &self.db,
+            self.tree_files.as_deref(),
+            self.offline_path.as_deref(),
+        )?;
 
         let meta_table = match read_txn.open_table(STATE_META) {
             Ok(t) => t,

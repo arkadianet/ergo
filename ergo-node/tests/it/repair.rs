@@ -163,12 +163,17 @@ fn repair_selects_only_eligible_root_and_rechecks_selection() {
     let first = recovery_header(&mut store, parent, 3, 400, false, true);
     store.invalidate_validation_branch(first).unwrap();
     let db = store.db_arc();
-    let preview = inspect_repair(&db.begin_read().unwrap(), Some(1)).unwrap();
+    let preview = inspect_repair(
+        &dir.path().join("state.redb"),
+        &db.begin_read().unwrap(),
+        Some(1),
+    )
+    .unwrap();
     assert_eq!(preview.select(None), Some(first));
     let other = recovery_header(&mut store, g, 2, 500, false, true);
     store.invalidate_validation_branch(other).unwrap();
     // An additional eligible root appeared after the preview.
-    assert!(apply_repair(&db, None, first, Some(1)).is_err());
+    assert!(apply_repair(&dir.path().join("state.redb"), &db, None, first, Some(1)).is_err());
     assert!(store.is_durably_invalid(&first).unwrap());
     drop(db);
     store.shutdown_cleanly().unwrap();
@@ -243,4 +248,23 @@ async fn a_start_lifts_the_marks_of_an_earlier_version() {
         );
         assert_eq!(store.chain_state().best_full_block_id, anchor);
     }
+}
+
+#[test]
+fn offline_preview_counts_file_backed_sections_on_a_rejected_branch() {
+    use ergo_ser::modifier_id::{compute_section_id, TYPE_EXTENSION};
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(&dir);
+    let [_, _, root, _, _] = recovery_chain(&mut store);
+    let id = compute_section_id(TYPE_EXTENSION, &root, &[0; 32]);
+    store
+        .store_block_sections_durable(&root, &[(&id, b"present", TYPE_EXTENSION)])
+        .unwrap();
+    store.invalidate_validation_branch(root).unwrap();
+    store.shutdown_cleanly().unwrap();
+    drop(store);
+    let preview = json(&dir, &[], 2);
+    assert_eq!(preview["heavier"][0]["missing_sections"], 5);
+    let doctor: Value = serde_json::from_str(&invoke(&dir, "doctor", &[], 0)).unwrap();
+    assert_eq!(doctor["repair"], preview);
 }

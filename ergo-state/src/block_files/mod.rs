@@ -111,19 +111,102 @@ pub(crate) fn of(db: &Database) -> Option<Arc<BlockFiles>> {
         .and_then(|(_, f)| f.upgrade())
 }
 
+fn file_table(snapshot: &impl Tables) -> Result<BTreeMap<u64, FileInfo>> {
+    let mut infos = BTreeMap::new();
+    if let Some(files) = snapshot.table(FILES)? {
+        for row in files.iter()? {
+            let (number, info) = row?;
+            infos.insert(number.value(), decode(FileInfo::decode(info.value()))?);
+        }
+    }
+    Ok(infos)
+}
+
+fn load_dictionary(
+    dir: &Path,
+    meta: &Store,
+    infos: &BTreeMap<u64, FileInfo>,
+) -> Result<Arc<Dictionary>> {
+    let dictionary = match infos.first_key_value() {
+        Some((&number, info)) if hex::encode(meta.dictionary) != BUILTIN_HASH => {
+            let name = dir.join(info.stream.name(number));
+            let file = std::fs::File::open(&name).at(&name, "open")?;
+            Arc::new(
+                Dictionary::load(&file, info.stream, number, meta.dictionary)
+                    .at(&name, "read dictionary")?,
+            )
+        }
+        _ => builtin()?,
+    };
+    Ok(dictionary)
+}
+
+/// A database handle on its own has no parent path. It cannot distinguish
+/// a missing section from a file-backed override or a deletion.
+pub(crate) fn require_legacy(tx: &impl Tables) -> Result<()> {
+    if let Some(files) = tx.table(FILES)? {
+        if files.first()?.is_some() {
+            return Err(bad("section reader needs the database's block directory"));
+        }
+    }
+    for table in [catalog::BY_ID, catalog::FRAMES] {
+        if let Some(rows) = tx.table(table)? {
+            if rows.first()?.is_some() {
+                return Err(bad("section reader needs the block catalog"));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl BlockFiles {
+    /// A read-only check under an offline database lock. Do not reserve
+    /// names, repair, truncate, sync or unlink anything in this path.
+    pub(crate) fn offline(tx: &redb::ReadTransaction, path: &Path) -> Result<Option<Arc<Self>>> {
+        let Some(meta) = catalog::meta(tx)? else {
+            require_legacy(tx)?;
+            return Ok(None);
+        };
+        let dir = path
+            .parent()
+            .ok_or_else(|| bad("missing block store parent"))?
+            .join(format!("blocks-{}", hex::encode(meta.id)));
+        let infos = file_table(tx)?;
+        let dictionary = load_dictionary(&dir, &meta, &infos)?;
+        let mut readers = BTreeMap::new();
+        let mut streams = std::collections::BTreeSet::new();
+        for (number, info) in infos {
+            if number == 0 || number >= meta.next {
+                return Err(bad("block file number outside reserved range"));
+            }
+            if info.seal.is_none() && !streams.insert(info.stream) {
+                return Err(bad("two active files for one block stream"));
+            }
+            let name = dir.join(info.stream.name(number));
+            let f = BlockFile::open(&dir, number, info.stream, &dictionary)
+                .at(&name, "open offline")?;
+            f.check_recovered(info).at(&name, "check durable length")?;
+            readers.insert(number, Arc::new(f));
+        }
+        Ok(Some(Arc::new(Self {
+            id: meta.id,
+            dir,
+            dictionary,
+            readers: RwLock::new(readers),
+            writer: Mutex::new(Writer {
+                stopped: Some("read-only inspection".into()),
+                ..Default::default()
+            }),
+            waiting: Mutex::default(),
+        })))
+    }
+
     /// Reserve a name before making the first file, so a cut leaving a
     /// directory or an unpublished number can be cleaned by its owner.
     pub(crate) fn attach(db: &Arc<Database>, path: &Path) -> Result<Arc<Self>> {
         let snapshot = db.begin_read()?;
         let existing = catalog::meta(&snapshot)?;
-        let mut infos = BTreeMap::new();
-        if let Some(files) = snapshot.table(FILES)? {
-            for row in files.iter()? {
-                let (number, info) = row?;
-                infos.insert(number.value(), decode(FileInfo::decode(info.value()))?);
-            }
-        }
+        let infos = file_table(&snapshot)?;
         drop(snapshot);
         let parent = path
             .parent()
@@ -145,17 +228,7 @@ impl BlockFiles {
         if dir.try_exists().at(&dir, "check directory")? {
             writer.claim(&dir)?;
         }
-        let dictionary = match infos.first_key_value() {
-            Some((&number, info)) if hex::encode(meta.dictionary) != BUILTIN_HASH => {
-                let name = dir.join(info.stream.name(number));
-                let file = std::fs::File::open(&name).at(&name, "open")?;
-                Arc::new(
-                    Dictionary::load(&file, info.stream, number, meta.dictionary)
-                        .at(&name, "read dictionary")?,
-                )
-            }
-            _ => builtin()?,
-        };
+        let dictionary = load_dictionary(&dir, &meta, &infos)?;
         if existing.is_none() || meta.dictionary != dictionary.hash() {
             meta.dictionary = dictionary.hash();
             let txn = crate::begin_write_qr(db)?;

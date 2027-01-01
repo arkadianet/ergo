@@ -99,8 +99,16 @@ impl CommittedSnapshot {
     /// commit-atomicity violation and returns `Err(DbCorruption)`, as does
     /// physical corruption of either row.
     pub(crate) fn open(db: &Arc<Database>) -> Result<Option<Self>, StateError> {
+        Self::open_with_blocks(db, crate::block_files::of(db), None)
+    }
+
+    pub(crate) fn open_with_blocks(
+        db: &Arc<Database>,
+        block_files: Option<Arc<crate::block_files::BlockFiles>>,
+        offline_path: Option<&std::path::Path>,
+    ) -> Result<Option<Self>, StateError> {
         let files = crate::redb_util::tree_files_of(db);
-        let (txn, nodes) = NodeReader::begin_read(db, files.as_deref())?;
+        let (txn, nodes) = NodeReader::begin_at(db, files.as_deref(), offline_path)?;
 
         // Read both committed-metadata rows up front so we can distinguish a
         // fresh, pre-genesis store (BOTH absent → `Ok(None)`) from corruption
@@ -132,7 +140,7 @@ impl CommittedSnapshot {
                 let state_meta = StateMeta::deserialize(&sm)?;
                 Ok(Some(Self {
                     db: db.clone(),
-                    block_files: crate::block_files::of(db),
+                    block_files,
                     txn,
                     nodes,
                     chain_state,

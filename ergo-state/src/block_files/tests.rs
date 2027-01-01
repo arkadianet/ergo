@@ -241,3 +241,36 @@ fn recovery_needs_exclusive_access_to_this_block_directory() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn offline_readers_require_the_catalog_and_leave_a_crash_tail_alone() -> Result<()> {
+    use crate::{reader::ChainStoreReader, store::StateStore};
+    use std::io::Write;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("state.redb");
+    let mut store = StateStore::open(&path)?;
+    store.initialize_genesis(&[])?;
+    let id = [31; 32];
+    store.store_block_sections_durable(&[99; 32], &[(&id, b"file only", 102)])?;
+    let file = of(&store.db_arc()).unwrap().dir.join(Stream::Body.name(1));
+    store.shutdown_cleanly()?;
+    drop(store);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap()
+        .write_all(b"not committed")
+        .unwrap();
+    let original = std::fs::read(&file).unwrap();
+    let db = Arc::new(Database::open(&path).unwrap());
+    let bare = ChainStoreReader::new_from_db(db.clone());
+    assert!(bare.get_block_section(&id).is_err());
+    assert!(bare.block_sections_exist(&[id]).is_err());
+    let reader = ChainStoreReader::offline(db.clone(), &path)?;
+    assert_eq!(reader.get_block_section(&id)?.unwrap(), b"file only");
+    let snapshot = reader.committed_snapshot()?.unwrap();
+    assert_eq!(snapshot.block_section(&id)?.unwrap(), b"file only");
+    drop((snapshot, reader, bare, db));
+    assert_eq!(std::fs::read(file).unwrap(), original);
+    Ok(())
+}

@@ -51,12 +51,13 @@ pub(crate) fn open_with<'a>(
 ) -> Result<ReadSections<'a>, redb::TableError> {
     let legacy = match txn.open_table(BLOCK_SECTIONS) {
         Ok(t) => Some(t),
-        Err(redb::TableError::TableDoesNotExist(_)) if files.is_some() => None,
+        Err(redb::TableError::TableDoesNotExist(_)) => None,
         Err(e) => return Err(e),
     };
     Ok(Sections { txn, files, legacy })
 }
 
+#[cfg(test)]
 pub(crate) fn open(txn: &ReadTransaction) -> Result<ReadSections<'_>, redb::TableError> {
     open_with(txn, None)
 }
@@ -72,6 +73,7 @@ pub(super) fn in_write_with<'a>(
     })
 }
 
+#[cfg(test)]
 pub(super) fn in_write(txn: &WriteTransaction) -> Result<WriteSections<'_>, StateError> {
     in_write_with(txn, None)
 }
@@ -99,6 +101,9 @@ impl<Tx: Tables, T: ReadableTable<&'static [u8], &'static [u8]>> Sections<'_, Tx
                 Lookup::Deleted => return Ok(None),
                 Lookup::Stored(_, bytes) => return Ok(Some(SectionBytes::File(bytes))),
             }
+        }
+        if self.files.is_none() {
+            crate::block_files::require_legacy(self.txn)?;
         }
         let Some(legacy) = &self.legacy else {
             return Ok(None);
@@ -204,25 +209,30 @@ pub(crate) fn remove(
 /// backfill already obtained the headers from the header table.
 pub(super) struct Backfill<'a> {
     sections: WriteSections<'a>,
-    tags: redb::Table<'a, &'static [u8], u8>,
 }
 
 impl<'a> Backfill<'a> {
-    pub(super) fn open(txn: &'a WriteTransaction) -> Result<Self, StateError> {
+    pub(super) fn open(
+        txn: &'a WriteTransaction,
+        files: Option<&'a BlockFiles>,
+    ) -> Result<Self, StateError> {
         Ok(Self {
-            sections: in_write(txn)?,
-            tags: txn.open_table(MODIFIER_TYPE_INDEX)?,
+            sections: in_write_with(txn, files)?,
         })
     }
 
     pub(super) fn tag_if_missing(&mut self, id: &[u8; 32], kind: u8) -> Result<bool, StateError> {
-        if self.tags.get(id.as_slice())?.is_some() {
+        let tx = self.sections.txn;
+        // Release the table handle before the section lookup. It may
+        // need to consult this very table inside the same write.
+        if tag_of(tx, id)?.is_some() {
             return Ok(false);
         }
         if kind != TYPE_HEADER && !self.sections.contains(id)? {
             return Ok(false);
         }
-        self.tags.insert(id.as_slice(), kind)?;
+        tx.open_table(MODIFIER_TYPE_INDEX)?
+            .insert(id.as_slice(), kind)?;
         Ok(true)
     }
 }
@@ -494,7 +504,7 @@ mod tests {
         let txn = db.begin_write()?;
         insert_untagged(&txn, &present, b"before tags")?;
         {
-            let mut pending = Backfill::open(&txn)?;
+            let mut pending = Backfill::open(&txn, None)?;
             assert!(pending.tag_if_missing(&header, TYPE_HEADER)?);
             assert!(pending.tag_if_missing(&present, TYPE_EXTENSION)?);
             assert!(!pending.tag_if_missing(&present, TYPE_AD_PROOFS)?);
