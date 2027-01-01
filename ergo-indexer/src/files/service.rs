@@ -32,6 +32,7 @@ impl Service {
         reader: ChainStoreReader,
         cancel: Arc<AtomicBool>,
         ready: impl Fn() -> Result<bool> + Send + 'static,
+        check_space: impl Fn(u64) -> Result<()> + Send + Sync + 'static,
     ) -> Result<(Queries, IndexerWorker)> {
         let publication = Publication::default();
         let queries = Queries::new(publication.clone(), reader.clone());
@@ -39,6 +40,12 @@ impl Service {
             let open = || {
                 if !ready()? {
                     return Ok(None);
+                }
+                // A new directory can make a migration look complete. Leave
+                // it absent until we have space to start. Reopen existing
+                // indexes even when full so they can retire unused files.
+                if !self.path.try_exists()? {
+                    check_space(0)?;
                 }
                 let chain = Chain::open(&reader)?;
                 Follower::open(
@@ -58,6 +65,7 @@ impl Service {
                         let height = follower.sealed().height;
                         publication.replace(height, None);
                         follower.publication = publication;
+                        follower = follower.with_space_check(check_space);
                         if let Some(observer) = self.observer {
                             follower = follower.with_observer(observer, self.replay_through);
                         }
@@ -96,6 +104,9 @@ mod tests {
         let path = root.path().join("index.files");
         let ready = Arc::new(AtomicBool::new(false));
         let check = ready.clone();
+        let available = Arc::new(AtomicBool::new(false));
+        let space = available.clone();
+        let (checked, refused) = std::sync::mpsc::channel();
         let (queries, worker) = Service {
             path: path.clone(),
             genesis: vec![],
@@ -106,14 +117,27 @@ mod tests {
             observer: None,
             replay_through: 0,
         }
-        .start(state.reader_handle(), Arc::default(), move || {
-            Ok(check.load(Ordering::Acquire))
-        })?;
+        .start(
+            state.reader_handle(),
+            Arc::default(),
+            move || Ok(check.load(Ordering::Acquire)),
+            move |temporary| {
+                if !space.load(Ordering::Acquire) {
+                    let _ = checked.send(temporary);
+                    return Err(std::io::ErrorKind::StorageFull.into());
+                }
+                Ok(())
+            },
+        )?;
         let waiting = queries.request_view().unwrap();
         assert_eq!(waiting.status(), IndexerStatus::Syncing);
         assert!(waiting.indexed_tip().unwrap_err().is_store_unavailable());
         assert!(!path.try_exists()?);
         ready.store(true, Ordering::Release);
+        assert_eq!(refused.recv_timeout(Duration::from_secs(10)).unwrap(), 0);
+        assert!(!path.try_exists()?);
+        assert_eq!(waiting.status(), IndexerStatus::Syncing);
+        available.store(true, Ordering::Release);
         let until = Instant::now() + Duration::from_secs(10);
         while queries.status() != IndexerStatus::CaughtUp {
             assert!(Instant::now() < until, "index did not start");

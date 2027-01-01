@@ -519,3 +519,48 @@ fn a_mixed_handoff_groups_only_the_holes_up_to_the_step_limit() -> Result<()> {
     assert_eq!(f.tip(), chain.tip());
     Ok(())
 }
+
+#[test]
+fn a_low_volume_pauses_writes_but_a_deferred_merge_keeps_serving() -> Result<()> {
+    use std::io::ErrorKind;
+    let dir = tempfile::tempdir()?;
+    let mut chain = Branch::default();
+    chain.extend(GROUP + 200, TREE_A);
+    let available = Arc::new(AtomicU32::new(0));
+    let status = available.clone();
+    let mut task = chain
+        .follower(dir.path(), &Feed::new(0))?
+        .with_space_check(move |extra| match status.load(Relaxed) {
+            0 => Err(ErrorKind::StorageFull.into()),
+            1 if extra > 0 => Err(ErrorKind::StorageFull.into()),
+            _ => Ok(()),
+        });
+    assert_eq!(
+        task.step(&chain, GROUP + 200).unwrap_err().kind(),
+        ErrorKind::StorageFull
+    );
+    assert_eq!(task.tip().height, 0);
+    assert!(task.publication().pin(&chain, 0)?.is_none());
+    available.store(1, Relaxed);
+    assert_eq!(task.step(&chain, GROUP + 200)?.sealed, GROUP);
+    chain.extend(2 * GROUP + 200, TREE_A);
+    assert_eq!(task.step(&chain, GROUP)?.sealed, GROUP);
+    for _ in 0..4 {
+        assert!(!task.step(&chain, 0)?.merged);
+        assert_eq!(
+            task.publication().pin(&chain, 0)?.unwrap().tip().anchor,
+            chain.tip()
+        );
+    }
+    available.store(2, Relaxed);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !task.step(&chain, 0)?.merged {
+        assert!(std::time::Instant::now() < until);
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        task.publication().pin(&chain, 0)?.unwrap().tip().anchor,
+        chain.tip()
+    );
+    Ok(())
+}
