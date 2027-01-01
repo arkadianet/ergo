@@ -61,10 +61,9 @@ pub struct ApiStatus {
     /// scenario an operator most needs it to keep moving.
     #[serde(default)]
     pub storage_errors_state_total: u64,
-    /// Same as `storage_errors_state_total`, scoped to the indexer's own
-    /// redb (the `ergo_node_storage_errors_indexer_total` Prometheus
-    /// counter source). `0` when the indexer is disabled. Also LIVE-read,
-    /// same as `storage_errors_state_total` — see that field's doc.
+    /// File I/O failures while opening or following the index since startup.
+    /// The `ergo_node_storage_errors_indexer_total` counter excludes pauses
+    /// to preserve free space. Read live, zero when indexing is disabled.
     #[serde(default)]
     pub storage_errors_indexer_total: u64,
     /// Same as `storage_errors_state_total`, scoped to the peer address

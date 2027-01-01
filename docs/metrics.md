@@ -76,7 +76,7 @@ error; poll `GET /api/v1/indexer/status` for that.
 | Metric | Type | Meaning |
 |---|---|---|
 | `ergo_node_storage_errors_state_total` | counter | Failed writes to the state database. Restart the node when it is above 0. |
-| `ergo_node_storage_errors_indexer_total` | counter | Failed writes to the index database. The indexer stops on the first one. |
+| `ergo_node_storage_errors_indexer_total` | counter | File I/O failures while opening or following the index. The worker retries. Waiting for the free-space reserve does not increment this counter. |
 | `ergo_node_storage_errors_peers_total` | counter | Failed writes to the peer address book. |
 | `ergo_state_db_bytes` | gauge | Size of `state.redb`. |
 | `ergo_index_db_bytes` | gauge | Bytes in published index directories and runs, including parity. Excludes manifests, temporary files and retired generations. Before a file index exists this shows the table database size. |

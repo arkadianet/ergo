@@ -68,7 +68,7 @@ ergo_node_block_apply_errors_total {apply_errs}
 # HELP ergo_node_storage_errors_state_total Redb/persist failures surfaced from the state store since node start.
 # TYPE ergo_node_storage_errors_state_total counter
 ergo_node_storage_errors_state_total {storage_errors_state}
-# HELP ergo_node_storage_errors_indexer_total Redb/persist failures surfaced from the indexer store since node start.
+# HELP ergo_node_storage_errors_indexer_total File I/O failures opening or following the index since node start.
 # TYPE ergo_node_storage_errors_indexer_total counter
 ergo_node_storage_errors_indexer_total {storage_errors_indexer}
 # HELP ergo_node_storage_errors_peers_total Redb/persist failures surfaced from the peer address book since node start.

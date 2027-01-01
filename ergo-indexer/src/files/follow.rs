@@ -420,6 +420,7 @@ impl Follower {
                 Err(e) => {
                     self.publication.replace(self.tip().height, None);
                     self.ready = false;
+                    super::service::report_io("index_files_follow", Some(self.tip().height), &e);
                     if last_failure != Some(e.kind()) {
                         tracing::warn!(%e, height=self.tip().height, "file index paused");
                         last_failure = Some(e.kind());
