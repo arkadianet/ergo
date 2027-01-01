@@ -349,7 +349,7 @@ impl StateStore {
             write_txn.set_durability(redb::Durability::None)?;
             let mut written_in_chunk: usize = 0;
             {
-                let mut tags = sections::Backfill::open(&write_txn)?;
+                let mut tags = sections::Backfill::open(&write_txn, Some(&self.block_files))?;
                 for (header_id, header_bytes) in chunk.iter() {
                     if tags.tag_if_missing(header_id, TYPE_HEADER)? {
                         written_in_chunk += 1;

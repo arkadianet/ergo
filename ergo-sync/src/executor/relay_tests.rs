@@ -353,6 +353,43 @@ fn competing_fixture() -> (
 }
 
 #[test]
+fn a_complete_replacement_leaves_the_download_buffer_before_the_fork_wins() {
+    let (_dir, mut store, ids, old3) = competing_fixture();
+    let mut executor = SyncExecutor::new(
+        ProtocolParams::mainnet_default(),
+        DifficultyParams::mainnet(),
+    );
+    let mut coordinator = SyncCoordinator::new(3);
+    assert_eq!(store.get_header_id_at_height(2).unwrap(), Some(ids[1]));
+    let parent = executor.expected_sections(&store, ids[1]).unwrap().unwrap();
+    let tip = executor.expected_sections(&store, ids[2]).unwrap().unwrap();
+    let withheld = store
+        .get_block_section(&tip.transactions_id)
+        .unwrap()
+        .unwrap();
+    withhold_transactions(&store, tip.transactions_id);
+    let tx = parent.transactions_id;
+    let bytes = store.get_block_section(&tx).unwrap().unwrap();
+    withhold_transactions(&store, tx);
+    assert!(store
+        .receive_block_section(tx, bytes.clone(), 102)
+        .unwrap()
+        .is_empty());
+    let reader = store.reader_handle();
+    assert!(!reader.block_sections_exist(&[tx]).unwrap());
+    executor.handle_assemble_block(&ids[1], &mut store, &mut coordinator);
+    assert_eq!(store.chain_state_meta().best_full_block_id, old3);
+    assert!(reader.block_sections_exist(&[tx]).unwrap());
+    assert_eq!(reader.get_block_section(&tx).unwrap(), Some(bytes));
+    assert!(store
+        .receive_block_section(tip.transactions_id, withheld, 102)
+        .unwrap()
+        .is_empty());
+    executor.handle_assemble_block(&ids[2], &mut store, &mut coordinator);
+    assert_eq!(store.chain_state_meta().best_full_block_id, ids[2]);
+}
+
+#[test]
 fn missing_replacement_sections_preserve_tip_until_complete_better_chain() {
     let (_dir, mut store, ids, old3) = competing_fixture();
     let raw = store.get_header(&ids[2]).unwrap().unwrap();
@@ -531,15 +568,8 @@ fn digest_executor_adopts_shorter_heavier_chain_after_restart() {
 }
 
 fn withhold_transactions(store: &ergo_state::StateBackendKind, section_id: [u8; 32]) {
-    let db = store.db_arc();
-    let txn = db.begin_write().unwrap();
-    {
-        let mut table = txn
-            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new("block_sections"))
-            .unwrap();
-        table.remove(&section_id[..]).unwrap();
-    }
-    txn.commit().unwrap();
+    assert!(store.delete_block_section(&section_id).unwrap());
+    assert!(store.get_block_section(&section_id).unwrap().is_none());
 }
 
 #[test]
@@ -619,7 +649,29 @@ fn complete_side_branch_can_beat_full_tip_while_best_headers_withhold_bodies() {
         DifficultyParams::mainnet(),
     );
     let mut coordinator = SyncCoordinator::new(3);
+    // A queued assembly notification can outlive one of the two
+    // deliveries. The other section must stay in memory until complete.
+    let expected = executor.expected_sections(&store, ids[2]).unwrap().unwrap();
+    let tx = expected.transactions_id;
+    let ext = expected.extension_id;
+    let transactions = store.get_block_section(&tx).unwrap().unwrap();
+    let extension = store.get_block_section(&ext).unwrap().unwrap();
+    withhold_transactions(&store, tx);
+    assert!(store.delete_block_section(&ext).unwrap());
+    assert!(store
+        .receive_block_section(tx, transactions, 102)
+        .unwrap()
+        .is_empty());
     executor.handle_assemble_block(&ids[2], &mut store, &mut coordinator);
+    let reader = store.reader_handle();
+    assert!(!reader.block_sections_exist(&[tx]).unwrap());
+    assert!(reader.sections_available_for_apply(&[tx]).unwrap());
+    assert!(store
+        .receive_block_section(ext, extension, 108)
+        .unwrap()
+        .is_empty());
+    executor.handle_assemble_block(&ids[2], &mut store, &mut coordinator);
+    assert!(reader.block_sections_exist(&[tx, ext]).unwrap());
     assert_eq!(store.chain_state_meta().best_full_block_id, ids[2]);
     assert_eq!(store.chain_state_meta().best_header_id, withheld_tip);
     assert_eq!(executor.take_applied_blocks(), ids[1..]);

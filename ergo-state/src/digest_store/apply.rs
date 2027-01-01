@@ -16,6 +16,27 @@ use super::{
 };
 
 impl DigestStateStore {
+    pub(crate) fn store_submitted_block(
+        &mut self,
+        id: &[u8; 32],
+        bytes: &[u8],
+        meta: &HeaderMeta,
+        new_best: Option<(u32, Vec<u8>)>,
+        sections: &[crate::SectionRef<'_>],
+    ) -> Result<(), StateError> {
+        let mut chain = self.chain_state.clone();
+        self.headers.store_header_and_sections(
+            id,
+            bytes,
+            meta,
+            new_best,
+            &mut chain,
+            Some(sections),
+        )?;
+        self.chain_state = chain;
+        Ok(())
+    }
+
     /// Apply a block in digest mode. Atomically commits
     /// `(DIGEST_HISTORY[prev_height], CHAIN_STATE_HISTORY[prev_height],
     /// STATE_META["root_digest"], CHAIN_STATE_META["chain_state"],
@@ -285,6 +306,7 @@ impl crate::backend::HeaderSectionStore for DigestStateStore {
             },
         )?;
         self.chain_state = cs_after;
+        self.block_files.discard_headers(&invalidated);
         Ok(invalidated)
     }
     fn best_valid_header(&self) -> Result<Option<crate::BestHeader>, StateError> {
@@ -321,7 +343,9 @@ impl crate::backend::HeaderSectionStore for DigestStateStore {
         crate::reader::ChainStoreReader::new(self.db.clone())
     }
     fn shutdown_cleanly(&mut self) -> Result<(), StateError> {
-        // No persist pipeline to drain.
+        // Even without a persist worker, light section writes can
+        // still be unsynced. Surface a failed barrier to the caller.
+        crate::begin_write_qr(&self.db)?.commit()?;
         Ok(())
     }
 }

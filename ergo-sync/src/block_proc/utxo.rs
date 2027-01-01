@@ -6,16 +6,15 @@ use std::time::{Duration, Instant};
 
 use tracing::debug;
 
-use ergo_primitives::digest::{blake2b256, Digest32, ModifierId};
+use ergo_primitives::digest::{blake2b256, Digest32};
 use ergo_primitives::reader::VlqReader;
-use ergo_primitives::writer::VlqWriter;
-use ergo_ser::ad_proofs::{read_ad_proofs, write_ad_proofs, ADProofs};
+use ergo_ser::ad_proofs::read_ad_proofs;
 use ergo_ser::block_transactions::{
     read_block_transactions_with_group_elements, BlockTransactions,
 };
 use ergo_ser::extension::{read_extension, Extension};
 use ergo_ser::header::{read_header, Header};
-use ergo_ser::modifier_id::{compute_section_id, ExpectedSections, TYPE_AD_PROOFS, TYPE_EXTENSION};
+use ergo_ser::modifier_id::{compute_section_id, ExpectedSections, TYPE_EXTENSION};
 use ergo_state::store::{StateError, StateStore};
 use ergo_validation::block::{
     validate_full_block_parallel_with_group_elements, BlockValidationContext, BlockValidationError,
@@ -615,22 +614,6 @@ fn run_block_utxo(
     let t_validate = t0.elapsed();
     let tx_count = checked_block.transactions().len();
 
-    if let Some(proof_bytes) = retained_proof {
-        let mut writer = VlqWriter::new();
-        write_ad_proofs(
-            &mut writer,
-            &ADProofs {
-                header_id: ModifierId::from_bytes(*header_id),
-                proof_bytes,
-            },
-        );
-        store.store_block_section_typed(
-            &expected.ad_proofs_id,
-            &writer.result(),
-            TYPE_AD_PROOFS,
-        )?;
-    }
-
     // 9. Apply to UTXO state. apply_block now derives height/header_id/
     // expected_state_root from the embedded CheckedHeader, so we don't
     // pass them separately.
@@ -651,6 +634,9 @@ fn run_block_utxo(
                         | StateError::InternalInvariant { .. }
                 );
             })?,
+        None if retained_proof.is_some() => {
+            store.apply_block_with_proof(&checked_block, voted_params_row, retained_proof)?
+        }
         None => store.apply_block(&checked_block, voted_params_row)?,
     }
     if mode2_trust_consumed {
@@ -711,9 +697,11 @@ mod tests {
     use super::*;
     use ergo_primitives::digest::{Digest32, ModifierId};
     use ergo_primitives::reader::VlqReader;
+    use ergo_primitives::writer::VlqWriter;
     use ergo_ser::address::NetworkPrefix;
     use ergo_ser::ergo_box::{serialize_ergo_box, ErgoBoxCandidate};
     use ergo_ser::ergo_tree::read_ergo_tree;
+    use ergo_ser::modifier_id::TYPE_AD_PROOFS;
     use ergo_ser::register::{AdditionalRegisters, RegisterValue};
     use ergo_ser::sigma_value::read_constant;
     use ergo_state::store::StateStore;
@@ -792,11 +780,13 @@ mod tests {
     }
 
     /// Store at mainnet h=1: real genesis boxes + real block-1 tx applied.
-    fn store_at_height_1() -> StateStore {
+    fn store_at_height_1() -> (StateStore, tempfile::TempDir) {
         store_at_height_1_with(ergo_validation::VotingSettings::mainnet())
     }
 
-    fn store_at_height_1_with(voting: ergo_validation::VotingSettings) -> StateStore {
+    fn store_at_height_1_with(
+        voting: ergo_validation::VotingSettings,
+    ) -> (StateStore, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let mut store = StateStore::open_with_cache_launch_voting(
             dir.path().join("state.redb").as_path(),
@@ -863,11 +853,8 @@ mod tests {
                 &[tx1],
             )
             .unwrap();
-        // Keep the tempdir alive for the store's lifetime via leak-by-forget
-        // semantics is unnecessary: StateStore owns its redb handle and the
-        // dir only needs to outlive `store`, which it does within this scope.
-        drop(dir); // redb file already opened; deletion deferred to scope end
-        store
+        // The store creates block files as sections arrive.
+        (store, dir)
     }
 
     fn read_transaction_from_hex(hex_str: &str) -> ergo_ser::transaction::Transaction {
@@ -890,7 +877,7 @@ mod tests {
 
     #[test]
     fn epoch_votes_follow_block_ancestors_when_best_headers_are_another_branch() {
-        let mut store = store_at_height_1();
+        let (mut store, _dir) = store_at_height_1();
         let genesis = header_at(1);
         let (bytes, genesis_id) = ergo_ser::header::serialize_header(&genesis).unwrap();
         store
@@ -955,7 +942,7 @@ mod tests {
         // The epoch before the snapshot is not stored. Its votes are not read
         // while the active parameters are still the launch ones; from the
         // second epoch start on, a missing ancestor is an error.
-        let store = store_at_height_1();
+        let (store, _dir) = store_at_height_1();
         let launch = ergo_validation::scala_launch();
         assert_eq!(launch.epoch_start_height, 0);
         assert_eq!(store.active_params().epoch_start_height, 0);
@@ -1030,7 +1017,8 @@ mod tests {
         params: &ergo_validation::ActiveProtocolParameters,
         disabled: &[u16],
     ) -> Result<(), BlockProcessError> {
-        let (mut store, id) = store_with_epoch_start(after_snapshot, 2, vote, params, disabled);
+        let (mut store, id, _dir) =
+            store_with_epoch_start(after_snapshot, 2, vote, params, disabled);
         let fallback = ProtocolParams::mainnet_default();
         process_block_utxo(&mut store, &id, &fallback, None, None, None, None).map(|_| ())
     }
@@ -1043,7 +1031,7 @@ mod tests {
         vote: i8,
         params: &ergo_validation::ActiveProtocolParameters,
         disabled: &[u16],
-    ) -> (StateStore, [u8; 32]) {
+    ) -> (StateStore, [u8; 32], tempfile::TempDir) {
         use ergo_primitives::writer::VlqWriter;
         use ergo_ser::block_transactions::{write_block_transactions, BlockTransactions};
         use ergo_ser::extension::{write_extension, Extension, ExtensionField};
@@ -1052,7 +1040,7 @@ mod tests {
             voting_length,
             ..ergo_validation::VotingSettings::mainnet()
         };
-        let mut store = store_at_height_1_with(voting);
+        let (mut store, dir) = store_at_height_1_with(voting);
         if after_snapshot {
             store.arm_mode2_trust_first_epoch_for_test().unwrap();
         }
@@ -1118,7 +1106,7 @@ mod tests {
         ] {
             store.store_block_section(&section, &bytes).unwrap();
         }
-        (store, id)
+        (store, id, dir)
     }
 
     /// Rolling back the first block after a snapshot brings the launch values
@@ -1126,7 +1114,7 @@ mod tests {
     #[test]
     fn first_epoch_start_after_a_snapshot_is_judged_alike_after_a_rollback() {
         let launch = ergo_validation::scala_launch();
-        let (mut store, id) = store_with_epoch_start(true, 1, -4, &launch, &[215]);
+        let (mut store, id, _dir) = store_with_epoch_start(true, 1, -4, &launch, &[215]);
         let fallback = ProtocolParams::mainnet_default();
         process_block_utxo(&mut store, &id, &fallback, None, None, None, None).unwrap();
         assert!(!store.is_mode2_trust_first_epoch_armed());
@@ -1191,7 +1179,7 @@ mod tests {
         use ergo_validation::block::BlockValidationError;
         use ergo_validation::ValidationError;
 
-        let mut store = store_at_height_1();
+        let (mut store, _dir) = store_at_height_1();
         let mut tx = tx_at(2);
         if no_inputs {
             tx.inputs.clear();
@@ -1310,7 +1298,7 @@ mod tests {
         // h=1 tree must emit proof bytes whose blake2b256 equals the root
         // mainnet declared in header 2. This is exactly what
         // process_block_utxo now enforces on every block.
-        let store = store_at_height_1();
+        let (store, _dir) = store_at_height_1();
         let h2 = header_at(2);
         let tx2 = tx_at(2);
 
@@ -1328,7 +1316,7 @@ mod tests {
         // A mutated tx produces different AVL operations ⇒ a different
         // proofHash ⇒ the declared root no longer binds. This is the exact
         // property that makes forged receipt/seal pairs impossible.
-        let store = store_at_height_1();
+        let (store, _dir) = store_at_height_1();
         let h2 = header_at(2);
         let mut tx2 = tx_at(2);
         tx2.output_candidates[0].value += 1;
@@ -1423,7 +1411,7 @@ mod tests {
 
     #[test]
     fn local_proof_validation_rejects_wrong_header_commitment() {
-        let mut store = store_at_height_1();
+        let (mut store, _dir) = store_at_height_1();
         let parent_root = store.root_digest();
         passes();
         let (result, expected) = process_block_2_with(&mut store, tx_at(2), Some([0xAA; 32]));
@@ -1446,7 +1434,7 @@ mod tests {
         let mut invalid = tx_at(2);
         invalid.inputs.clear();
         for (proof_root, wrong_proof) in [(Some([0xAA; 32]), true), (None, false)] {
-            let mut store = store_at_height_1();
+            let (mut store, _dir) = store_at_height_1();
             let parent_root = store.root_digest();
             let (result, _) = process_block_2_with(&mut store, invalid.clone(), proof_root);
             assert_eq!(
@@ -1494,11 +1482,12 @@ mod tests {
         ];
         for (name, tx) in cases {
             let own_proof = store_at_height_1()
+                .0
                 .regenerate_ad_proofs(std::slice::from_ref(&tx))
                 .ok()
                 .map(|(_, proof)| *blake2b256(&proof).as_bytes());
             for proof_root in [Some([0xAA; 32]), own_proof].into_iter().flatten() {
-                let mut store = store_at_height_1();
+                let (mut store, _dir) = store_at_height_1();
                 let parent_root = store.root_digest();
                 let (id, _) = store_block_2_with(&mut store, tx.clone(), Some(proof_root));
                 let params = ProtocolParams::mainnet_default();
@@ -1518,7 +1507,7 @@ mod tests {
 
     #[test]
     fn a_box_that_can_be_read_again_takes_a_second_pass() {
-        let store = store_at_height_1();
+        let (store, _dir) = store_at_height_1();
         let present = tx_at(2).inputs[0].box_id;
         let missing = |id: &Digest32| BlockProcessError::TransactionValidation {
             tx_id: [0; 32],
@@ -1539,10 +1528,67 @@ mod tests {
     }
 
     #[test]
+    fn peer_sections_are_published_by_the_block_that_uses_them() {
+        use ergo_state::HeaderSectionStore;
+        for pipeline in [false, true] {
+            let (mut store, dir) = store_at_height_1();
+            store.set_ad_proofs_suffix_length(Some(10), false);
+            let (id, expected) = store_block_2_with(&mut store, tx_at(2), None);
+            let reader = store.reader_handle();
+            let mut backend = ergo_state::StateBackendKind::Utxo(store);
+            let mut original = vec![];
+            for (section, kind) in [
+                (expected.extension_id, 108),
+                (expected.transactions_id, 102),
+            ] {
+                let bytes = backend.get_block_section(&section).unwrap().unwrap();
+                assert!(backend.delete_block_section(&section).unwrap());
+                original.push((section, bytes.clone()));
+                assert!(backend
+                    .receive_block_section(section, bytes.clone(), kind)
+                    .unwrap()
+                    .is_empty());
+                assert_eq!(backend.get_block_section(&section).unwrap().unwrap(), bytes);
+                assert!(reader.get_block_section(&section).unwrap().is_none());
+            }
+            let store = backend.as_utxo_mut().unwrap();
+            if pipeline {
+                store.enable_persist_pipeline(4).unwrap();
+            }
+            process_block_utxo(
+                store,
+                &id,
+                &ProtocolParams::mainnet_default(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            store.flush_persist_pipeline().unwrap();
+            assert_eq!(store.height(), 2);
+            for (section, wire) in &original {
+                assert_eq!(&reader.get_block_section(section).unwrap().unwrap(), wire);
+            }
+            assert!(reader
+                .get_block_section(&expected.ad_proofs_id)
+                .unwrap()
+                .is_some());
+            drop(reader);
+            drop(backend);
+            let mut reopened = StateStore::open(&dir.path().join("state.redb")).unwrap();
+            assert_eq!(reopened.root_digest(), header_at(2).state_root);
+            for (section, wire) in original {
+                assert_eq!(reopened.get_block_section(&section).unwrap().unwrap(), wire);
+            }
+        }
+    }
+
+    #[test]
     fn an_applied_block_keeps_the_regenerated_proof() {
         // Block 2 as mined, with and without the persist worker.
         for pipeline in [false, true] {
-            let mut store = store_at_height_1();
+            let (mut store, _dir) = store_at_height_1();
             store.set_ad_proofs_suffix_length(Some(10), false);
             for height in 1..=2 {
                 let bytes = ergo_ser::header::serialize_header(&header_at(height))

@@ -265,6 +265,11 @@ impl Frame {
         Ok(Header::parse(stream, bytes)?.len())
     }
 
+    pub(super) fn checked_parts(stream: Stream, bytes: &[u8]) -> Result<Vec<Part>> {
+        let (_, parts, _) = Decoder::checked(stream, bytes)?;
+        Ok(parts)
+    }
+
     pub fn parts(&self) -> &[Part] {
         &self.parts
     }
@@ -280,18 +285,35 @@ impl Frame {
 /// One decompression context per reader, borrowing the store dictionary.
 pub struct Decoder<'a> {
     zstd: Decompressor<'a>,
+    dictionary_id: u32,
 }
 
 impl<'a> Decoder<'a> {
     pub fn new(dictionary: &'a Dictionary) -> Result<Self> {
         let mut zstd = Decompressor::with_prepared_dictionary(&dictionary.decompress)?;
         zstd.window_log_max(20)?;
-        Ok(Self { zstd })
+        Ok(Self {
+            zstd,
+            dictionary_id: dictionary.zstd_id,
+        })
     }
 
     /// Decode exactly one frame. For read-back, backup and repair, also
     /// compare the whole encoded frame with its independently stored hash.
     pub fn decode(&mut self, stream: Stream, bytes: &[u8]) -> Result<Frame> {
+        let (h, parts, stored) = Self::checked(stream, bytes)?;
+        let payload = if h.codec == 0 {
+            stored.to_vec()
+        } else {
+            self.decompress(stored, h.raw)?
+        };
+        if crc32fast::hash(&payload) != h.payload_crc {
+            return Err(invalid("decoded block frame CRC mismatch"));
+        }
+        Ok(Frame { parts, payload })
+    }
+
+    fn checked(stream: Stream, bytes: &[u8]) -> Result<(Header, Vec<Part>, &[u8])> {
         let h = Header::parse(stream, bytes)?;
         if bytes.len() != h.len() || frame_crc(bytes) != h.crc {
             return Err(invalid("block frame length or CRC mismatch"));
@@ -312,15 +334,7 @@ impl<'a> Decoder<'a> {
         }
         let stored = c.take(h.stored)?;
         c.end()?;
-        let payload = if h.codec == 0 {
-            stored.to_vec()
-        } else {
-            self.decompress(stored, h.raw)?
-        };
-        if crc32fast::hash(&payload) != h.payload_crc {
-            return Err(invalid("decoded block frame CRC mismatch"));
-        }
-        Ok(Frame { parts, payload })
+        Ok((h, parts, stored))
     }
 
     fn decompress(&mut self, bytes: &[u8], length: usize) -> Result<Vec<u8>> {
@@ -328,6 +342,7 @@ impl<'a> Decoder<'a> {
             return Err(invalid("invalid Zstd header"));
         };
         if h.frameType != FrameType::ZSTD_frame
+            || (h.dictID != 0 && h.dictID != self.dictionary_id)
             || h.windowSize > MAX_RAW as u64
             || (h.frameContentSize != zstd_safe::CONTENTSIZE_UNKNOWN
                 && h.frameContentSize != length as u64)

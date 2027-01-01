@@ -433,7 +433,13 @@ impl StateStore {
 
         // Legacy databases may lack the restored tip row even after startup
         // recovered the newer tip. Recover before publishing the rollback.
-        super::emission::recover_identity(&write_txn, &new_tip_id, 4096, self.network)?;
+        super::emission::recover_identity(
+            &self.block_files,
+            &write_txn,
+            &new_tip_id,
+            4096,
+            self.network,
+        )?;
 
         // Voted parameters: drop every row whose key is strictly above
         // the rollback target. Genesis row at key 0 is preserved.
@@ -448,6 +454,7 @@ impl StateStore {
             }
         })?;
 
+        self.block_files.rollback(&write_txn, target_height)?;
         tree_record.commit(write_txn, true)?;
         // Mutation after successful commit.
         // An earlier rollback can have been from a higher tip.

@@ -45,7 +45,10 @@ and F are zero. A new, empty index can start without a manifest.
 1. Resolve the durable applied height **and header ID**. Persist only
    complete, aligned groups of 512 blocks strictly outside the retained
    rollback window and no higher than the durable chain. Catch-up can
-   seal four groups together. A directory always covers one group.
+   seal four groups together. A retry of a possibly published manifest
+   or a merge at the same sealed height rechecks both applied IDs and
+   the durable height. Only a new seal advances the rollback boundary.
+   A directory always covers one group.
    A run covers `512 * 2^k` blocks, beginning at one plus a multiple
    of its span. The small [fixtures](../test-vectors/storage-v1/README.md)
    use short intervals solely to exercise the byte encodings.
@@ -54,12 +57,17 @@ and F are zero. A new, empty index can start without a manifest.
    a temporary file, sync it, rename to A, sync the directory. Repeat for B
    with identical bytes. Advance the view and retire old files only after
    both copies are durable and the old readers have finished.
+   A failure before the first rename allows discarding the new outputs.
+   From the first rename attempt, retain all files named by the old and
+   pending generations and retry only those exact manifest bytes.
 3. On restart, check the hashes, bounds, coverage, referenced files and
    anchor of each candidate. Pick the greatest valid generation anchored
-   in the recovered applied chain. Equal generations must agree. Restore
-   the second copy before reclaiming files, including any retained by
-   the other manifest. With no usable copy, report the index unavailable
-   and rebuild it. Never treat a damaged manifest as an empty result.
+   in the recovered applied chain. Equal generations must agree. Before
+   restoring the other copy, remove abandoned builds and files named by
+   neither readable manifest. Release files specific to the superseded
+   copy only after the replacement is durable. With no usable copy,
+   report the index unavailable and rebuild it. Never treat a damaged
+   manifest as an empty result.
 4. Replay recent heights into memory. For a live sync, pass the applied
    block and its exact section bytes directly to the index, in applied
    order. Check the parent, height and applied header. A missed handoff,
@@ -148,12 +156,13 @@ Then, in wire order, each transaction is encoded as follows.
 
 I and O fit `u16`. The two sizes, token count and lengths fit `u32`.
 Input and output lengths are positive. Always store all input lengths,
-including at height 1. A protocol-genesis input has placeholder number
-0. Identify it by its full wire box ID in the active network's genesis
+including at height 1. The directory always stores exactly I global
+numbers. A protocol-genesis input occupies a number with value 0, even
+at height 1. Identify it by its full wire box ID in the active network's genesis
 set. A number alone is insufficient. Such an input never spends a live
 row or emits a tag 03 entry. No genesis output is inserted before global
-box 0. Preserve the existing API behavior. Height 1 has an empty input
-number list. For a later protocol-genesis spend the list contains the
+box 0. Only the API returns an empty input number list for height 1.
+For a later protocol-genesis spend the API list contains the
 placeholder 0. A real spend of global box 0 must match that box's ID.
 
 ### Reading one output and its spending proof
@@ -251,7 +260,7 @@ IDs occupy 32 bytes. `empty` means a present zero-length value.
 | `10` | `a, be64 n` | empty, address boxes |
 | `11` | `a, be64 t` | empty, once per touched address and transaction |
 | `12` | `s, be64 n` | empty, template boxes |
-| `13` | `k, be64 n` | empty, token boxes |
+| `13` | `k, be64 n, u8 ordinal` | empty, once per token entry in a box |
 | `20` | full box ID | live box record below |
 | `21` | `a, be64 n` | empty, unspent by address |
 | `22` | `s, be64 n` | empty, unspent by template |
@@ -260,6 +269,13 @@ IDs occupy 32 bytes. `empty` means a present zero-length value.
 | `25` | `a` | `V nano_ergs` |
 | `26` | `a, k` | `V amount, be64 first_box, be32 token_ordinal` |
 | `27` | `k` | `creating_box_id[32], V emission_amount, text name, text description, i32 decimals` |
+
+For tag 13 the ordinal is the zero-based position in the original box's
+token list, from 0 to 254. The wire count is one byte. Count all positions
+for token totals and offset pages, even when a box repeats an ID. A cursor
+page returns each box number once and skips all positions for that number
+on continuation. Tag 23 holds a single live entry per token and box.
+Balances include the amounts of every occurrence.
 
 A live record contains `V n, V value, V inclusion_height, V creation_height,
 V standalone_length, a, u8 has_template`, then s only if the flag is 1,

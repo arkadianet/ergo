@@ -147,6 +147,7 @@ impl SyncCoordinator {
             return actions;
         }
         let blocks_to_download = self.sync_state.blocks_to_download();
+        let through = chain.section_download_limit();
 
         // Collect section IDs by type, then send batched RequestModifier messages.
         // Sending one message per type (up to 400 IDs) instead of one per section
@@ -159,6 +160,9 @@ impl SyncCoordinator {
         let mut ad_proofs_ids: Vec<[u8; 32]> = Vec::new();
 
         for pending in blocks_to_download {
+            if pending.height > through {
+                continue;
+            }
             if self.side_headers.contains(&pending.header_id) {
                 continue;
             }
@@ -356,7 +360,8 @@ impl SyncCoordinator {
             .sync_state
             .blocks_to_download()
             .last()
-            .map_or(0, |b| b.height);
+            .map_or(0, |b| b.height)
+            .min(chain.section_download_limit());
         let headers: Vec<[u8; 32]> = self
             .sync_state
             .pending_blocks_iter()
@@ -518,11 +523,15 @@ impl SyncCoordinator {
             return actions;
         }
         let blocks_to_download = self.sync_state.blocks_to_download();
+        let through = chain.section_download_limit();
         let mut tx_ids: Vec<[u8; 32]> = Vec::new();
         let mut ext_ids: Vec<[u8; 32]> = Vec::new();
         // Digest-verifier (Mode 5) only; empty and unused for a UTXO node.
         let mut ad_proofs_ids: Vec<[u8; 32]> = Vec::new();
         for pending in blocks_to_download {
+            if pending.height > through {
+                continue;
+            }
             if tx_ids.len() >= tx_room
                 && ext_ids.len() >= ext_room
                 && ad_proofs_ids.len() >= ad_proofs_room

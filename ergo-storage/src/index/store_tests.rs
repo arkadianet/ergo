@@ -107,23 +107,18 @@ fn verify(g: &Arc<Generation>) -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn readers_pin_their_generation_and_the_store_lock_until_the_last_drop() -> Result<()> {
-    let tmp = tempdir()?;
-    let dir = tmp.path();
-    let mut s = Store::open(dir, anchor(1400), applied)?;
-    s.publish(empty(), anchor(1400), 200, applied)?;
-    let mut m = next(&mut s)?;
-    let (d2, r2) = group(&mut s, 513)?;
+fn two_groups(s: &mut Store) -> Result<Manifest> {
+    let mut m = next(s)?;
+    let (d2, r2) = group(s, 513)?;
     m.anchor = anchor(1024);
     m.next_tx = 1024;
     m.next_box = 1024;
     m.files.insert(1, d2);
     m.files.push(r2);
-    let old = s.publish(m.clone(), anchor(1400), 200, applied)?;
-    assert_eq!(old.by_number(512, true)?, d2);
-    assert_eq!(old.by_number(511, false)?, m.files[0]);
-    assert!(old.by_number(1024, true).is_err());
+    Ok(m)
+}
+
+fn merge_pair(s: &mut Store, mut m: Manifest) -> Result<Manifest> {
     let mut merged = RunWriter::create(&s.temporary(3), span(1).join(span(513))?)?;
     for first in [1u32, 513] {
         merged.push(&first.to_be_bytes(), Some(&id(first + 511)))?;
@@ -133,6 +128,24 @@ fn readers_pin_their_generation_and_the_store_lock_until_the_last_drop() -> Resu
     m.files.truncate(2);
     m.files.push(combined);
     m.generation += 1;
+    Ok(m)
+}
+
+#[test]
+fn readers_pin_their_generation_and_the_store_lock_until_the_last_drop() -> Result<()> {
+    let tmp = tempdir()?;
+    let dir = tmp.path();
+    let mut s = Store::open(dir, anchor(1400), applied)?;
+    s.publish(empty(), anchor(1400), 200, applied)?;
+    let m = two_groups(&mut s)?;
+    let d2 = m.files[1];
+    let r2 = m.files[3];
+    let old = s.publish(m.clone(), anchor(1400), 200, applied)?;
+    assert_eq!(old.by_number(512, true)?, d2);
+    assert_eq!(old.by_number(511, false)?, m.files[0]);
+    assert!(old.by_number(1024, true).is_err());
+    let m = merge_pair(&mut s, m)?;
+    let combined = m.files[2];
     let new = s.publish(m, anchor(1400), 200, applied)?;
     fs::write(s.temporary(77), b"in flight")?;
     s.collect()?;
@@ -176,7 +189,16 @@ fn failure_of_either_manifest_leaves_a_retryable_publication() -> Result<()> {
         );
         assert_eq!(watch.faults_left(), 0);
         assert_eq!(s.current().unwrap().manifest(), &empty());
-        assert!(s.collect().is_err());
+        let before_rename = matches!(
+            fault,
+            Fault::Write("MANIFEST.new", 0) | Fault::Sync("MANIFEST.new", 0)
+        );
+        assert_eq!(s.pending().is_none(), before_rename);
+        let orphan = tmp.path().join(format!("r-{}.idx", "ab".repeat(32)));
+        fs::write(&orphan, b"discard me")?;
+        s.collect()?;
+        assert!(!orphan.exists());
+        assert!(m.files.iter().all(|d| tmp.path().join(d.name()).exists()));
         let view = s.publish(m.clone(), anchor(712), 200, applied)?;
         assert_eq!(view.manifest(), &m);
         verify(&view)?;
@@ -386,6 +408,42 @@ fn new_seals_recheck_the_previous_anchor_and_keep_all_directories() -> Result<()
     assert_eq!(s.current().unwrap().manifest(), &m);
     s.publish(new, anchor(1400), 200, applied)?;
     Ok(())
+}
+
+#[test]
+fn startup_frees_orphans_before_restoring_the_other_manifest() -> Result<()> {
+    let tmp = tempdir()?;
+    let dir = tmp.path();
+    let mut s = Store::open(dir, anchor(1400), applied)?;
+    s.publish(empty(), anchor(1400), 200, applied)?;
+    let m = two_groups(&mut s)?;
+    s.publish(m.clone(), anchor(1400), 200, applied)?;
+    let merged = merge_pair(&mut s, m.clone())?;
+    let watch = Watch::start(dir);
+    // Interrupt the merge after A is durable. Only B still names the
+    // two input runs, and restart cannot yet afford to replace B.
+    watch.fail(Fault::Write("MANIFEST.new", 1));
+    assert!(s
+        .publish(merged.clone(), anchor(1400), 200, applied)
+        .is_err());
+    assert_eq!(watch.faults_left(), 0);
+    s.collect()?;
+    drop(s);
+    let orphan = dir.join(format!("r-{}.idx", "bc".repeat(32)));
+    fs::write(&orphan, b"orphan")?;
+    watch.fail(Fault::Write("MANIFEST.new", 0));
+    assert!(Store::open(dir, anchor(1400), applied).is_err());
+    assert_eq!(watch.faults_left(), 0);
+    assert!(!orphan.try_exists()?);
+    assert!(m
+        .files
+        .iter()
+        .chain(&merged.files)
+        .all(|d| dir.join(d.name()).exists()));
+    let opened = Store::open(dir, anchor(1400), applied)?;
+    assert_eq!(opened.current().unwrap().manifest(), &merged);
+    assert!(m.runs().iter().all(|d| !dir.join(d.name()).exists()));
+    verify(&opened.current().unwrap())
 }
 
 #[cfg(unix)]

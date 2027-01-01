@@ -139,8 +139,14 @@ impl StateStore {
             return Ok(0);
         }
 
-        let Some(found) =
-            section_removal::find(&read_txn, start..end, &[TYPE_AD_PROOFS], limits, now)?
+        let Some(found) = section_removal::find(
+            &self.block_files,
+            &read_txn,
+            start..end,
+            &[TYPE_AD_PROOFS],
+            limits,
+            now,
+        )?
         else {
             return Ok(0);
         };

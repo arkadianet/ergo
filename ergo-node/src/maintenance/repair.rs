@@ -16,7 +16,7 @@ pub(super) fn run(
     let mut report = {
         let db = ReadOnlyDatabase::open(&path)
             .map_err(|e| database_access_error("state.redb", e, cfg!(windows)))?;
-        inspect_repair(&db.begin_read()?, window)?
+        inspect_repair(&path, &db.begin_read()?, window)?
     };
     if let Some(id) = requested {
         let hex = hex::encode(id);
@@ -27,7 +27,7 @@ pub(super) fn run(
     let selection = report.select(requested);
     if let (true, Some(root)) = (apply, selection) {
         let db = open_recovery_database(&path)?;
-        report = apply_repair(&db, requested, root, window)?;
+        report = apply_repair(&path, &db, requested, root, window)?;
     }
     let status = if report.applied.is_none() && !report.heavier.is_empty() {
         2

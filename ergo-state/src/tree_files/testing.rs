@@ -137,8 +137,24 @@ pub fn follow_tip(db: &Database) {
 
 /// Copy a store as a killed process leaves it.
 pub fn copy_store(from: &Path, to: &Path) {
+    // Even different database filenames can name the same block files.
+    assert_ne!(
+        from.parent().unwrap().canonicalize().unwrap(),
+        to.parent().unwrap().canonicalize().unwrap()
+    );
     // The database first: the tree can be ahead of it, never behind.
     std::fs::copy(from, to).unwrap();
+    for entry in std::fs::read_dir(from.parent().unwrap()).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name().to_string_lossy().starts_with("blocks-") && entry.path().is_dir() {
+            let dest = to.parent().unwrap().join(entry.file_name());
+            std::fs::create_dir_all(&dest).unwrap();
+            for f in std::fs::read_dir(entry.path()).unwrap() {
+                let f = f.unwrap();
+                std::fs::copy(f.path(), dest.join(f.file_name())).unwrap();
+            }
+        }
+    }
     let (from, to) = (super::root_of(from), super::root_of(to));
     let _ = std::fs::remove_dir_all(&to);
     for tree in std::fs::read_dir(from).into_iter().flatten() {

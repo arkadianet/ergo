@@ -487,6 +487,7 @@ pub(crate) fn verify_or_init_state_type_inner(
 pub mod ad_proofs;
 mod apply;
 mod block_copies;
+mod downloads;
 mod pruned_sections;
 mod section_removal;
 pub(crate) mod sections;
@@ -560,15 +561,21 @@ struct UtxoMutation<'a> {
     to_remove: &'a UtxoRemoveMap,
     to_insert: &'a UtxoInsertMap,
     voted_params_row: Option<ergo_validation::ActiveProtocolParameters>,
-    proof: Option<&'a ProofCheck>,
+    proof: Option<ProofCheck>,
 }
 
 /// The AD proof a block declares, checked while its changes are applied.
 pub(crate) struct ProofCheck {
-    /// Data-input box ids in transaction order, duplicates included.
-    lookups: Vec<[u8; 32]>,
+    source: ProofSource,
     declared_root: [u8; 32],
     section_id: [u8; 32],
+}
+
+enum ProofSource {
+    /// Data-input box IDs in transaction order, duplicates included.
+    Generate(Vec<[u8; 32]>),
+    /// A previous validation pass already generated the proof.
+    Generated(Vec<u8>),
 }
 
 // ---- Persistent state store ----
@@ -642,6 +649,7 @@ pub struct StateStore {
     /// The nodes of the state tree. Every commit of `db` that belongs to a
     /// block names the record there that goes with it.
     tree_files: Arc<TreeFiles>,
+    block_files: Arc<crate::block_files::BlockFiles>,
     db_path: PathBuf,
     redb_cache_bytes: usize,
     tree: AvlTree,
@@ -765,16 +773,18 @@ impl Drop for StateStore {
         // The last database handle makes its commits durable when it closes,
         // so the writer has to be done and the tree on disk before that.
         drop(self.persist_pipeline.take());
-        if !self.tree_files.close() {
+        let blocks = self.block_files.sync();
+        if let Err(error) = &blocks {
+            tracing::error!(%error, "block files are not on disk, skipping database close");
+        }
+        if !self.tree_files.close() || blocks.is_err() {
             // Then its last commits would name records that may not be there.
             // Without the close, as after a crash, it goes back to its last
             // durable one. The lock of the file ends with the process.
-            tracing::error!(
-                "the state tree journal is not on disk; the last blocks are applied again after \
-                 the next start"
-            );
+            tracing::error!("state files are not on disk, replaying the last blocks on restart");
             std::mem::forget(Arc::clone(&self.db));
             std::mem::forget(Arc::clone(&self.tree_files));
+            std::mem::forget(Arc::clone(&self.block_files));
         }
     }
 }
@@ -2069,7 +2079,13 @@ impl StateStore {
         let txn = crate::begin_write_qr(&self.db)?;
         let cleared = emission::clear_if_other_network(&txn, network)?;
         if cleared {
-            emission::recover_identity(&txn, &self.chain_state.best_full_block_id, 4096, network)?;
+            emission::recover_identity(
+                &self.block_files,
+                &txn,
+                &self.chain_state.best_full_block_id,
+                4096,
+                network,
+            )?;
         }
         txn.commit()?;
         // Recovery is best effort: missing, pruned or too-distant history
@@ -2177,6 +2193,7 @@ impl StateStore {
     /// chain advance until the operator investigates.
     pub(crate) fn delete_block_sections_at_height_in_txn(
         write_txn: &redb::WriteTransaction,
+        files: Option<&crate::block_files::BlockFiles>,
         height: u32,
     ) -> Result<u32, StateError> {
         use ergo_ser::modifier_id::{
@@ -2247,7 +2264,7 @@ impl StateStore {
         // height" for the lifetime of the store. Count freed
         // bytes (BLOCK_SECTIONS removals) so eviction telemetry
         // tracks reclaimed storage, not stale index entries.
-        sections::prune(write_txn, &section_ids)
+        sections::prune(write_txn, files, &section_ids)
     }
 
     /// Mode 3 prune low-water-mark advance — in-txn variant for
@@ -2507,6 +2524,9 @@ impl StateStore {
         {
             return Ok(None);
         }
+        if let Some(bytes) = self.block_files.pending(id) {
+            return Ok(Some(bytes));
+        }
         self.headers.get_block_section(id)
     }
 
@@ -2606,6 +2626,14 @@ impl StateStore {
             }
         }
         self.headers.store_block_sections_durable(&kept)?;
+        for (id, _, _) in kept {
+            self.block_files.discard(id);
+        }
+        self.note_submission(header_id);
+        Ok(())
+    }
+
+    fn note_submission(&self, header_id: &[u8; 32]) {
         let mut submitted = self.submitted_blocks.lock().expect("no panic with it");
         if !submitted.contains(header_id) {
             // Some are never applied; only the last few are of interest.
@@ -2614,7 +2642,6 @@ impl StateStore {
             }
             submitted.push(*header_id);
         }
-        Ok(())
     }
 
     /// Whether the block was submitted here. Asked once, when it is applied.
@@ -2730,6 +2757,9 @@ impl StateStore {
     /// Retrieve a block section by its computed modifier ID.
     pub fn get_block_section(&self, modifier_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
         self.drain_persist_results()?;
+        if let Some(bytes) = self.block_files.pending(modifier_id) {
+            return Ok(Some(bytes));
+        }
         self.headers.get_block_section(modifier_id)
     }
 
@@ -2737,7 +2767,8 @@ impl StateStore {
     /// Returns whether a section was stored.
     pub fn delete_block_section(&self, modifier_id: &[u8; 32]) -> Result<bool, StateError> {
         self.drain_persist_results()?;
-        self.headers.delete_block_section(modifier_id)
+        let stored = self.headers.delete_block_section(modifier_id)?;
+        Ok(self.block_files.discard(modifier_id) || stored)
     }
 
     /// Store header metadata (parent, height, cumulative score, validity).
@@ -3072,6 +3103,7 @@ impl StateStore {
         self.chain_state.best_header_id = cs_after.best_header_id;
         self.chain_state.best_header_height = cs_after.best_header_height;
         self.chain_state.best_header_score = cs_after.best_header_score;
+        self.block_files.discard_headers(&invalidated);
         Ok(invalidated)
     }
 
@@ -3608,7 +3640,7 @@ impl StateStore {
             );
 
             let extension_bytes: Vec<u8> = {
-                let sec_table = sections::in_write(&write_txn)?;
+                let sec_table = sections::in_write_with(&write_txn, Some(&self.block_files))?;
                 let guard =
                     sec_table
                         .get(&section_id)?
@@ -3770,7 +3802,7 @@ impl StateStore {
                     header.extension_root.as_bytes(),
                 );
                 let extension_bytes: Vec<u8> = {
-                    let sec_table = sections::in_write(&write_txn)?;
+                    let sec_table = sections::in_write_with(&write_txn, Some(&self.block_files))?;
                     let guard = sec_table.get(&section_id)?.ok_or(
                         StateError::VotedParamsMissingExtension {
                             height: h,
@@ -4184,6 +4216,7 @@ impl StateStore {
             None
         };
         let undo_kb = undo_size as f64 / 1024.0;
+        let downloads = self.block_files.downloads(header_id);
 
         // --- Pipeline path: send to background thread ---
         if let Some(ref pipeline) = self.persist_pipeline {
@@ -4209,6 +4242,7 @@ impl StateStore {
                 parent_header_id,
                 voted_params_row,
                 ad_proofs_section,
+                downloads,
             };
 
             if height.is_multiple_of(1000) || height <= 5 {
@@ -4403,8 +4437,11 @@ impl StateStore {
                 let advance = height.saturating_sub(old_best_full_block_height);
                 for h in pruned_heights(stored_min, new_min, advance, voting_length) {
                     prune_range_len += 1;
-                    sections_evicted +=
-                        Self::delete_block_sections_at_height_in_txn(&write_txn, h)?;
+                    sections_evicted += Self::delete_block_sections_at_height_in_txn(
+                        &write_txn,
+                        Some(&self.block_files),
+                        h,
+                    )?;
                 }
                 Self::advance_minimal_full_block_height_in_txn(&write_txn, new_min)?;
             }
@@ -4424,12 +4461,22 @@ impl StateStore {
             })?;
         }
 
-        if let Some((id, bytes)) = &ad_proofs_section {
-            sections::insert_ad_proofs(&write_txn, id, bytes)?;
-        }
+        let inputs =
+            crate::block_files::applied_inputs(&downloads, ad_proofs_section.as_ref(), height);
+        let appended = sections::publish(
+            &write_txn,
+            Some(&self.block_files),
+            inputs,
+            true,
+            durable_this_block,
+        )?;
 
         let t0 = std::time::Instant::now();
         tree_record.commit(write_txn, durable_this_block)?;
+        if let Some(appended) = appended {
+            appended.committed();
+        }
+        self.block_files.published(&downloads);
         let t_commit = t0.elapsed();
 
         // Update IBD flush counter after successful commit

@@ -371,6 +371,8 @@ pub(crate) struct PersistJob {
     pub voted_params_row: Option<ergo_validation::ActiveProtocolParameters>,
     /// Id and bytes of the block's AD proof section, if the store keeps it.
     pub ad_proofs_section: Option<crate::store::AdProofsRow>,
+    /// Exact wire bytes, pinned until the worker finishes publication.
+    pub downloads: crate::block_files::Downloads,
 }
 
 impl PersistJob {
@@ -1331,6 +1333,7 @@ impl PersistPipeline {
         //     follows with an empty durable commit when one is due.
         // The explicit mode guarantees a synchronous durability boundary on
         // every supported backend.
+        let block_files = crate::block_files::of(db);
         let any_durable = jobs.iter().any(|j| j.durable);
         let durability = if any_durable {
             redb::Durability::Immediate
@@ -1622,7 +1625,9 @@ impl PersistPipeline {
                         crate::store::pruned_heights(stored_min, new_min, advance, voting_length)
                     {
                         crate::store::StateStore::delete_block_sections_at_height_in_txn(
-                            &write_txn, h,
+                            &write_txn,
+                            block_files.as_deref(),
+                            h,
                         )
                         .observe_persist_error(failure_context, "background_persist_batch")?;
                     }
@@ -1687,16 +1692,23 @@ impl PersistPipeline {
             }
         }
 
-        // 9. AD proofs of the blocks that keep one.
-        for (id, bytes) in jobs.iter().filter_map(|job| job.ad_proofs_section.as_ref()) {
-            crate::store::sections::insert_ad_proofs(&write_txn, id, bytes).map_err(|error| {
-                PersistBatchError::unobserved_with_source(
-                    "background_persist_ad_proofs",
-                    error.to_string(),
-                    error,
-                )
-            })?;
-        }
+        // 9. Publish the batch's sections in the same transaction. Even
+        // an empty batch of sections may make earlier light writes durable.
+        let inputs = jobs.iter().flat_map(|job| {
+            crate::block_files::applied_inputs(
+                &job.downloads,
+                job.ad_proofs_section.as_ref(),
+                job.height,
+            )
+        });
+        let appended = crate::store::sections::publish(
+            &write_txn,
+            block_files.as_deref(),
+            inputs,
+            true,
+            any_durable,
+        )
+        .observe_persist_error(failure_context, "background_persist_sections")?;
 
         let commit_start = std::time::Instant::now();
         let write_ms =
@@ -1704,6 +1716,14 @@ impl PersistPipeline {
         tree_record
             .commit(write_txn, any_durable)
             .observe_persist_error(failure_context, "background_persist_commit")?;
+        if let Some(appended) = appended {
+            appended.committed();
+        }
+        if let Some(block_files) = &block_files {
+            for job in &jobs {
+                block_files.published(&job.downloads);
+            }
+        }
         let commit_ms = commit_start.elapsed().as_secs_f64() * 1000.0;
         // Log single-job batches too: they dominate when proof generation is
         // slower than persistence, and can still contain the periodic fsync.
@@ -1797,6 +1817,7 @@ mod tests {
             parent_header_id: [0u8; 32],
             voted_params_row: None,
             ad_proofs_section: None,
+            downloads: vec![],
         }
     }
 

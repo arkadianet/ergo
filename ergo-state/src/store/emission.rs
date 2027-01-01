@@ -417,6 +417,7 @@ pub(crate) fn persist_transition(
 ///   tracks no box, and it lets a store whose rows were cleared by
 ///   [`clear_if_other_network`] re-derive its tip from the latest block.
 pub(super) fn recover_identity(
+    files: &crate::block_files::BlockFiles,
     txn: &WriteTransaction,
     tip: &[u8; 32],
     limit: usize,
@@ -427,7 +428,7 @@ pub(super) fn recover_identity(
         return Ok(());
     }
     let headers = txn.open_table(HEADERS)?;
-    let sections = sections::in_write(txn)?;
+    let sections = sections::in_write_with(txn, Some(files))?;
     let mut pending = Vec::new();
     let mut current = *tip;
     let mut total_bytes = 0usize;
@@ -562,7 +563,7 @@ impl StateStore {
     /// row atomically with undo metadata before exposing the new tip.
     pub fn recover_emission_identity(&self, tip: &[u8; 32]) -> Result<(), StateError> {
         let txn = crate::begin_write_qr(&self.db)?;
-        recover_identity(&txn, tip, 4096, self.network)?;
+        recover_identity(&self.block_files, &txn, tip, 4096, self.network)?;
         txn.commit()?;
         Ok(())
     }
@@ -830,7 +831,7 @@ mod tests {
             table.remove(first.as_slice()).unwrap();
             table.remove(tip.as_slice()).unwrap();
         }
-        recover_identity(&txn, &tip, 1, store.network).unwrap();
+        recover_identity(&store.block_files, &txn, &tip, 1, store.network).unwrap();
         assert!(txn
             .open_table(EMISSION_IDENTITIES)
             .unwrap()

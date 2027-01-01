@@ -76,8 +76,26 @@ impl SyncExecutor {
     ) -> Vec<Action> {
         match store.get_header_meta(header_id) {
             Ok(Some(meta)) => match store.get_header_id_at_height(meta.height) {
-                Ok(Some(id)) if id == *header_id => {}
+                Ok(Some(id))
+                    if id == *header_id
+                        && meta.height > store.chain_state_meta().best_full_block_height => {}
                 Ok(_) => {
+                    // A selected replacement suffix may be larger than the
+                    // entire download buffer. Save each complete block by
+                    // ID until the branch has enough work for rollback.
+                    // Recheck completeness because assembly is queued.
+                    match self.block_sections_available(store, *header_id) {
+                        Ok(true) => {}
+                        Ok(false) => return Vec::new(),
+                        Err(e) => {
+                            report_section_storage_failure(store, "sync_check_side_block", &e);
+                            return Vec::new();
+                        }
+                    }
+                    if let Err(e) = store.preserve_side_block(header_id) {
+                        report_section_storage_failure(store, "sync_store_side_block", &e);
+                        return Vec::new();
+                    }
                     self.full_candidate_height = self.full_candidate_height.max(Some(meta.height));
                 }
                 Err(error) => {
@@ -108,9 +126,10 @@ impl SyncExecutor {
     pub(super) fn handle_persist_section(
         &self,
         modifier_id: &[u8; 32],
-        section_bytes: &[u8],
+        section_bytes: Vec<u8>,
         section_type: u8,
         store: &mut ergo_state::StateBackendKind,
+        coordinator: &mut SyncCoordinator,
     ) -> Vec<Action> {
         // Mode 3 Phase 3a — receive-side gating. Silently drop
         // sections whose parent header is below our prune
@@ -121,7 +140,7 @@ impl SyncExecutor {
         // up. Mirrors Scala's
         // `ErgoNodeViewSynchronizer.processModifierFromPeer`
         // silent-drop behavior. The storage-side guard in
-        // `store_block_section_typed` is defense-in-depth for
+        // `receive_block_section` is defense-in-depth for
         // executors that bypass this check.
         //
         // Gate fires on `sentinel > 1` — covers Mode 2 / NiPoPoW
@@ -173,8 +192,16 @@ impl SyncExecutor {
                 }
             }
         }
-        if let Err(e) = store.store_block_section_typed(modifier_id, section_bytes, section_type) {
-            report_section_storage_failure(store, "sync_store_block_section", &e);
+        let dropped = match store.receive_block_section(*modifier_id, section_bytes, section_type) {
+            Ok(dropped) => dropped,
+            Err(e) => {
+                report_section_storage_failure(store, "sync_store_block_section", &e);
+                vec![(section_type, *modifier_id)]
+            }
+        };
+        for (kind, id) in dropped {
+            coordinator.delivery_mut().forget_received(kind, &id);
+            coordinator.assembly_mut().section_dropped(&id);
         }
         Vec::new()
     }

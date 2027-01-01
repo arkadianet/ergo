@@ -138,6 +138,14 @@ fn scala_section_storage_fixture_pins_received_wire_policy_and_rest_sizes() {
                 "{label}"
             );
 
+            // This fixture only carries a transactions section. A peer's
+            // pending delivery can be served immediately, but cannot be
+            // expected to survive restart until explicitly published.
+            state
+                .store
+                .store_block_sections_durable(&header_id, &[(&section_id, wire.as_slice(), 102)])
+                .unwrap();
+
             let publisher = crate::snapshot::SnapshotPublisher::new(
                 ergo_api::types::ApiInfo {
                     agent_name: "test".into(),
