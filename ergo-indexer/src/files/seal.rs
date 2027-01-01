@@ -5,7 +5,7 @@ use super::{invalid, merge, spill::Spill, Applied, Id, Layer, Live, Tip, Window}
 use ergo_storage::{
     fs,
     index::{
-        run::{Run, RunWriter},
+        run::{PointReader, Run, RunWriter},
         Anchor, Descriptor, DirectoryWriter, Generation, Manifest, Span, Store, GROUP,
     },
 };
@@ -70,6 +70,35 @@ impl Live for Prefix {
     fn live(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         for run in self.runs.iter().rev() {
             if let Some(row) = run.get(key)? {
+                return Ok(row.value);
+            }
+        }
+        Ok(None)
+    }
+}
+
+// Never retain hints between blocks or across manifest changes.
+struct BlockReads<'a> {
+    prefix: &'a Prefix,
+    readers: std::cell::RefCell<Vec<PointReader<'a>>>,
+}
+
+impl Live for BlockReads<'_> {
+    fn live(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let mut readers = self.readers.borrow_mut();
+        // A fully merged index has at most one run per height bit.
+        // If merges lag, keep scratch space bounded and look up older
+        // runs directly. Touch only the runs this block actually needs.
+        for (i, run) in self.prefix.runs.iter().rev().enumerate() {
+            let row = if i < u32::BITS as usize {
+                if i == readers.len() {
+                    readers.push(run.point_reader());
+                }
+                readers[i].get(key)?
+            } else {
+                run.get(key)?
+            };
+            if let Some(row) = row {
                 return Ok(row.value);
             }
         }
@@ -205,7 +234,14 @@ impl Index {
 
     pub fn apply(&mut self, genesis: &[Id], source: Applied<'_>) -> Result<()> {
         self.ready()?;
-        self.window.apply(&*self.prefix, genesis, source)
+        self.window.apply(
+            &BlockReads {
+                prefix: &self.prefix,
+                readers: Default::default(),
+            },
+            genesis,
+            source,
+        )
     }
 
     pub fn rollback(&mut self, anchor: Anchor) -> Result<()> {
@@ -483,4 +519,46 @@ impl Merge {
         let merged = run.finish()?;
         Ok(Merged { job: self, merged })
     }
+}
+
+#[test]
+fn block_reads_still_search_older_runs_when_merges_are_behind() -> Result<()> {
+    use ergo_storage::index::Reader;
+    let dir = tempfile::tempdir()?;
+    let mut prefix = Prefix::open(None)?;
+    for i in 0..=u32::BITS {
+        let path = dir.path().join(i.to_string());
+        let span = Span {
+            first: i + 1,
+            last: i + 1,
+            head: [i as u8; 32],
+            first_tx: i.into(),
+            first_box: i.into(),
+            tx_count: 1,
+            box_count: 1,
+        };
+        let mut writer = RunWriter::create(&path, span)?;
+        if i == 0 {
+            writer.push(b"old", Some(b"value"))?;
+            writer.push(b"spent", Some(b"hidden"))?;
+        } else if i == u32::BITS {
+            writer.push(b"spent", None)?;
+        }
+        let desc = writer.finish()?;
+        prefix.runs.push(Run::open(Reader::from_file(
+            std::fs::File::open(path)?,
+            desc,
+        )?)?);
+    }
+    let reads = BlockReads {
+        prefix: &prefix,
+        readers: Default::default(),
+    };
+    assert_eq!(reads.live(b"spent")?, None);
+    assert_eq!(reads.readers.borrow().len(), 1);
+    assert_eq!(reads.live(b"old")?, Some(b"value".to_vec()));
+    assert_eq!(reads.live(b"absent")?, None);
+    assert_eq!(reads.readers.borrow().len(), u32::BITS as usize);
+    assert_eq!(reads.live(b"spent")?, None);
+    Ok(())
 }

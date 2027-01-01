@@ -46,6 +46,7 @@ const _: () = assert!(MAX_KEY < 128);
 
 // A separator or reconstructed key never outlives a lookup or cursor.
 // Its encoded length is already bounded by MAX_KEY.
+#[derive(Clone)]
 struct Key {
     bytes: [u8; MAX_KEY],
     len: usize,
@@ -158,6 +159,42 @@ impl Found {
     }
 }
 
+// A root child is valid from its separator up to (but excluding) the
+// next one. A valid separator is nonempty, so the empty upper bound
+// unambiguously denotes the last child.
+struct Route {
+    first: Key,
+    upper: Key,
+    index: u32,
+    count: u64,
+    before: u64,
+}
+
+impl Route {
+    fn contains(&self, key: &[u8]) -> bool {
+        self.first.as_slice() <= key && (self.upper.len == 0 || key < self.upper.as_slice())
+    }
+}
+
+/// Point reads pinned to one immutable run for the duration of one batch.
+/// Up to four root children are retained, under 1 KiB per visited run.
+pub struct PointReader<'a> {
+    run: &'a Run,
+    routes: Vec<Route>,
+}
+
+impl PointReader<'_> {
+    pub fn get(&mut self, key: &[u8]) -> Result<Option<Record>> {
+        let target = Target::Key(key);
+        Ok(self
+            .run
+            .locate_using(target, true, || {
+                self.run.walk(target, |_| {}, Some(&mut self.routes))
+            })?
+            .1)
+    }
+}
+
 /// One immutable run. Ranks count physical entries including removals.
 pub struct Run {
     data: Reader,
@@ -169,6 +206,15 @@ impl Run {
             return Err(invalid("expected a sorted run"));
         }
         Ok(Self { data })
+    }
+
+    /// Read several keys as one operation. Reuse verified root
+    /// separators within this batch. Re-read and verify each leaf.
+    pub fn point_reader(&self) -> PointReader<'_> {
+        PointReader {
+            run: self,
+            routes: Vec::new(),
+        }
     }
 
     pub fn header(&self) -> Header {
@@ -185,23 +231,36 @@ impl Run {
 
     // Report the first separator to the right of each chosen child.
     // A second key below every such fence follows exactly the same path.
-    fn descend_with(
+    fn descend_with(&self, target: Target<'_>, fence: impl FnMut(&[u8])) -> Result<Option<Found>> {
+        self.walk(target, fence, None)
+    }
+
+    fn walk(
         &self,
         target: Target<'_>,
         mut fence: impl FnMut(&[u8]),
+        mut routes: Option<&mut Vec<Route>>,
     ) -> Result<Option<Found>> {
         let h = self.header();
         if h.root == 0 {
             return Ok(None);
         }
-        let mut found = Found {
-            page: self.data.read(h.root)?,
-            index: h.root,
-            first: Key::empty(),
-            count: h.records,
-            before: 0,
+        let route = match (target, routes.as_deref()) {
+            (Target::Key(key), Some(known)) => known.iter().find(|r| r.contains(key)),
+            _ => None,
         };
-        for depth in 1..=MAX_DEPTH {
+        let (start, index, first, count, before) = match route {
+            Some(r) => (2, r.index, r.first.clone(), r.count, r.before),
+            None => (1, h.root, Key::empty(), h.records, 0),
+        };
+        let mut found = Found {
+            page: self.data.read(index)?,
+            index,
+            first,
+            count,
+            before,
+        };
+        for depth in start..=MAX_DEPTH {
             if found.page.kind == LEAF {
                 return Ok(Some(found));
             }
@@ -259,6 +318,21 @@ impl Run {
             }
             let (key, index, count, before) = chosen.expect("nonempty branch");
             found.first.replace_suffix(0, key);
+            if depth == 1 {
+                if let Some(entries) = routes.take().filter(|v| v.len() < 4) {
+                    let mut upper = Key::empty();
+                    if let Some(high) = right {
+                        upper.replace_suffix(0, high);
+                    }
+                    entries.push(Route {
+                        first: found.first.clone(),
+                        upper,
+                        index,
+                        count,
+                        before,
+                    });
+                }
+            }
             self.data.reload(index, &mut found.page)?;
             found.index = index;
             found.count = count;
@@ -268,7 +342,16 @@ impl Run {
     }
 
     fn locate(&self, target: Target<'_>, load: bool) -> Result<(u64, Option<Record>)> {
-        let Some(found) = self.descend(target)? else {
+        self.locate_using(target, load, || self.descend(target))
+    }
+
+    fn locate_using(
+        &self,
+        target: Target<'_>,
+        load: bool,
+        seek: impl FnOnce() -> Result<Option<Found>>,
+    ) -> Result<(u64, Option<Record>)> {
+        let Some(found) = seek()? else {
             return Ok((0, None));
         };
         let mut rank = found.before;

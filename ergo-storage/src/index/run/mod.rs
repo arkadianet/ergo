@@ -16,7 +16,7 @@ use crate::{
 };
 use std::io::Result;
 
-pub use read::{Ranked, Records, Run};
+pub use read::{PointReader, Ranked, Records, Run};
 pub use write::RunWriter;
 
 pub const MAX_KEY: usize = 65;

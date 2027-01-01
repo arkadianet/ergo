@@ -152,6 +152,7 @@ fn empty_present_and_removed_are_distinct() -> Result<()> {
     run.visit_sorted(&[[1]], |_, _| unreachable!())?;
     assert!(run.at(0)?.is_none());
     assert!(run.get(&[1])?.is_none());
+    assert!(run.point_reader().get(&[1])?.is_none());
     assert!(run.records_from(&[])?.next().is_none());
     let path = dir.path().join("test");
     let mut w = RunWriter::create(&path, span())?;
@@ -273,6 +274,73 @@ fn multilevel_ranks_and_boundaries_match_an_ordered_map() -> Result<()> {
             wanted
         );
     }
+    Ok(())
+}
+
+#[test]
+fn point_reads_match_ordinary_lookups_across_root_boundaries() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("point-reader");
+    let mut writer = RunWriter::create(&path, span())?;
+    // A multilevel tree with both live and deleted records, holes,
+    // overflow values and more root children than the hint budget.
+    let key = |i: u32| {
+        let mut k = [0x55; MAX_KEY];
+        k[..4].copy_from_slice(&(2 * i).to_be_bytes());
+        k
+    };
+    for i in 1..=1300 {
+        let value = vec![
+            i as u8;
+            match i % 19 {
+                0 => 0,
+                1 => INLINE + 1,
+                _ => 2200,
+            }
+        ];
+        writer.push(&key(i), (i % 11 != 0).then_some(value.as_slice()))?;
+    }
+    let d = writer.finish()?;
+    let run = Run::open(Reader::from_file(std::fs::File::open(&path)?, d)?)?;
+    let mut batch = run.point_reader();
+    for i in (0..=1301).map(|i| i * 173 % 1302) {
+        let k = key(i);
+        let mut gap = k;
+        gap[3] |= 1;
+        for query in [k.as_slice(), &k[..3], &gap, &k, &[], &[0xff; MAX_KEY]] {
+            assert_eq!(batch.get(query)?, run.get(query)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn point_reads_recheck_leaves_and_do_not_cross_batches() -> Result<()> {
+    let mut f = tempfile()?;
+    f.write_all(BRANCHES)?;
+    let d = Descriptor {
+        kind: Kind::Run,
+        first: 3,
+        last: 4,
+        seal: Seal::new(6, hash(BRANCHES))?,
+    };
+    let run = Run::open(Reader::from_file(f.try_clone()?, d)?)?;
+    let key = run.at(0)?.unwrap().key;
+    let mut first = run.point_reader();
+    assert_eq!(first.get(&key)?, run.get(&key)?);
+    use std::io::{Seek, SeekFrom};
+    let mut set_damage = |page: u32, damaged: bool| -> Result<()> {
+        let at = page as usize * PAGE + 12;
+        f.seek(SeekFrom::Start(at as u64))?;
+        f.write_all(&[BRANCHES[at] ^ u8::from(damaged)])
+    };
+    set_damage(run.header().root, true)?;
+    assert!(run.point_reader().get(&key).is_err());
+    set_damage(run.header().root, false)?;
+    assert_eq!(run.point_reader().get(&key)?, run.get(&key)?);
+    // Even with a valid saved route, an unreadable leaf must fail.
+    set_damage(1, true)?;
+    assert!(first.get(&key).is_err());
     Ok(())
 }
 
