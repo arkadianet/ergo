@@ -290,6 +290,76 @@ impl View {
         self.read_boxes(snapshot, numbers, spent, std::convert::identity)
     }
 
+    // The index is keyed by original box number, while the input bytes
+    // live in the spending transaction. Group a bounded window of hits
+    // by that transaction to reuse its checked block and directory.
+    fn plan_spends(
+        &self,
+        lookup: &mut Lookup<'_>,
+        numbers: &[u64],
+        rows: &mut [Row],
+        ranges: &mut Vec<Piece>,
+    ) -> Result<()> {
+        #[derive(Clone, Copy, Default)]
+        struct Hit {
+            slot: usize,
+            tx: u64,
+            ordinal: u16,
+            order: u8,
+        }
+
+        let mut prior: Option<usize> = None;
+        let mut plan = |hits: &mut [Hit]| -> Result<()> {
+            let sorted = hits.is_sorted_by_key(|h| h.tx);
+            if !sorted {
+                hits.sort_unstable_by_key(|h| (h.tx, h.ordinal));
+            }
+            let start = ranges.len();
+            for h in hits.iter() {
+                let previous = prior.and_then(|i| rows[i].1.as_ref()).map(|r| &r.source);
+                let input = lookup.input_at(numbers[h.slot], h.tx, h.ordinal, previous)?;
+                rows[h.slot].1 = Some(plan_input(lookup, ranges, input)?);
+                prior = Some(h.slot);
+            }
+            if !sorted {
+                // Each hit adds one range, even on the full-transaction
+                // fallback. Return these to hit order, skipping unspent slots.
+                let added = &mut ranges[start..];
+                debug_assert_eq!(added.len(), hits.len());
+                for i in 0..hits.len() {
+                    while usize::from(hits[i].order) != i {
+                        let j = usize::from(hits[i].order);
+                        added.swap(i, j);
+                        hits.swap(i, j);
+                    }
+                }
+            }
+            Ok(())
+        };
+        // An all-live page has no input positions to plan.
+        let mut pending = None;
+        let mut used = 0;
+        self.visit_spends(numbers, |slot, tx, ordinal| {
+            let hits = pending.get_or_insert_with(|| [Hit::default(); 128]);
+            hits[used] = Hit {
+                slot,
+                tx,
+                ordinal,
+                order: used as u8,
+            };
+            used += 1;
+            if used == hits.len() {
+                plan(hits)?;
+                used = 0;
+            }
+            Ok(())
+        })?;
+        if let Some(hits) = &mut pending {
+            plan(&mut hits[..used])?;
+        }
+        Ok(())
+    }
+
     // Change notifications retain the verified ID. Pages only need the
     // record, so project it before collecting a potentially large payout.
     fn read_boxes<T>(
@@ -322,15 +392,7 @@ impl View {
         // (and adjacent inputs of a consolidation) reuse that block.
         let split = ranges.len();
         if spent {
-            self.visit_spends(numbers, |slot, tx, ordinal| {
-                let prior = rows[..slot]
-                    .last()
-                    .and_then(|(_, s)| s.as_ref())
-                    .map(|s| &s.source);
-                let input = lookup.input_at(numbers[slot], tx, ordinal, prior)?;
-                rows[slot].1 = Some(plan_input(&mut lookup, &mut ranges, input)?);
-                Ok(())
-            })?;
+            self.plan_spends(&mut lookup, numbers, &mut rows, &mut ranges)?;
         }
         drop(lookup);
         let mut bytes = fetch(snapshot, &ranges)?;

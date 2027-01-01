@@ -328,7 +328,9 @@ fn grouped_box_records_check_spending_identity_and_support_full_transaction_fall
     for fallback in [false, true] {
         let mut chain = Branch::default();
         for (i, mut b) in blocks().into_iter().enumerate() {
-            if i == 0 && fallback {
+            // Exercise whole-transaction fallback for a spending input
+            // as well as a creating output.
+            if (i == 0 || i == 2) && fallback {
                 b.transactions[33] |= 128;
                 b.transactions.insert(34, 0);
             }
@@ -399,6 +401,16 @@ fn grouped_box_records_check_spending_identity_and_support_full_transaction_fall
             view.boxes(&chain, &page)?,
             slots.map(|i| records[i].clone())
         );
+        // Repeated and out-of-order hits across more than two windows.
+        // Absent proofs leave a gap between the range and result slots.
+        let spent: Vec<_> = (0..records.len())
+            .filter(|&i| records[i].is_spent())
+            .collect();
+        let live = records.iter().position(|b| !b.is_spent()).unwrap();
+        let slots = [spent[1], spent[0], live, spent[2], spent[1]].repeat(71);
+        let request: Vec<_> = slots.iter().map(|&i| numbers[i]).collect();
+        let expected: Vec<_> = slots.iter().map(|&i| records[i].clone()).collect();
+        assert_eq!(view.boxes(&chain, &request)?, expected);
         assert!(view.boxes(&chain, &[])?.is_empty());
         for (n, row) in numbers.into_iter().zip(records) {
             let id = row.box_data.box_id().unwrap();
@@ -509,6 +521,9 @@ fn the_directory_cannot_bind_a_proof_from_a_different_box() -> Result<()> {
     let at = input.direct.unwrap().start as usize;
     chain.blocks.get_mut(&input.body.head).unwrap().transactions[at] ^= 1;
     assert!(view.boxes(&chain, &[0]).is_err());
+    let mut page = vec![1; 129];
+    page.extend([1, 2, 0, 1]);
+    assert!(view.boxes(&chain, &page).is_err());
     assert!(view.box_by_id(&chain, id.as_bytes()).is_err());
     Ok(())
 }
