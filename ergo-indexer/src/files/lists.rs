@@ -69,36 +69,55 @@ impl View {
     }
 
     pub fn numbers(&self, list: List, selection: Selection) -> Result<Numbers> {
-        self.page(list, selection, false)
+        self.page(list, selection, false, selection.after.is_some())
+    }
+
+    /// A cursor is a global box number. Its first page also needs to
+    /// collapse repeated token entries, before any cursor was supplied.
+    pub fn cursor_numbers(&self, list: List, selection: Selection) -> Result<Numbers> {
+        self.page(list, selection, false, true)
     }
 
     pub fn unspent(&self, owner: BoxOwner, selection: Selection) -> Result<Numbers> {
-        self.page(List::Boxes(owner), selection, true)
+        self.page(List::Boxes(owner), selection, true, true)
     }
 
-    fn page(&self, list: List, selection: Selection, live: bool) -> Result<Numbers> {
+    fn page(
+        &self,
+        list: List,
+        selection: Selection,
+        live: bool,
+        distinct: bool,
+    ) -> Result<Numbers> {
         if selection.page.limit == 0 {
             return Ok(Numbers::default());
         }
         let bounds = selection.bounds(list.key(live));
         let mut page = Numbers::default();
-        let mut remaining = if live { selection.page.offset } else { 0 };
+        let tokens = !live && matches!(list, List::Boxes(BoxOwner::Token(_)));
+        let skip_rows = live || (tokens && distinct);
+        let mut remaining = if skip_rows { selection.page.offset } else { 0 };
+        let mut previous = None;
         let end = match list {
             List::Transactions(_) => self.tip().next_tx,
             List::Boxes(_) => self.tip().next_box,
         };
         let mut add = |key: &[u8], value: &[u8]| -> Result<bool> {
-            if key.len() != 41 || !value.is_empty() {
+            if key.len() != 41 + usize::from(tokens)
+                || !value.is_empty()
+                || (tokens && key[41] == u8::MAX)
+            {
                 return Err(invalid("invalid numbered list entry"));
             }
-            let n = u64::from_be_bytes(key[33..].try_into().expect("checked key size"));
+            let n = u64::from_be_bytes(key[33..41].try_into().expect("checked key size"));
+            let last = previous.replace(n);
             if n >= end
-                || page
-                    .rows
-                    .last()
-                    .is_some_and(|last| !selection.dir.follows(&n, last))
+                || last.is_some_and(|p| !(tokens && p == n || selection.dir.follows(&n, &p)))
             {
                 return Err(invalid("list entry outside order or view"));
+            }
+            if distinct && last == Some(n) {
+                return Ok(true);
             }
             if remaining > 0 {
                 remaining -= 1;
@@ -116,7 +135,11 @@ impl View {
             self.history_rows(
                 &bounds,
                 selection.dir,
-                selection.page.offset.into(),
+                if skip_rows {
+                    0
+                } else {
+                    selection.page.offset.into()
+                },
                 &mut add,
             )?;
         }

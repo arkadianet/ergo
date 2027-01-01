@@ -331,3 +331,107 @@ fn nonminimal_encoding_requires_whole_transaction_positions() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn repeated_tokens_keep_every_history_position_but_only_one_live_box() -> Result<()> {
+    use crate::test_fixtures::{box_id, candidate, input};
+    use ergo_ser::{token::Token, transaction::Transaction};
+    let root = tempfile::tempdir()?;
+    let mut index = Index::open(root.path(), Anchor::default(), 32 << 20, |_| Ok(None))?;
+    let k = token_id();
+    let token = |amount| Token {
+        token_id: k,
+        amount,
+    };
+    let mint = Transaction {
+        inputs: vec![input(k)],
+        data_inputs: vec![],
+        output_candidates: vec![
+            candidate(TREE_A, vec![token(2)]),
+            candidate(TREE_A, vec![token(3), token(5)]),
+            candidate(TREE_A, vec![token(7), token(11)]),
+        ],
+    };
+    let spent = box_id(&mint, 1);
+    let spend = Transaction {
+        inputs: vec![input(spent)],
+        data_inputs: vec![],
+        output_candidates: vec![candidate(TREE_A, vec![token(8)])],
+    };
+    let mut prior = box_id(&spend, 0);
+    let fixture = make_block(Tip::default(), vec![mint, spend], 1);
+    index.apply(&[*k.as_bytes()], fixture.source())?;
+    let owner = BoxOwner::Token(k);
+    let list = List::Boxes(owner);
+    let view = index.view();
+    assert_eq!(view.count(list)?, 6);
+    assert!(!view.layers()[0]
+        .live
+        .contains_key(&rows::list(rows::LIVE_TOKEN, k.as_bytes(), 1)));
+    for (dir, all, live) in [
+        (SortDir::Asc, [0, 1, 1, 2, 2, 3], [0, 2, 3]),
+        (SortDir::Desc, [3, 2, 2, 1, 1, 0], [3, 2, 0]),
+    ] {
+        assert_eq!(view.numbers(list, selection(dir, 0, 8, None))?.rows, all);
+        assert_eq!(
+            view.numbers(list, selection(dir, 2, 3, None))?.rows,
+            all[2..5]
+        );
+        assert_eq!(view.unspent(owner, selection(dir, 0, 8, None))?.rows, live);
+        let first = view.cursor_numbers(list, selection(dir, 0, 2, None))?;
+        assert!(first.more);
+        assert_eq!(first.rows, [all[0], all[1]]);
+        let next = view.cursor_numbers(list, selection(dir, 0, 2, Some(all[1])))?;
+        assert_eq!(next.rows, [all[4], all[5]]);
+        assert!(!next.more);
+        let single = view.cursor_numbers(list, selection(dir, 0, 1, Some(all[0])))?;
+        assert_eq!(single.rows, [all[1]]);
+        assert!(single.more);
+    }
+    let mut heads = vec![[0; 32], index.window().tip().anchor.head];
+    for h in 2..=GROUP * 2 {
+        let tx = Transaction {
+            inputs: vec![input(prior)],
+            data_inputs: vec![],
+            output_candidates: vec![candidate(TREE_A, vec![token(2), token(6)])],
+        };
+        prior = box_id(&tx, 0);
+        let block = make_block(index.window().tip(), vec![tx], 1);
+        assert!(index.apply(&[*k.as_bytes()], block.source())?);
+        heads.push(index.window().tip().anchor.head);
+        if h.is_multiple_of(GROUP) {
+            assert_eq!(
+                index.seal(anchor(h, &heads), 0, false, |i| Ok(Some(heads[i as usize])))?,
+                GROUP
+            );
+        }
+    }
+    let check = |view: &View| -> Result<()> {
+        let last = u64::from(GROUP * 2) + 2;
+        assert_eq!(view.count(list)?, 2 * last);
+        assert_eq!(
+            view.numbers(list, selection(SortDir::Desc, 1, 3, None))?
+                .rows,
+            [last, last - 1, last - 1]
+        );
+        assert_eq!(
+            view.cursor_numbers(list, selection(SortDir::Desc, 0, 3, None))?
+                .rows,
+            [last, last - 1, last - 2]
+        );
+        assert_eq!(
+            view.unspent(owner, selection(SortDir::Desc, 0, 5, None))?
+                .rows,
+            [last, 2, 0]
+        );
+        Ok(())
+    };
+    check(&index.view())?;
+    let merged = index.next_merge()?.unwrap().build()?;
+    index.publish_merge(merged, anchor(GROUP * 2, &heads), 0, |i| {
+        Ok(Some(heads[i as usize]))
+    })?;
+    check(&index.view())?;
+    assert_eq!(view.count(list)?, 6);
+    Ok(())
+}
