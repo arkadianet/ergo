@@ -16,6 +16,10 @@ use super::ChainView;
 // `StateChainView` wrapper type was deleted.
 
 impl ChainView for ergo_state::store::StateStore {
+    fn section_download_limit(&self) -> u32 {
+        self.section_download_limit()
+    }
+
     fn best_header_id(&self) -> [u8; 32] {
         self.chain_state().best_header_id
     }
@@ -256,6 +260,13 @@ impl ChainView for ergo_state::DigestStateStore {
 /// sync coordinator and executor hold `&StateBackendKind` without a
 /// type parameter or `dyn`.
 impl ChainView for ergo_state::StateBackendKind {
+    fn section_download_limit(&self) -> u32 {
+        match self {
+            Self::Utxo(store) => store.section_download_limit(),
+            Self::Digest(store) => store.section_download_limit(),
+        }
+    }
+
     fn best_header_id(&self) -> [u8; 32] {
         match self {
             ergo_state::StateBackendKind::Utxo(s) => s.best_header_id(),

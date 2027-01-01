@@ -53,12 +53,33 @@ pub(crate) struct Waiting {
     by_header: BTreeMap<(Id, u8), Id>,
     priority: BTreeSet<(u32, bool, Id)>,
     used: usize,
+    pressure: Option<Pressure>,
+}
+
+struct Pressure {
+    tip: u32,
+    through: u32,
+    resume_at: usize,
 }
 
 impl Waiting {
+    fn through(&self, tip: u32) -> u32 {
+        self.pressure
+            .as_ref()
+            .filter(|p| p.tip == tip && self.used > p.resume_at)
+            .map_or(u32::MAX, |p| p.through)
+    }
+
     fn take(&mut self, id: &Id) -> Option<Arc<Download>> {
         let d = self.by_id.remove(id)?;
         self.used -= d.charge();
+        if self
+            .pressure
+            .as_ref()
+            .is_some_and(|p| self.used <= p.resume_at)
+        {
+            self.pressure = None;
+        }
         self.by_header.remove(&(d.header, d.kind));
         self.priority.remove(&d.priority());
         Some(d)
@@ -79,6 +100,8 @@ impl Waiting {
         self.by_header.insert((d.header, d.kind), d.id);
         self.priority.insert(d.priority());
         self.by_id.insert(d.id, Arc::new(d));
+        let mut through = self.through(tip);
+        let mut resume_at = limit;
         while self.used > limit {
             // Never discard a pinned block. The newly inserted item is
             // always eligible, even if every previous block is pinned.
@@ -102,7 +125,20 @@ impl Waiting {
                 // must still be told to request this delivery again.
                 .unwrap_or(incoming);
             let removed = self.take(&id).expect("indexed delivery");
+            if removed.height != 0 {
+                // Replacement blocks and the next block can release the
+                // pressure. Never put those behind the request boundary.
+                through = through.min(removed.height.saturating_sub(1).max(tip.saturating_add(1)));
+                resume_at = resume_at.min(limit - removed.charge());
+            }
             dropped.push((removed.kind, id));
+        }
+        if self.used > resume_at {
+            self.pressure = Some(Pressure {
+                tip,
+                through,
+                resume_at,
+            });
         }
         dropped
     }
@@ -111,6 +147,10 @@ impl Waiting {
 pub(crate) type Downloads = Vec<Arc<Download>>;
 
 impl BlockFiles {
+    pub(crate) fn download_through(&self, tip: u32) -> u32 {
+        self.waiting().through(tip)
+    }
+
     fn waiting(&self) -> std::sync::MutexGuard<'_, Waiting> {
         self.waiting.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -260,6 +300,27 @@ mod tests {
             assert!(w.by_id.contains_key(&[n; 32]));
         }
         assert_eq!(w.used, limit);
+    }
+
+    #[test]
+    fn an_eviction_narrows_requests_until_room_or_a_new_tip() {
+        let mut w = Waiting::default();
+        let limit = 3 * part(1, false).charge();
+        for h in 11..=13 {
+            w.add(part(h, false), limit, 10);
+        }
+        assert_eq!(w.through(10), u32::MAX);
+        assert_eq!(w.add(part(14, false), limit, 10), [(102, [14; 32])]);
+        assert_eq!(w.through(10), 13);
+        assert_eq!(w.through(11), u32::MAX);
+        w.add(part(10, false), limit, 10);
+        assert_eq!(w.through(10), 12);
+        w.take(&[10; 32]);
+        assert_eq!(w.through(10), u32::MAX);
+        w.add(part(9, false), limit, 10);
+        w.add(part(8, false), limit, 10);
+        w.add(part(7, false), limit, 10);
+        assert_eq!(w.through(10), 11);
     }
 
     #[test]
