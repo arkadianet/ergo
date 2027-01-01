@@ -340,3 +340,50 @@ fn every_publication_cut_keeps_a_complete_generation() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn retry_after_directory_sync_failure_resyncs_the_parent() -> Result<()> {
+    let parent = tempdir()?;
+    let dir = parent.path().join("index");
+    let watch = Watch::start(parent.path());
+    watch.fail(Fault::SyncDir("", 0));
+    assert!(Store::open(&dir, anchor(800), applied).is_err());
+    assert!(dir.is_dir());
+    assert_eq!(watch.faults_left(), 0);
+    let before = watch.log().len();
+    let mut s = Store::open(&dir, anchor(800), applied)?;
+    s.publish(empty(), anchor(800), 200, applied)?;
+    assert!(watch.log()[before..].iter().any(|op| matches!(op,
+        Op::SyncDir(path) if path == parent.path()
+    )));
+    Ok(())
+}
+
+#[test]
+fn new_seals_recheck_the_previous_anchor_and_keep_all_directories() -> Result<()> {
+    let dir = tempdir()?;
+    let mut s = Store::open(dir.path(), anchor(1400), applied)?;
+    s.publish(empty(), anchor(1400), 200, applied)?;
+    let m = next(&mut s)?;
+    s.publish(m.clone(), anchor(1400), 200, applied)?;
+    let (d, r) = group(&mut s, 513)?;
+    let mut new = m.clone();
+    new.anchor = anchor(1024);
+    new.next_tx = 1024;
+    new.next_box = 1024;
+    new.generation += 1;
+    new.files.insert(1, d);
+    new.files.push(r);
+    assert!(s
+        .publish(new.clone(), anchor(1400), 200, |h| {
+            if h == 512 {
+                Ok(Some(id(999)))
+            } else {
+                applied(h)
+            }
+        })
+        .is_err());
+    assert_eq!(s.current().unwrap().manifest(), &m);
+    s.publish(new, anchor(1400), 200, applied)?;
+    Ok(())
+}

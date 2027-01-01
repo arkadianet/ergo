@@ -152,8 +152,15 @@ impl Store {
     ) -> Result<Self> {
         if !dir.try_exists()? {
             fs::create_dir(dir)?;
-            fs::sync_dir(dir.parent().ok_or_else(|| invalid("index has no parent"))?)?;
         }
+        // A previous attempt may have created the directory and failed
+        // to persist its name. A retry must establish the same guarantee.
+        let parent = dir.parent().ok_or_else(|| invalid("index has no parent"))?;
+        fs::sync_dir(if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        })?;
         let lock = dir.join("LOCK");
         let file = match OpenOptions::new().read(true).write(true).open(&lock) {
             Ok(f) => f,
@@ -277,11 +284,20 @@ impl Store {
         m: Manifest,
         durable: Anchor,
         keep: u32,
-        applied: impl FnMut(u32) -> Result<Option<[u8; 32]>>,
+        mut applied: impl FnMut(u32) -> Result<Option<[u8; 32]>>,
     ) -> Result<Arc<Generation>> {
         let bytes = m.encode()?;
-        m.check_anchor(durable, keep, applied)?;
+        m.check_anchor(durable, keep, &mut applied)?;
         let old = self.current.as_ref().map(|g| g.manifest());
+        if let Some(previous) = old {
+            // A run merge may change the runs alone. A seal may append
+            // directories only if their predecessor is still on this chain.
+            if !m.directories().starts_with(previous.directories())
+                || !self.matches(previous, durable, &mut applied)?
+            {
+                return Err(invalid("new index loses its sealed prefix"));
+            }
+        }
         if old.map_or(0, |m| m.generation).checked_add(1) != Some(m.generation)
             || old.is_some_and(|o| o.anchor.height > m.anchor.height)
             || self.pending.as_ref().is_some_and(|pending| pending != &m)
