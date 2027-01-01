@@ -16,7 +16,7 @@ infrastructure.
 
 ## [Unreleased]
 
-## [0.20.0] - YYYY-MM-DD
+## [0.20.0] - 2027-01-02
 
 **Plan for downtime on `/blockchain/...`.** The node first checks the data directory and copies the state tables before it starts serving requests. It then converts the blocks and rebuilds the optional index. While the rest of the node can be online, indexed queries can return HTTP 503. Check `/blockchain/indexedHeight` for `caughtUp` and matching heights.
 
