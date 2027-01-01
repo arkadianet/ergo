@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::Result;
 use zstd::dict::{DecoderDictionary, EncoderDictionary};
 
-const PREFIX: usize = 64;
+const PREFIX: usize = 80;
 const MAGIC: &[u8; 8] = b"ERGOBLK1";
 pub const MAX_DICTIONARY: usize = 128 * 1024;
 
@@ -41,7 +41,7 @@ impl Dictionary {
     }
 
     /// The complete padded prefix, including a byte-for-byte dictionary copy.
-    pub fn prefix(&self, stream: Stream, number: u64) -> Result<Vec<u8>> {
+    pub fn prefix(&self, store: [u8; 16], stream: Stream, number: u64) -> Result<Vec<u8>> {
         if number == 0 {
             return Err(invalid("zero block file number"));
         }
@@ -51,6 +51,7 @@ impl Dictionary {
         buf.extend_from_slice(&number.to_le_bytes());
         buf.extend_from_slice(&(self.bytes.len() as u32).to_le_bytes());
         buf.extend_from_slice(&self.hash);
+        buf.extend_from_slice(&store);
         buf.extend_from_slice(&[0; 4]);
         buf.extend_from_slice(&crc32fast::hash(&buf).to_le_bytes());
         debug_assert_eq!(buf.len(), PREFIX);
@@ -61,8 +62,14 @@ impl Dictionary {
 
     /// Initialize from one trusted catalog entry. Other files use
     /// [`verify_copy`](Self::verify_copy) against this same dictionary.
-    pub fn load(file: &File, stream: Stream, number: u64, expected: [u8; 32]) -> Result<Self> {
-        let n = header(file, stream, number, expected)?;
+    pub fn load(
+        file: &File,
+        store: [u8; 16],
+        stream: Stream,
+        number: u64,
+        expected: [u8; 32],
+    ) -> Result<Self> {
+        let n = header(file, store, stream, number, expected)?;
         let mut bytes = vec![0; n].into_boxed_slice();
         fs::read_exact_at(file, &mut bytes, PREFIX as u64)?;
         if hash(&bytes) != expected {
@@ -73,8 +80,14 @@ impl Dictionary {
     }
 
     /// Verify another physical copy without preparing or retaining it.
-    pub fn verify_copy(&self, file: &File, stream: Stream, number: u64) -> Result<()> {
-        let n = header(file, stream, number, self.hash)?;
+    pub fn verify_copy(
+        &self,
+        file: &File,
+        store: [u8; 16],
+        stream: Stream,
+        number: u64,
+    ) -> Result<()> {
+        let n = header(file, store, stream, number, self.hash)?;
         if n != self.bytes.len() {
             return Err(invalid("block dictionary length mismatch"));
         }
@@ -99,7 +112,13 @@ fn check_length(n: usize) -> Result<()> {
     Ok(())
 }
 
-fn header(file: &File, stream: Stream, number: u64, expected: [u8; 32]) -> Result<usize> {
+fn header(
+    file: &File,
+    store: [u8; 16],
+    stream: Stream,
+    number: u64,
+    expected: [u8; 32],
+) -> Result<usize> {
     let mut buf = [0; PREFIX];
     fs::read_exact_at(file, &mut buf, 0)?;
     let mut c = Cursor::new(&buf);
@@ -111,6 +130,9 @@ fn header(file: &File, stream: Stream, number: u64, expected: [u8; 32]) -> Resul
     let n = c.u32()? as usize;
     check_length(n)?;
     c.expect(&expected)?;
+    if c.take(16)? != store {
+        return Err(invalid("block file belongs to another store"));
+    }
     c.expect(&[0; 4])?;
     if c.u32()? != crc32fast::hash(&buf[..PREFIX - 4]) {
         return Err(invalid("block prefix CRC mismatch"));

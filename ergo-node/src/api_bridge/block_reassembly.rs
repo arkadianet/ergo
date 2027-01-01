@@ -130,7 +130,7 @@ pub(super) fn load_and_encode_block_transactions(
         header.extension_root.as_bytes(),
         header.ad_proofs_root.as_bytes(),
     );
-    let Some(bt_bytes) = reader.get_block_section(&expected.transactions_id)? else {
+    let Some(bt_bytes) = reader.section_for_serving(&expected.transactions_id)? else {
         return Ok(None);
     };
     let Some(bt) = stored_transactions(header_id, &bt_bytes) else {
@@ -167,13 +167,13 @@ pub(super) fn assemble_full_block(
         header.ad_proofs_root.as_bytes(),
     );
 
-    let Some(bt_bytes) = reader.get_block_section(&expected.transactions_id)? else {
+    let Some(bt_bytes) = reader.section_for_serving(&expected.transactions_id)? else {
         return Ok(None);
     };
-    let Some(ext_bytes) = reader.get_block_section(&expected.extension_id)? else {
+    let Some(ext_bytes) = reader.section_for_serving(&expected.extension_id)? else {
         return Ok(None);
     };
-    let ad_proofs_bytes = reader.get_block_section(&expected.ad_proofs_id)?;
+    let ad_proofs_bytes = reader.section_for_serving(&expected.ad_proofs_id)?;
 
     let Some(bt) = stored_transactions(header_id, &bt_bytes) else {
         return Ok(None);
@@ -223,7 +223,7 @@ pub(super) fn load_and_encode_modifier_by_id(
     reader: &ChainStoreReader,
     id: &[u8; 32],
 ) -> Result<Option<ScalaBlockSection>, BridgeError> {
-    let type_byte = match reader.get_modifier_type(id)? {
+    let type_byte = match reader.modifier_type_for_serving(id)? {
         Some(b) => b,
         None => {
             // MODIFIER_TYPE_INDEX miss. Fall back to a direct
@@ -256,7 +256,7 @@ pub(super) fn load_and_encode_modifier_by_id(
                 .map(|header| ScalaBlockSection::Header(Box::new(header))))
         }
         TYPE_BLOCK_TRANSACTIONS | TYPE_AD_PROOFS | TYPE_EXTENSION => {
-            let Some(section_bytes) = reader.get_block_section(id)? else {
+            let Some(section_bytes) = reader.section_for_serving(id)? else {
                 return Ok(None);
             };
             // All three section serializers begin with a 32-byte
@@ -345,7 +345,7 @@ pub(super) fn build_proof_for_tx(
         header.extension_root.as_bytes(),
         header.ad_proofs_root.as_bytes(),
     );
-    let Some(bt_bytes) = reader.get_block_section(&expected.transactions_id)? else {
+    let Some(bt_bytes) = reader.section_for_serving(&expected.transactions_id)? else {
         return Ok(None);
     };
     let Some(bt) = stored_transactions(header_id, &bt_bytes) else {

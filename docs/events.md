@@ -31,10 +31,10 @@ plus kind-specific fields. Absent optionals are omitted, never null.
 | `sync_wedged` | `height`, `header_id` | Terminal deep-fork wedge — the network's chain forks below the rollback window. One event per distinct stuck tip. |
 | `shadow_divergence` | `height`, `detail` (`header_mismatch ours=… theirs=…` or `tip_stall`) | Shadow validation confirmed a divergence vs the configured reference node. One event per incident. |
 
-Ring caps: newest-4 block events and 16 peer events per tick; the ring is a
-glanceable, not an audit log — durable signals live on `/metrics` and
-`/api/v1/node/sync` (e.g. a `shadow_divergence` may age out of the ring
-under heavy block flow while `ergo_node_shadow_diverged` stays latched).
+The ring holds 512 events and admits up to 16 peer changes per tick.
+Heavy block flow can evict a `shadow_divergence` event while
+`ergo_node_shadow_diverged` stays latched. Check `/metrics` and
+`/api/v1/node/sync` for lasting signals.
 
 The dashboard's **Activity & logs** page also provides the separate operator-key
 protected structured log history at `GET /api/v1/diagnostics/activity`. Its
@@ -92,13 +92,20 @@ During catch-up, `block_applied` and the address, box and token events cover
 only the **last 200 heights**, including the tip. Each snapshot tick or indexer
 poll uses the higher of the best header and applied block heights. At height
 1,000, for example, blocks 801 through 1,000 qualify, even after a short
-outage. The block feed still has its four-per-tick cap. Older blocks still
-update the index but their application consumes no event sequence numbers
-and sends no webhooks. Reorg and peer notifications continue.
+outage. The first snapshot seeds the standing tip silently. On later ticks
+the REST feed emits each newly committed block in that window, oldest first,
+even when the advance exceeds the 32 rows in the dashboard. WebSocket clients
+and webhooks receive those events through the same bus. Older blocks still
+update the index without generating application events.
+
+A `reorg` retracts only headers announced in this session. Its `depth` counts
+those headers in the previous 32-block tail. A rollback with no announced
+orphans still appears in the node's diagnostic reorg history.
 
 Address, box and token events follow successful indexer commits after API
-activation. A rollback can still retract an older block if the observer
-retains an event for it. The payload height names the indexed change.
+activation. The observer remembers the last 1,024 announced block IDs for
+rollback. A retraction can outlive its `previous_seq` link when unrelated
+events fill the replay window. The payload height names the indexed change.
 
 Reconcile from REST after a long sync or downtime, including catch-up before
 API activation. Reorg events include `previous_seq` only when this observer

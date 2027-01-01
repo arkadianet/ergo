@@ -123,6 +123,12 @@ mod tests {
             "[ff02::1]",
             "[::ffff:192.168.0.1]",
             "[::ffff:7f00:1]",
+            "[64:ff9b::10.0.0.1]",
+            "[64:ff9b::7f00:1]",
+            "[64:ff9b:1:2::8.8.8.8]",
+            "[::192.168.1.2]",
+            "[::ffff:0:169.254.0.1]",
+            "[2002:ac10:1::1]",
         ] {
             assert!(
                 format!("http://{host}:9053")
@@ -131,7 +137,11 @@ mod tests {
                 "{host}"
             );
         }
-        for raw in ["http://8.8.8.8:9053", "https://[2606:4700:4700::1111]"] {
+        for raw in [
+            "http://8.8.8.8:9053",
+            "https://[2606:4700:4700::1111]",
+            "https://[64:ff9b::808:808]",
+        ] {
             assert_eq!(raw.parse::<PublicRestUrl>().unwrap().as_str(), raw);
         }
     }
@@ -150,7 +160,14 @@ mod tests {
             .as_str(),
             URL
         );
-        for answers in [vec![], vec![good, private], vec![private, good]] {
+        let translated: SocketAddr = "[64:ff9b::192.168.0.1]:8443".parse().unwrap();
+        for answers in [
+            vec![],
+            vec![good, private],
+            vec![private, good],
+            vec![good, translated],
+            vec![translated, good],
+        ] {
             assert!(PublicRestUrl::parse_with(URL, |_| Ok(answers)).is_err());
         }
         assert!(

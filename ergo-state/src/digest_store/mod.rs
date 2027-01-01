@@ -132,6 +132,8 @@ pub(crate) const EMPTY_AVL_DIGEST: [u8; 33] = [0u8; 33];
 pub struct DigestStateStore {
     db: Arc<Database>,
     block_files: Arc<crate::block_files::BlockFiles>,
+    commits: durability::Commits,
+    submitted_blocks: crate::store::Submitted,
     redb_cache_bytes: usize,
     db_path: PathBuf,
     root_digest: [u8; 33],
@@ -169,6 +171,7 @@ pub struct DigestStateStore {
 }
 
 mod apply;
+mod durability;
 mod open;
 mod rollback;
 mod voted_params;
@@ -196,7 +199,8 @@ impl DigestStateStore {
     /// Remove one stored block section so it can be downloaded again.
     /// Returns whether a section was stored.
     pub fn delete_block_section(&self, modifier_id: &[u8; 32]) -> Result<bool, StateError> {
-        self.headers.delete_block_section(modifier_id)
+        let stored = self.headers.delete_block_section(modifier_id)?;
+        Ok(self.block_files.discard(modifier_id) || stored)
     }
 }
 use voted_params::{

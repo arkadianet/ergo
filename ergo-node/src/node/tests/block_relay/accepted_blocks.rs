@@ -329,9 +329,8 @@ fn posted_block_crash_image_at_apply_holds_sections() {
 
 #[test]
 fn locally_mined_block_known_header_without_sections_resubmission_applies() {
-    // The state a section write failing after the header leaves: the
-    // mined header is the best header and none of its sections is
-    // stored. Resubmitting the solution stores them and applies it.
+    // A peer supplied the header alone. Resubmitting the solution
+    // stores its missing sections and applies it.
     let dir = tempfile::tempdir().unwrap();
     let (mut state, handle) = devnet_node(dir.path());
     mine_and_apply(&mut state, &handle);

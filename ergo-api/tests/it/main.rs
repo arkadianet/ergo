@@ -73,3 +73,25 @@ fn assert_off_runtime() {
         "read on the runtime"
     );
 }
+
+/// Create a reader whose durable height matches the node in a route test.
+/// A live height alone leaves the first request pinned to the empty store.
+fn empty_index_at(height: u64) -> (tempfile::TempDir, ergo_indexer::IndexerHandle) {
+    use ergo_indexer::{store::UndoEntry, IndexerHandle, IndexerMeta, IndexerStatus, IndexerStore};
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = IndexerStore::open(&dir.path().join("indexer.redb")).unwrap();
+    let meta = IndexerMeta {
+        indexed_height: height,
+        indexed_header_id: Some(ergo_primitives::digest::Digest32::from_bytes([1; 32])),
+        ..IndexerMeta::empty()
+    };
+    let undo = UndoEntry {
+        prev_indexed_header_id: Some(ergo_primitives::digest::Digest32::from_bytes([2; 32])),
+        prev_global_tx_index: 0,
+        prev_global_box_index: 0,
+    };
+    store.commit_apply_meta_only(&meta, height, &undo).unwrap();
+    let handle = IndexerHandle::with_store(store, height);
+    handle.set_status(IndexerStatus::CaughtUp);
+    (dir, handle)
+}

@@ -2237,3 +2237,189 @@ fn digest_shutdown_reports_a_failure_to_sync_earlier_sections() {
     let backend = crate::StateBackendKind::Digest(store);
     assert!(backend.probe_storage().is_some());
 }
+
+/// Put all three verified network deliveries into the queue, as the sync
+/// executor would just before it applies a digest block.
+fn queue_digest_block(store: &mut DigestStateStore, h: u32) -> Vec<([u8; 32], Vec<u8>)> {
+    use ergo_ser::modifier_id::{
+        compute_section_id, TYPE_AD_PROOFS, TYPE_BLOCK_TRANSACTIONS, TYPE_EXTENSION,
+    };
+    let head = synth_header_id(h);
+    let meta = HeaderMeta {
+        parent_id: if h == 1 {
+            [0; 32]
+        } else {
+            synth_header_id(h - 1)
+        },
+        height: h,
+        cumulative_score: (h as u64).to_be_bytes().to_vec(),
+        pow_validity: 1,
+        timestamp: 1_700_000_000,
+    };
+    store
+        .store_validated_header(
+            &head,
+            &synth_header_bytes(h, synth_digest(h)),
+            &meta,
+            Some((h, meta.cumulative_score.clone())),
+        )
+        .unwrap();
+    let mut queued = vec![];
+    for kind in [TYPE_EXTENSION, TYPE_AD_PROOFS, TYPE_BLOCK_TRANSACTIONS] {
+        let id = compute_section_id(kind, &head, &[0; 32]);
+        let data = [head.as_slice(), &[kind; 128]].concat();
+        assert!(store
+            .receive_block_section(id, data.clone(), kind)
+            .unwrap()
+            .is_empty());
+        assert_eq!(store.get_block_section(&id).unwrap().as_ref(), Some(&data));
+        assert!(!store.reader_handle().block_sections_exist(&[id]).unwrap());
+        queued.push((id, data));
+    }
+    queued
+}
+
+fn block_syncs(watch: &ergo_storage::power::Watch) -> usize {
+    use ergo_storage::power::Op;
+    watch
+        .log()
+        .iter()
+        .filter(
+            |op| matches!(op, Op::Sync(path) if path.extension().is_some_and(|ext| ext == "blk")),
+        )
+        .count()
+}
+
+#[test]
+fn digest_idle_flush_is_timed_from_the_first_deferred_commit() {
+    use ergo_storage::power::Watch;
+    use std::time::Duration;
+    for (ibd, seconds) in [(true, 10), (false, 30 * 60)] {
+        let dir = tempdir().unwrap();
+        let mut store = open_at(dir.path());
+        store.set_ibd_mode(ibd, 8).unwrap();
+        let watch = Watch::start(dir.path());
+        for h in 1..=2 {
+            queue_digest_block(&mut store, h);
+            store
+                .apply_block_digest(synth_digest(h), synth_chain_state(h), None)
+                .unwrap();
+            store
+                .headers
+                .deferred
+                .as_ref()
+                .unwrap()
+                .elapse_for_test(Duration::from_secs(seconds / 2));
+            store.flush_if_due().unwrap();
+            assert_eq!(block_syncs(&watch), if h == 2 { 2 } else { 0 });
+        }
+        assert!(!store.headers.deferred.as_ref().unwrap().overdue());
+        let ops = watch.log().len();
+        store.flush_if_due().unwrap();
+        assert_eq!(watch.log().len(), ops);
+    }
+}
+
+#[test]
+fn digest_batches_sync_both_streams_with_the_root_and_reopen() {
+    use ergo_storage::power::Watch;
+    let dir = tempdir().unwrap();
+    let mut store = open_at(dir.path());
+    store.set_ibd_mode(true, 3).unwrap();
+    let watch = Watch::start(dir.path());
+    let mut seen = vec![];
+    for h in 1..=5 {
+        let batch = queue_digest_block(&mut store, h);
+        store
+            .apply_block_digest(synth_digest(h), synth_chain_state(h), None)
+            .unwrap();
+        for (id, bytes) in batch {
+            assert_eq!(store.block_files.pending(&id), None);
+            assert!(store.reader_handle().block_sections_exist(&[id]).unwrap());
+            assert_eq!(store.get_block_section(&id).unwrap().as_ref(), Some(&bytes));
+            seen.push((id, bytes));
+        }
+        assert_eq!(block_syncs(&watch), if h < 3 { 0 } else { 2 });
+    }
+    store.set_ibd_mode(false, 8).unwrap();
+    assert!(!store.ibd_mode());
+    assert_eq!(block_syncs(&watch), 4);
+    queue_digest_block(&mut store, 6);
+    store
+        .apply_block_digest(synth_digest(6), synth_chain_state(6), None)
+        .unwrap();
+    store.flush_if_due().unwrap();
+    assert_eq!(block_syncs(&watch), 4);
+    store.shutdown_cleanly().unwrap();
+    assert_eq!(block_syncs(&watch), 6);
+    drop(store);
+    let store = open_at(dir.path());
+    assert_eq!(store.height(), 6);
+    assert_eq!(store.root_digest(), synth_digest(6));
+    for (id, data) in seen {
+        assert_eq!(store.get_block_section(&id).unwrap(), Some(data));
+    }
+}
+
+#[test]
+fn digest_submission_and_replacement_do_not_wait_for_the_batch() {
+    use ergo_storage::power::Watch;
+    let dir = tempdir().unwrap();
+    let mut store = open_at(dir.path());
+    store.set_ibd_mode(false, 8).unwrap();
+    let watch = Watch::start(dir.path());
+    queue_digest_block(&mut store, 1);
+    store
+        .apply_block_digest(synth_digest(1), synth_chain_state(1), None)
+        .unwrap();
+    assert_eq!(block_syncs(&watch), 0);
+    store.rollback_to(0).unwrap();
+    assert_eq!(block_syncs(&watch), 2);
+    // Replacing a block at the same height must also force durability.
+    assert!(store.commits.due(1));
+    store
+        .apply_block_digest(synth_digest(1), synth_chain_state(1), None)
+        .unwrap();
+    assert!(!store.commits.due(2));
+    let body = queue_digest_block(&mut store, 2);
+    let (proof_id, proof) = &body[1];
+    store
+        .store_block_sections_durable(&synth_header_id(2), &[(proof_id, proof, 104)])
+        .unwrap();
+    assert!(store.block_files.pending(proof_id).is_none());
+    let before = block_syncs(&watch);
+    store
+        .apply_block_digest(synth_digest(2), synth_chain_state(2), None)
+        .unwrap();
+    assert!(block_syncs(&watch) > before);
+    assert!(!store.submitted_blocks.contains(&synth_header_id(2)));
+}
+
+#[test]
+fn digest_sync_error_does_not_advance_or_release_the_pending_block() {
+    use ergo_storage::power::{Fault, Watch};
+    let dir = tempdir().unwrap();
+    let mut store = open_at(dir.path());
+    store.set_ibd_mode(true, 2).unwrap();
+    queue_digest_block(&mut store, 1);
+    store
+        .apply_block_digest(synth_digest(1), synth_chain_state(1), None)
+        .unwrap();
+    let pending = queue_digest_block(&mut store, 2);
+    let watch = Watch::start(dir.path());
+    watch.fail(Fault::Sync(".blk", 0));
+    assert!(store
+        .apply_block_digest(synth_digest(2), synth_chain_state(2), None)
+        .is_err());
+    assert_eq!(watch.faults_left(), 0);
+    assert_eq!(store.height(), 1);
+    assert_eq!(store.root_digest(), synth_digest(1));
+    assert!(store.ibd_mode());
+    for (id, bytes) in pending {
+        assert_eq!(store.block_files.pending(&id), Some(bytes));
+        assert!(!store.reader_handle().block_sections_exist(&[id]).unwrap());
+    }
+    assert!(store.set_ibd_mode(false, 8).is_err());
+    assert!(store.ibd_mode());
+    assert!(store.shutdown_cleanly().is_err());
+}
