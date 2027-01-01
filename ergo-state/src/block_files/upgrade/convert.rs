@@ -166,6 +166,7 @@ fn transfer<'a>(
     tx: &WriteTransaction,
     rows: &[Row],
     next: &mut Cursor,
+    checked: &receipts::Checked,
 ) -> Result<Batch<'a>> {
     let requests: Vec<_> = rows.iter().map(|s| Request::whole(s.id)).collect();
     let before = files.read_many(tx, &requests, true)?;
@@ -177,7 +178,11 @@ fn transfer<'a>(
         match old {
             Lookup::Deleted => {
                 deleted[i] = true;
-                next.skipped += 1;
+                // A receipt means the ordered pass already accounted for
+                // this section, including any deletion seen on that pass.
+                if !checked.contains(&row.id) {
+                    next.skipped += 1;
+                }
             }
             Lookup::Stored(_, bytes) => {
                 if bytes != row.bytes {
@@ -293,6 +298,10 @@ impl Converter {
     }
 
     pub fn step(&mut self) -> Result<Progress> {
+        self.step_with_limit(receipts::MAX_IDS)
+    }
+
+    pub(super) fn step_with_limit(&mut self, receipt_limit: usize) -> Result<Progress> {
         if self.done {
             return Ok(self.progress());
         }
@@ -308,8 +317,13 @@ impl Converter {
         let rows = if applied {
             rows::ordered(&source, self.origin, &mut next)?
         } else {
-            self.checked
-                .load(&self.db.begin_read()?, self.origin, next.group)?;
+            self.checked.load(
+                &self.db.begin_read()?,
+                self.origin,
+                next.group,
+                next.after,
+                receipt_limit,
+            )?;
             rows::remaining(&source, &self.checked, &mut next)?
         };
         drop(source);
@@ -331,7 +345,7 @@ impl Converter {
         if complete && next.scanned != self.origin.sections {
             return Err(bad("historical section count changed"));
         }
-        let batch = transfer(&self.files, &tx, &rows, &mut next)?;
+        let batch = transfer(&self.files, &tx, &rows, &mut next, &self.checked)?;
         next.save(&tx, self.origin)?;
         if complete {
             let mut table = tx.open_table(UPGRADE)?;

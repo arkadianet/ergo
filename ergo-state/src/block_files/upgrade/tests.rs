@@ -300,6 +300,28 @@ fn failed_frame_sync_never_advances_the_cursor_or_loses_the_source() -> Result<(
     Ok(())
 }
 
+fn original_at(db: &Database, height: u32, bytes: &[u8]) -> Result<Id> {
+    let head = crate::maintenance::test_set_tip(db, height);
+    let id = ergo_ser::modifier_id::compute_section_id(102, &head, &[2; 32]);
+    let tx = crate::begin_write_qr(db)?;
+    tx.open_table(SECTION_HEIGHT_INDEX)?
+        .insert(id.as_slice(), height)?;
+    sections::publish(
+        &tx,
+        None,
+        [Input {
+            id,
+            kind: 102,
+            height,
+            bytes,
+        }],
+        true,
+        true,
+    )?;
+    tx.commit()?;
+    Ok(id)
+}
+
 fn applied_original(path: &Path) -> Result<(Id, Id)> {
     {
         let mut state = crate::store::StateStore::open(path)?;
@@ -308,28 +330,118 @@ fn applied_original(path: &Path) -> Result<(Id, Id)> {
     seed(path)?;
     let state = crate::store::StateStore::open(path)?;
     let db = state.db_arc();
-    let add = |height: u32, bytes: &[u8]| -> Result<Id> {
-        let head = crate::maintenance::test_set_tip(&db, height);
-        let id = ergo_ser::modifier_id::compute_section_id(102, &head, &[2; 32]);
-        let tx = crate::begin_write_qr(&db)?;
-        tx.open_table(SECTION_HEIGHT_INDEX)?
-            .insert(id.as_slice(), height)?;
-        sections::publish(
-            &tx,
-            None,
-            [Input {
-                id,
-                kind: 102,
-                height,
-                bytes,
-            }],
-            true,
-            true,
-        )?;
-        tx.commit()?;
-        Ok(id)
+    Ok((
+        original_at(&db, 1, b"beginning")?,
+        original_at(&db, 1_701, &vec![19; 120_000])?,
+    ))
+}
+
+fn many_originals(path: &Path) -> Result<Vec<Id>> {
+    let mut ids = vec![OLD, PROOF, EXTRA];
+    {
+        let mut state = crate::store::StateStore::open(path)?;
+        state.initialize_genesis(&[([1; 32], vec![1; 40])])?;
+    }
+    seed(path)?;
+    {
+        let state = crate::store::StateStore::open(path)?;
+        let db = state.db_arc();
+        // 33 applied originals across 16 groups force at least one split
+        // with a two-ID budget. The other three are only in the ID walk.
+        for h in 1..=33 {
+            ids.push(original_at(&db, h, b"old")?);
+        }
+    }
+    split(path, |_| Ok(()))?;
+    Ok(ids)
+}
+
+#[test]
+fn oversized_receipts_count_each_deleted_original_once_across_restart() -> Result<()> {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("state.redb");
+    let ids = many_originals(&path)?;
+    let (db, files, mut converter) = live(&path)?;
+    let tx = crate::begin_write_qr(&db)?;
+    sections::remove(&tx, Some(&files), &ids)?;
+    tx.commit()?;
+    assert_eq!(converter.step_with_limit(2)?.skipped, 33);
+    for _ in 0..receipts::GROUPS {
+        converter.step_with_limit(2)?;
+        let (_, cursor, _) = convert::state(&db.begin_read()?)?.unwrap();
+        if cursor.after.is_some() {
+            break;
+        }
+    }
+    let (_, cursor, _) = convert::state(&db.begin_read()?)?.unwrap();
+    assert!(cursor.after.is_some(), "expected a partial group");
+    drop((converter, files, db));
+
+    let (db, files, mut converter) = live(&path)?;
+    assert_eq!(converter.progress().scanned, cursor.scanned);
+    for _ in 0..64 {
+        let report = converter.step_with_limit(2)?;
+        if report.stage == Stage::WaitingForReaders {
+            break;
+        }
+    }
+    let report = converter.progress();
+    assert_eq!(report.stage, Stage::WaitingForReaders);
+    assert_eq!(
+        (report.scanned, report.written, report.skipped),
+        (36, 0, 36)
+    );
+    assert_eq!(converter.step()?.stage, Stage::Finished);
+    let read = db.begin_read()?;
+    for id in ids {
+        assert!(sections::read_with(&read, Some(&files), &id)?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn oversized_receipts_still_recheck_applied_bytes_on_the_last_page() -> Result<()> {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("state.redb");
+    let ids = many_originals(&path)?;
+    let (db, files, mut converter) = live(&path)?;
+    let old = pending(&db.begin_read()?)?.unwrap().previous(&path);
+    assert_eq!(converter.step_with_limit(2)?.written, 33);
+
+    let mut groups = BTreeMap::<u8, Vec<Id>>::new();
+    for &id in &ids[3..] {
+        groups.entry(receipts::group(&id)).or_default().push(id);
+    }
+    let large = groups.values().find(|g| g.len() > 2).unwrap();
+    let id = *large.iter().max().unwrap();
+    let tx = crate::begin_write_qr(&db)?;
+    let height = tx
+        .open_table(SECTION_HEIGHT_INDEX)?
+        .get(id.as_slice())?
+        .unwrap()
+        .value();
+    sections::remove(&tx, Some(&files), &[id])?;
+    tx.commit()?;
+    let tx = crate::begin_write_qr(&db)?;
+    tx.open_table(SECTION_HEIGHT_INDEX)?
+        .insert(id.as_slice(), height)?;
+    let input = Input {
+        id,
+        kind: 102,
+        height,
+        bytes: b"different",
     };
-    Ok((add(1, b"beginning")?, add(1_701, &vec![19; 120_000])?))
+    let batch = sections::publish(&tx, Some(&files), [input], false, true)?.unwrap();
+    tx.commit()?;
+    batch.committed();
+    for _ in 0..64 {
+        if let Err(e) = converter.step_with_limit(2) {
+            assert!(e.to_string().contains("newer section conflicts"), "{e}");
+            assert!(old.is_file());
+            return Ok(());
+        }
+    }
+    panic!("conversion accepted conflicting applied bytes")
 }
 
 #[test]

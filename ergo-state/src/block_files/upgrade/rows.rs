@@ -107,14 +107,17 @@ pub(super) fn remaining(source: &Source, checked: &Checked, next: &mut Cursor) -
         .as_ref()
         .map_or(Included(low.as_slice()), |id| Excluded(id.as_slice()));
     let table = tx.open_table(BLOCK_SECTIONS)?;
-    let mut iter = table.range::<&[u8]>((start, Included(high.as_slice())))?;
+    let end = checked.through.as_ref().unwrap_or(&high);
+    let mut iter = table.range::<&[u8]>((start, Included(end.as_slice())))?;
     let heights = tx.table(SECTION_HEIGHT_INDEX)?;
     let mut rows = Vec::new();
     let mut used = 0;
     for _ in 0..SORTED {
         let Some(pair) = iter.next() else {
-            next.group += 1;
-            next.after = None;
+            next.after = checked.through;
+            if next.after.is_none() {
+                next.group += 1;
+            }
             break;
         };
         let (k, v) = pair?;
@@ -127,7 +130,7 @@ pub(super) fn remaining(source: &Source, checked: &Checked, next: &mut Cursor) -
             .scanned
             .checked_add(1)
             .ok_or_else(|| bad("original count overflow"))?;
-        if checked.contains(&id) {
+        if checked.can_skip(&id) {
             continue;
         }
         let height = match &heights {

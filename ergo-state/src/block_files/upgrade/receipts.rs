@@ -5,7 +5,7 @@ use super::*;
 use redb::WriteTransaction;
 
 pub(super) const RECEIPTS: TableDefinition<u64, &[u8]> = TableDefinition::new("block_checked_v1");
-const MAX_IDS: usize = (16 << 20) / 32;
+pub(super) const MAX_IDS: usize = (16 << 20) / 32;
 pub(super) const GROUPS: u8 = 16;
 
 pub(super) fn group(id: &Id) -> u8 {
@@ -48,17 +48,34 @@ pub(super) fn record(
 pub(super) struct Checked {
     group: Option<u8>,
     ids: Vec<Id>,
+    /// Inclusive end of a partial group. The saved by-ID cursor also
+    /// identifies the next page after an interruption.
+    pub through: Option<Id>,
+    recheck: bool,
 }
 
 impl Checked {
-    /// If a partition grows unusually large, compare its original bytes
-    /// again through the file reader. Never approximate membership.
-    pub fn load(&mut self, tx: &ReadTransaction, origin: Origin, n: u8) -> Result<()> {
-        if self.group == Some(n) {
+    /// Keep exact membership even when a group exceeds the memory budget.
+    /// Split at a receipt ID, retaining the lower half. Later receipts can
+    /// shrink this page further, but cannot introduce a hole in it.
+    pub fn load(
+        &mut self,
+        tx: &ReadTransaction,
+        origin: Origin,
+        n: u8,
+        after: Option<Id>,
+        limit: usize,
+    ) -> Result<()> {
+        if limit < 2 {
+            return Err(bad("conversion receipt limit is too small"));
+        }
+        if self.group == Some(n) && self.through.is_none_or(|end| after < Some(end)) {
             return Ok(());
         }
         self.group = None;
         self.ids.clear();
+        self.through = None;
+        let mut count = 0usize;
         if let Some(table) = tx.table(RECEIPTS)? {
             for row in table.range(first(n)..first(n + 1))? {
                 let (key, value) = row?;
@@ -73,14 +90,29 @@ impl Checked {
                     return Err(bad("invalid conversion receipt"));
                 }
                 let (ids, _) = bytes.as_chunks::<32>();
-                if self.ids.len() + ids.len() > MAX_IDS {
-                    self.ids.clear();
-                    break;
+                count = count.saturating_add(ids.len());
+                for &id in ids {
+                    if group(&id) != n {
+                        return Err(bad("conversion receipt in wrong group"));
+                    }
+                    if after.is_some_and(|a| id <= a) || self.through.is_some_and(|end| id > end) {
+                        continue;
+                    }
+                    if self.ids.len() == limit {
+                        let keep = limit / 2;
+                        let (_, last, right) = self.ids.select_nth_unstable(keep - 1);
+                        if right.contains(last) {
+                            return Err(bad("repeated original section during conversion"));
+                        }
+                        let end = *last;
+                        self.through = Some(end);
+                        self.ids.truncate(keep);
+                        if id > end {
+                            continue;
+                        }
+                    }
+                    self.ids.push(id);
                 }
-                if ids.iter().any(|id| group(id) != n) {
-                    return Err(bad("conversion receipt in wrong group"));
-                }
-                self.ids.extend_from_slice(ids);
             }
         }
         self.ids.sort_unstable();
@@ -88,7 +120,14 @@ impl Checked {
             return Err(bad("repeated original section during conversion"));
         }
         self.group = Some(n);
+        self.recheck = count > limit;
         Ok(())
+    }
+
+    /// Preserve the extra byte comparisons for oversized groups. Their
+    /// records are still receipts for accounting purposes.
+    pub fn can_skip(&self, id: &Id) -> bool {
+        !self.recheck && self.contains(id)
     }
 
     pub fn contains(&self, id: &Id) -> bool {
