@@ -44,30 +44,6 @@ impl Bounds {
 }
 
 impl View {
-    pub(super) fn history(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        for layer in self.layers().iter().rev() {
-            if let Some(value) = layer.history.get(key) {
-                return Ok(Some(value.clone()));
-            }
-        }
-        if let Some(spill) = &self.spill {
-            if let Some(value) = spill.latest(key)? {
-                return value
-                    .map(Some)
-                    .ok_or_else(|| invalid("removal in private history"));
-            }
-        }
-        for run in self.prefix().runs.iter().rev() {
-            if let Some(row) = run.get(key)? {
-                return row
-                    .value
-                    .map(Some)
-                    .ok_or_else(|| invalid("removal in history"));
-            }
-        }
-        Ok(None)
-    }
-
     /// Return the number skipped. With an offset of u64::MAX this is
     /// the total. The callback stops a page without reading the rest.
     pub(super) fn history_rows(
@@ -160,17 +136,45 @@ impl View {
         Ok(found)
     }
 
+    /// A numbered output can be spent only once, in its own block or
+    /// later. Unlike live bindings, spend rows are immutable. Start in
+    /// the run that created the box so a historical spend usually needs
+    /// one seek and no walk through the unsealed layers.
     pub(super) fn spent(&self, number: u64) -> Result<Option<(u64, u16)>> {
-        let Some(value) = self.history(&rows::list(rows::SPENT, &[], number))? else {
-            return Ok(None);
-        };
-        let mut c = Cursor::new(&value);
-        let tx = c.var()?;
-        let input = c
-            .var()?
-            .try_into()
-            .map_err(|_| invalid("spending ordinal overflow"))?;
-        c.end()?;
-        Ok(Some((tx, input)))
+        let key = rows::list(rows::SPENT, &[], number);
+        for run in &self.prefix().runs {
+            if number >= run.header().span.next_box()? {
+                continue;
+            }
+            if let Some(row) = run.get(&key)? {
+                let value = row.value.ok_or_else(|| invalid("removal in history"))?;
+                return spend(&value).map(Some);
+            }
+        }
+        if let Some(spill) = self.spill.as_ref().filter(|s| number < s.tip().next_box) {
+            if let Some(row) = spill.latest(&key)? {
+                let value = row.ok_or_else(|| invalid("removal in private history"))?;
+                return spend(&value).map(Some);
+            }
+        }
+        let layers = self.layers();
+        let start = layers.partition_point(|layer| layer.tip.next_box <= number);
+        for layer in &layers[start..] {
+            if let Some(value) = layer.history.get(&key) {
+                return spend(value).map(Some);
+            }
+        }
+        Ok(None)
     }
+}
+
+fn spend(value: &[u8]) -> Result<(u64, u16)> {
+    let mut c = Cursor::new(value);
+    let tx = c.var()?;
+    let input = c
+        .var()?
+        .try_into()
+        .map_err(|_| invalid("spending ordinal overflow"))?;
+    c.end()?;
+    Ok((tx, input))
 }

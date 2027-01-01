@@ -130,6 +130,22 @@ fn deep_pages_and_live_removals_agree_across_a_merge_and_a_rollback() -> Result<
         assert_eq!(index.seal(durable, 200, false, applied)?, GROUP);
     }
     let two = index.view();
+    #[cfg(unix)]
+    {
+        // The second run is needed to resolve the last box in the first
+        // run. An earlier spend and a box created in the tail must not
+        // touch it. A failed seek must never look like an unspent box.
+        let generation = two.prefix().generation().unwrap();
+        let run = generation.manifest().runs()[1];
+        let file = std::fs::File::open(dir.path().join(run.name()))?;
+        let root = u64::from(generation.header(run)?.root) * ergo_storage::PAGE as u64;
+        ergo_storage::power::unreadable::during(&file, &[root], || {
+            assert_eq!(two.spent(0)?, Some((1, 0)));
+            assert!(two.spent(u64::from(GROUP - 1)).is_err());
+            assert_eq!(two.spent(u64::from(end - 1))?, None);
+            Ok(())
+        })?;
+    }
     let merge = index.next_merge()?.unwrap();
     index.publish_merge(merge.build()?, durable, 200, applied)?;
     let merged = index.view();
