@@ -172,13 +172,11 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
     // id (rebuilt only when the tip advances — see
     // `recent_blocks::recent_blocks_for_tip`).
     //
-    // Anchored to the *committed* full-block tip, not the in-memory
-    // `cs_best_full_block_id`: section bytes are committed before the apply
-    // that advances `chain_state_meta`, so the committed tip's sections are
-    // always durably readable. Anchoring there keeps the list internally
-    // coherent — its newest entry is a block whose sections actually exist —
-    // rather than claiming a tip whose sections are still in flight on the
-    // async persist pipeline. Computed here, before `peers_vec` borrows
+    // Recent blocks use the committed tip so the list comes from one
+    // consistent snapshot. The applied tip in /info can lead it. Public
+    // block requests also check pending sections until the state and
+    // sections commit together.
+    // Computed here, before `peers_vec` borrows
     // `state.peer_manager`, so the `&mut state.recent_blocks_cache` borrow
     // has no live aliases; the two arguments touch disjoint `NodeState`
     // fields.
