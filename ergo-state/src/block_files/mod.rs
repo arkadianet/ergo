@@ -136,7 +136,7 @@ fn load_dictionary(
             let name = dir.join(info.stream.name(number));
             let file = std::fs::File::open(&name).at(&name, "open")?;
             Arc::new(
-                Dictionary::load(&file, info.stream, number, meta.dictionary)
+                Dictionary::load(&file, meta.id, info.stream, number, meta.dictionary)
                     .at(&name, "read dictionary")?,
             )
         }
@@ -187,7 +187,7 @@ impl BlockFiles {
                 return Err(bad("two active files for one block stream"));
             }
             let name = dir.join(info.stream.name(number));
-            let f = BlockFile::open(&dir, number, info.stream, &dictionary)
+            let f = BlockFile::open(&dir, meta.id, number, info.stream, &dictionary)
                 .at(&name, "open offline")?;
             f.check_recovered(info).at(&name, "check durable length")?;
             readers.add(&Arc::new(f))?;
@@ -257,16 +257,16 @@ impl BlockFiles {
             }
             let name = dir.join(info.stream.name(number));
             let reader = if info.seal.is_some() {
-                let f =
-                    BlockFile::open(&dir, number, info.stream, &dictionary).at(&name, "open")?;
+                let f = BlockFile::open(&dir, meta.id, number, info.stream, &dictionary)
+                    .at(&name, "open")?;
                 f.check_recovered(info).at(&name, "check sealed length")?;
                 Arc::new(f)
             } else {
                 if writer.active.contains_key(&info.stream) {
                     return Err(bad("two active files for one block stream"));
                 }
-                let active =
-                    ActiveFile::resume(&dir, number, info, &dictionary).at(&name, "recover")?;
+                let active = ActiveFile::resume(&dir, meta.id, number, info, &dictionary)
+                    .at(&name, "recover")?;
                 let f = active.reader();
                 writer.active.insert(info.stream, active);
                 f

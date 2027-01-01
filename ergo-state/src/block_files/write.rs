@@ -56,8 +56,8 @@ impl Batch<'_> {
             .parent()
             .ok_or_else(|| bad("missing block store parent"))?;
         fs::sync_dir(parent).at(parent, "sync block directory entry")?;
-        let active =
-            ActiveFile::create(dir, number, stream, &files.dictionary).at(dir, "create file")?;
+        let active = ActiveFile::create(dir, files.id, number, stream, &files.dictionary)
+            .at(dir, "create file")?;
         tx.open_table(STATE_META)?
             .insert(META, decode(meta.encode())?.as_slice())?;
         files
