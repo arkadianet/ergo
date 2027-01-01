@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::SECTION_HEIGHT_INDEX;
-use ergo_storage::block::{Assembly, Decoder, Part};
+use ergo_storage::block::{Assembly, Decoder, Part, ReadFrame};
 use std::ops::Range;
 
 #[derive(Debug, PartialEq)]
@@ -35,20 +35,35 @@ enum Answer {
     #[default]
     Legacy,
     Deleted,
-    Data(Section, Assembly),
-    Covered(Section, u32),
+    Covered(Section, u32, Option<Assembly>),
 }
 
 impl Answer {
-    fn cover(&mut self, part: &Part) -> Result<()> {
-        match self {
-            Self::Legacy if part.offset == 0 && part.section.length <= 64 << 20 => {}
-            Self::Covered(section, end)
-                if *section == part.section && *end == part.offset && part.length != 0 => {}
+    fn cover(&mut self, part: &Part, frame: &ReadFrame, q: &Request) -> Result<()> {
+        let end = part.offset + part.length;
+        let assembly = match self {
+            Self::Legacy if part.offset == 0 && part.section.length <= 64 << 20 => {
+                *self = Self::Covered(part.section, end, None);
+                let Self::Covered(_, _, a) = self else {
+                    unreachable!()
+                };
+                a
+            }
+            Self::Covered(section, prior, a)
+                if *section == part.section && *prior == part.offset && part.length != 0 =>
+            {
+                *prior = end;
+                a
+            }
             _ => return Err(bad("inconsistent section coverage")),
+        };
+        if let ReadFrame::Decoded(f) = frame {
+            if assembly.is_none() {
+                let wanted = q.range.clone().unwrap_or(0..part.section.length);
+                *assembly = Some(decode(Assembly::new(part.section, wanted, 64 << 20))?);
+            }
+            decode(assembly.as_mut().expect("created above").add(f))?;
         }
-        // The part parser has already bounded the sum by section.length.
-        *self = Self::Covered(part.section, part.offset + part.length);
         Ok(())
     }
 
@@ -56,7 +71,7 @@ impl Answer {
         match self {
             Self::Deleted => Ok(Some(false)),
             Self::Legacy => Ok(None),
-            Self::Covered(s, end) if end == s.length => Ok(Some(true)),
+            Self::Covered(s, end, None) if end == s.length => Ok(Some(true)),
             _ => Err(bad("incomplete section coverage")),
         }
     }
@@ -65,10 +80,10 @@ impl Answer {
         match self {
             Self::Deleted => Ok(Lookup::Deleted),
             Self::Legacy => Ok(Lookup::Legacy),
-            Self::Data(section, assembly) => {
+            Self::Covered(section, end, Some(assembly)) if end == section.length => {
                 Ok(Lookup::Stored(section, decode(assembly.finish())?))
             }
-            Self::Covered(..) => Err(bad("missing assembly")),
+            Self::Covered(..) => Err(bad("incomplete section assembly")),
         }
     }
 }
@@ -186,23 +201,29 @@ impl BlockFiles {
                 }
                 let (_, reader, info) = file.as_ref().unwrap();
                 let frame = match &mut decoder {
-                    Some((decoder, verify)) => Some(
-                        reader
-                            .read(*info, at, decoder, *verify)
-                            .at(reader.path(), "read frame")?,
-                    ),
-                    None => None,
-                };
-                let table;
-                let parts = match &frame {
-                    Some(frame) => frame.parts(),
-                    None => {
-                        table = reader
-                            .read_parts(*info, at)
-                            .at(reader.path(), "read frame table")?;
-                        &table
-                    }
-                };
+                    Some((decoder, true)) => reader
+                        .read(*info, at, decoder, true)
+                        .map(ReadFrame::Decoded),
+                    Some((decoder, false)) => reader.read_if(*info, at, decoder, |parts| {
+                        targets.iter().any(|(i, _)| {
+                            let q = &queries[*i];
+                            let Some(r) = &q.range else {
+                                return true;
+                            };
+                            // An empty range still needs proof that a section
+                            // exists. Assembly validates both bounds.
+                            r.is_empty()
+                                || parts.iter().any(|p| {
+                                    p.section.id == q.id
+                                        && p.offset < r.end
+                                        && r.start < p.offset + p.length
+                                })
+                        })
+                    }),
+                    None => reader.read_parts(*info, at).map(ReadFrame::Parts),
+                }
+                .at(reader.path(), "read frame")?;
+                let parts = frame.parts();
                 let low = parts.iter().map(|p| p.section.height).min().unwrap();
                 let high = parts.iter().map(|p| p.section.height).max().unwrap();
                 for (i, source) in targets {
@@ -231,24 +252,7 @@ impl BlockFiles {
                     {
                         return Err(bad("block does not own requested section"));
                     }
-                    let answer = &mut answers[i];
-                    let Some(frame) = &frame else {
-                        answer.cover(found.expect("checked by source"))?;
-                        continue;
-                    };
-                    if matches!(answer, Answer::Legacy) {
-                        let wanted = q.range.clone().unwrap_or(0..section.length);
-                        // Neither the request nor an original length is used for
-                        // preallocation. Assembly grows only as pieces arrive.
-                        *answer = Answer::Data(
-                            section,
-                            decode(Assembly::new(section, wanted, 64 << 20))?,
-                        );
-                    }
-                    let Answer::Data(_, assembly) = answer else {
-                        return Err(bad("inconsistent section references"));
-                    };
-                    decode(assembly.add(frame))?;
+                    answers[i].cover(found.expect("checked by source"), &frame, q)?;
                 }
             }
         }

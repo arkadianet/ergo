@@ -117,6 +117,17 @@ impl Feed {
         Some(block)
     }
 
+    /// Stop a grouped fallback before any already offered height.
+    pub(super) fn next_height(&self) -> Option<u32> {
+        self.0
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .blocks
+            .first_key_value()
+            .map(|(&h, _)| h)
+    }
+
     pub(super) fn read_store(&self) {
         self.0.from_store.fetch_add(1, Relaxed);
     }

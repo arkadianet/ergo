@@ -25,6 +25,7 @@ struct Branch {
     durable: u32,
     headers: u32,
     reads: Arc<AtomicU32>,
+    groups: Arc<AtomicU32>,
 }
 
 impl Branch {
@@ -101,6 +102,12 @@ impl Snapshot for Branch {
     fn applied(&self, height: u32) -> Result<Option<Id>> {
         Ok((height <= self.tip().height).then(|| self.at(height).head))
     }
+    fn blocks(&self, anchors: &[Anchor]) -> Result<Vec<Wire>> {
+        self.groups.fetch_add(1, Relaxed);
+        assert!(anchors.len() <= 32);
+        anchors.iter().map(|&a| self.block(a)).collect()
+    }
+
     fn block(&self, at: Anchor) -> Result<Wire> {
         self.reads.fetch_add(1, Relaxed);
         Ok(self.wire(at))
@@ -487,5 +494,28 @@ fn transaction_page_shares_data_input_reads_and_omits_genesis_input_numbers() ->
             Digest32::from_bytes([9; 32])
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn a_mixed_handoff_groups_only_the_holes_up_to_the_step_limit() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut chain = Branch::default();
+    chain.extend(100, TREE_A);
+    let feed = Feed::new(1 << 20);
+    for h in [1, 35, 36, 50, 100] {
+        chain.offer(&feed, h);
+    }
+    let mut f = chain.follower(root.path(), &feed)?;
+    assert_eq!(f.step(&chain, 42)?.applied, 42);
+    assert_eq!(feed.counts().used, 3);
+    assert_eq!(chain.reads.load(Relaxed), 39);
+    assert_eq!(chain.groups.load(Relaxed), 3);
+    assert!(f.step(&chain, 100)?.caught_up);
+    assert_eq!(feed.counts().used, 5);
+    assert_eq!(feed.counts().from_store, 95);
+    assert_eq!(chain.reads.load(Relaxed), 95);
+    assert_eq!(chain.groups.load(Relaxed), 6);
+    assert_eq!(f.tip(), chain.tip());
     Ok(())
 }

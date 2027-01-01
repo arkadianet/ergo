@@ -11,7 +11,7 @@ pub(crate) mod power;
 mod read;
 #[cfg(test)]
 mod tests;
-pub(crate) use read::Lookup;
+pub(crate) use read::{Lookup, Request};
 mod waiting;
 pub(crate) use waiting::{applied_inputs, Download, Downloads};
 mod write;

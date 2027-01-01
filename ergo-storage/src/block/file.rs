@@ -105,6 +105,18 @@ impl BlockFile {
         decoder.decode(self.stream, &self.load(info, at, verify_hash)?)
     }
 
+    /// Read a frame once. The predicate only sees checked descriptors.
+    /// Read-back and repair must use the unconditional, hash-checked path.
+    pub fn read_if(
+        &self,
+        info: FileInfo,
+        at: Location,
+        decoder: &mut Decoder<'_>,
+        needed: impl FnOnce(&[Part]) -> bool,
+    ) -> Result<super::ReadFrame> {
+        decoder.select(self.stream, &self.load(info, at, false)?, needed)
+    }
+
     /// Check presence without decoding the payload. Verify the entire
     /// encoded frame against the catalog before trusting its part table.
     pub fn read_parts(&self, info: FileInfo, at: Location) -> Result<Vec<Part>> {

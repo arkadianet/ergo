@@ -291,6 +291,15 @@ impl CommittedSnapshot {
         sections::read_with(&self.txn, self.block_files.as_deref(), modifier_id)
     }
 
+    /// Group transactions-section reads under this snapshot's file pin.
+    /// Results correspond to the input positions, including duplicates.
+    pub fn read_transactions(
+        &self,
+        requests: &[sections::TransactionRead],
+    ) -> Result<Vec<Option<Vec<u8>>>, StateError> {
+        sections::open_with(&self.txn, self.block_files.as_deref())?.transactions(requests)
+    }
+
     /// Look up the serialized bytes of an unspent box by id within this
     /// snapshot's one held read transaction. Delegates to the shared
     /// `crate::reader::lookup_box_at` so the descent is **byte-identical**
