@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 pub struct Window {
     base: Tip,
-    dir: Option<PathBuf>,
+    pub(super) dir: Option<PathBuf>,
     pub(super) spill: Option<Arc<Spill>>,
     layers: VecDeque<Arc<Layer>>,
     newest: BTreeMap<Vec<u8>, u32>,

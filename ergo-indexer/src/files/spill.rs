@@ -2,7 +2,7 @@
 //! manifest. The anonymous file disappears with the last request. A
 //! read transaction pins exactly the rows its request saw, even if the
 //! follower rolls back and reuses the same heights on another branch.
-use super::{history::Bounds, invalid, Layer, Tip};
+use super::{history::Bounds, invalid, Id, Layer, Live, Snapshot, Tip, Window};
 use ergo_storage::index::{positions::Block, run::Record, Located};
 use redb::{
     backends::FileBackend, Database, Durability, ReadOnlyTable, ReadableDatabase, ReadableTable,
@@ -25,6 +25,7 @@ const BLOCKS: TableDefinition<u32, &[u8]> = TableDefinition::new("positions");
 #[cfg(test)]
 thread_local! {
     pub(super) static FAIL_SNAPSHOT_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub(super) static NEXT_DATABASE: std::cell::Cell<Option<Arc<Database>>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) struct Spill {
@@ -39,6 +40,40 @@ pub(super) struct Spill {
 }
 
 impl Spill {
+    /// redb latches a backend I/O failure. In that case even the previous
+    /// read transaction can no longer page in its rows. Rebuild in a fresh
+    /// anonymous file from the exact pinned headers, including displaced
+    /// blocks needed for retractions. Never publish a partial replacement.
+    pub(super) fn recover(
+        slot: &mut Option<Arc<Self>>,
+        dir: Option<&Path>,
+        prefix: &impl Live,
+        snapshot: &impl Snapshot,
+        genesis: &[Id],
+    ) -> Result<()> {
+        let Some(old) = slot else {
+            return Ok(());
+        };
+        match old.db.try_begin_write() {
+            Ok(tx) => return tx.abort().map_err(Error::other),
+            Err(redb::TransactionError::Storage(redb::StorageError::PreviousIo)) => {}
+            Err(e) => return Err(Error::other(e)),
+        }
+        let mut replay = Window::new(old.base, 0);
+        if let Some(dir) = dir {
+            replay = replay.in_dir(dir);
+        }
+        for &tip in &old.tips {
+            let wire = snapshot.block(tip.anchor)?;
+            replay.apply(prefix, genesis, wire.source())?;
+            if replay.tip() != tip {
+                return Err(invalid("private index replay disagrees with pinned tip"));
+            }
+        }
+        *slot = replay.spill;
+        Ok(())
+    }
+
     pub fn tip(&self) -> Tip {
         *self.tips.last().expect("nonempty spill")
     }
@@ -116,6 +151,23 @@ impl Spill {
             })
     }
 
+    fn temporary(dir: Option<&Path>) -> Result<Arc<Database>> {
+        #[cfg(test)]
+        if let Some(db) = NEXT_DATABASE.take() {
+            return Ok(db);
+        }
+        let file = match dir {
+            Some(dir) => tempfile::tempfile_in(dir)?,
+            None => tempfile::tempfile()?,
+        };
+        let backend = FileBackend::new(file).map_err(Error::other)?;
+        let db = Database::builder()
+            .set_cache_size(4 << 20)
+            .create_with_backend(backend)
+            .map_err(Error::other)?;
+        Ok(Arc::new(db))
+    }
+
     pub fn append<'a>(
         old: Option<&Self>,
         dir: Option<&Path>,
@@ -125,16 +177,7 @@ impl Spill {
         let (db, mut tips) = if let Some(spill) = old {
             (spill.db.clone(), spill.tips.clone())
         } else {
-            let file = match dir {
-                Some(dir) => tempfile::tempfile_in(dir)?,
-                None => tempfile::tempfile()?,
-            };
-            let backend = FileBackend::new(file).map_err(Error::other)?;
-            let db = Database::builder()
-                .set_cache_size(4 << 20)
-                .create_with_backend(backend)
-                .map_err(Error::other)?;
-            (Arc::new(db), Vec::new())
+            (Self::temporary(dir)?, Vec::new())
         };
         let txn = Self::begin_write(&db, old)?;
         {

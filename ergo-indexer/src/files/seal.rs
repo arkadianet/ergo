@@ -217,6 +217,26 @@ impl Index {
         self.files.collect()
     }
 
+    pub(super) fn recover_spills(
+        &mut self,
+        snapshot: &impl super::Snapshot,
+        genesis: &[Id],
+        retract: Option<&mut View>,
+    ) -> Result<()> {
+        let dir = self.window.dir.as_deref();
+        Spill::recover(
+            &mut self.window.spill,
+            dir,
+            &*self.prefix,
+            snapshot,
+            genesis,
+        )?;
+        if let Some(view) = retract {
+            Spill::recover(&mut view.spill, dir, &*view.prefix, snapshot, genesis)?;
+        }
+        Ok(())
+    }
+
     fn ready(&self) -> Result<()> {
         if self.files.pending().is_some() || self.needs_refresh() {
             return Err(invalid("index publication needs recovery"));

@@ -211,6 +211,12 @@ impl Follower {
             return Err(invalid("index snapshot disagrees with applied chain"));
         }
         if self.retry {
+            let retract = match &mut self.pending_event {
+                Some(PendingEvent::Retract(view)) => Some(view),
+                _ => None,
+            };
+            self.index
+                .recover_spills(snapshot, &self.genesis, retract)?;
             self.index
                 .recover(durable, self.keep, |h| snapshot.applied(h))?;
             self.finish_event(snapshot)?;
