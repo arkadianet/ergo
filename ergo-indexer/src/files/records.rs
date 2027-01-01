@@ -211,6 +211,19 @@ fn resolve(
     Ok((id, record))
 }
 
+fn fetch(snapshot: &impl Snapshot, ranges: &[Piece]) -> Result<Vec<Vec<u8>>> {
+    let bytes = snapshot.pieces(ranges)?;
+    if bytes.len() != ranges.len()
+        || bytes
+            .iter()
+            .zip(ranges)
+            .any(|(b, p)| b.len() != p.bytes.len())
+    {
+        return Err(invalid("incorrect set of block ranges"));
+    }
+    Ok(bytes)
+}
+
 // Take each piece as it is decoded, freeing the buffers as we go.
 fn pieces(bytes: &mut [Vec<u8>]) -> impl FnMut() -> Result<Vec<u8>> + '_ {
     let mut iter = bytes.iter_mut();
@@ -228,6 +241,18 @@ impl View {
         numbers: &[u64],
         spent: bool,
     ) -> Result<Vec<(Id, IndexedErgoBox)>> {
+        self.read_boxes(snapshot, numbers, spent, std::convert::identity)
+    }
+
+    // Change notifications retain the verified ID. Pages only need the
+    // record, so project it before collecting a potentially large payout.
+    fn read_boxes<T>(
+        &self,
+        snapshot: &impl Snapshot,
+        numbers: &[u64],
+        spent: bool,
+        project: impl Fn((Id, IndexedErgoBox)) -> T,
+    ) -> Result<Vec<T>> {
         let mut lookup = self.lookup();
         let mut ranges = Vec::new();
         let mut rows: Vec<Row> = Vec::with_capacity(numbers.len());
@@ -254,55 +279,60 @@ impl View {
             })?;
         }
         drop(lookup);
-        let mut bytes = snapshot.pieces(&ranges)?;
-        if bytes.len() != ranges.len()
-            || bytes
-                .iter()
-                .zip(&ranges)
-                .any(|(b, p)| b.len() != p.bytes.len())
-        {
-            return Err(invalid("incorrect set of block ranges"));
-        }
+        let mut bytes = fetch(snapshot, &ranges)?;
+        // The result buffer can be large. Release the validated range
+        // descriptions before reserving it.
+        drop(ranges);
         let (outputs, inputs) = bytes.split_at_mut(split);
         let mut next_output = pieces(outputs);
         let mut next_input = pieces(inputs);
         let mut writer = VlqWriter::new();
         let mut ids = Vec::new();
-        rows.into_iter()
-            .map(|row| {
-                resolve(
-                    row,
-                    &mut ids,
-                    &mut writer,
-                    &mut next_output,
-                    &mut next_input,
-                )
-            })
-            .collect()
+        let mut result = Vec::with_capacity(rows.len());
+        for row in rows {
+            let record = resolve(
+                row,
+                &mut ids,
+                &mut writer,
+                &mut next_output,
+                &mut next_input,
+            )?;
+            result.push(project(record));
+        }
+        Ok(result)
     }
 
     pub fn boxes(&self, snapshot: &impl Snapshot, numbers: &[u64]) -> Result<Vec<IndexedErgoBox>> {
-        self.outputs(snapshot, numbers, true)
-            .map(|rows| rows.into_iter().map(|(_, v)| v).collect())
+        self.read_boxes(snapshot, numbers, true, |(_, record)| record)
     }
 
     pub fn box_by_id(&self, snapshot: &impl Snapshot, id: &Id) -> Result<Option<IndexedErgoBox>> {
-        let mut matched = None;
-        let found = self.lookup().output_by_id(id, |out| {
-            let (got, record) = self
-                .outputs(snapshot, &[out.number], true)?
-                .pop()
-                .expect("one output");
-            if &got == id {
-                matched = Some(record);
-            }
-            Ok(got)
-        })?;
-        match (found, matched) {
-            (Some(_), Some(record)) => Ok(Some(record)),
-            (None, None) => Ok(None),
-            _ => Err(invalid("box lookup disagrees with its binding")),
-        }
+        self.lookup().match_output(
+            id,
+            |lookup, out| {
+                let number = out.number;
+                // At most a token table, one output and one spending input.
+                let mut ranges = Vec::with_capacity(3);
+                let output = plan_output(lookup, &mut ranges, out, None)?;
+                let split = ranges.len();
+                let input = lookup
+                    .spending_input(number)?
+                    .map(|i| plan_input(lookup, &mut ranges, i))
+                    .transpose()?;
+                let mut bytes = fetch(snapshot, &ranges)?;
+                let (outputs, inputs) = bytes.split_at_mut(split);
+                let mut next_output = pieces(outputs);
+                let mut next_input = pieces(inputs);
+                resolve(
+                    (output, input),
+                    &mut Vec::new(),
+                    &mut VlqWriter::new(),
+                    &mut next_output,
+                    &mut next_input,
+                )
+            },
+            |record| Ok(record.is_spent()),
+        )
     }
 }
 

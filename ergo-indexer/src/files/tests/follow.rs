@@ -486,10 +486,14 @@ fn the_directory_cannot_bind_a_proof_from_a_different_box() -> Result<()> {
     let mut task = chain.follower(dir.path(), &Feed::new(0))?;
     task.step(&chain, 3)?;
     let view = task.publication().pin(&chain, 0)?.unwrap();
+    let expected = view.boxes(&chain, &[0])?.pop().unwrap();
+    let id = expected.box_data.box_id().unwrap();
+    assert_eq!(view.box_by_id(&chain, id.as_bytes())?, Some(expected));
     let input = view.lookup().spending_input(0)?.unwrap();
     let at = input.direct.unwrap().start as usize;
     chain.blocks.get_mut(&input.body.head).unwrap().transactions[at] ^= 1;
     assert!(view.boxes(&chain, &[0]).is_err());
+    assert!(view.box_by_id(&chain, id.as_bytes()).is_err());
     Ok(())
 }
 

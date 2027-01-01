@@ -234,26 +234,48 @@ impl Lookup<'_> {
         id: &Id,
         mut identify: impl FnMut(&OutputLocation) -> Result<Id>,
     ) -> Result<Option<OutputLocation>> {
+        let view = self.view;
+        self.match_output(
+            id,
+            |_, output| Ok((identify(&output)?, output)),
+            |output| Ok(view.spent(output.number)?.is_some()),
+        )
+    }
+
+    /// A record reader also resolves the spending input when it checks
+    /// the output ID. Carry that result through the binding checks so a
+    /// matching candidate never needs a second directory or spend lookup.
+    pub(super) fn match_output<T>(
+        &mut self,
+        id: &Id,
+        mut read: impl FnMut(&mut Self, OutputLocation) -> Result<(Id, T)>,
+        spent: impl Fn(&T) -> Result<bool>,
+    ) -> Result<Option<T>> {
         if let Some(live) = self.view.live_box(id)? {
             let output = self
                 .output(live.number)?
                 .ok_or_else(|| invalid("missing live output"))?;
-            if output.body.height != live.inclusion || identify(&output)? != *id {
+            if output.body.height != live.inclusion {
                 return Err(invalid("live binding disagrees with output"));
             }
-            return Ok(Some(output));
+            let (got, row) = read(self, output)?;
+            if got != *id {
+                return Err(invalid("live binding disagrees with output"));
+            }
+            return Ok(Some(row));
         }
         self.view.candidate(rows::BOX_ID, id, |number| {
             let output = self
                 .output(number)?
                 .ok_or_else(|| invalid("unknown box number"))?;
-            if identify(&output)? != *id {
+            let (got, row) = read(self, output)?;
+            if got != *id {
                 return Ok(None);
             }
-            if self.view.spent(number)?.is_none() {
+            if !spent(&row)? {
                 return Err(invalid("output is neither spent nor live"));
             }
-            Ok(Some(output))
+            Ok(Some(row))
         })
     }
 
