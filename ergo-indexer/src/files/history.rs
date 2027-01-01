@@ -200,8 +200,14 @@ impl View {
                         break;
                     }
                 }
-                for p in &pending {
-                    hits[p.slot] = self.tail_spend(group[p.slot], &p.key)?;
+                // Small groups cost less as individual B-tree probes.
+                // Keep spill reads in key order with their usual fallback.
+                if pending.len() >= 8 && self.spill.is_none() {
+                    self.layer_spends(&mut pending, group, &mut hits)?;
+                } else {
+                    for p in &pending {
+                        hits[p.slot] = self.tail_spend(group[p.slot], &p.key)?;
+                    }
                 }
                 for (slot, hit) in hits[..group.len()].iter().enumerate() {
                     if let Some((tx, ordinal)) = *hit {
@@ -209,6 +215,57 @@ impl View {
                     }
                 }
                 base += group.len();
+            }
+        }
+        Ok(())
+    }
+
+    // A neighbouring group spans at most BATCH consecutive box numbers,
+    // even after a subset was answered by the prefix. Walk that small
+    // interval once per eligible layer, including a layer with no hits.
+    fn layer_spends(
+        &self,
+        pending: &mut Vec<SpendKey>,
+        group: &[u64],
+        hits: &mut [Option<(u64, u16)>],
+    ) -> Result<()> {
+        let layers = self.layers();
+        let first = group[pending[0].slot];
+        let start = layers.partition_point(|l| l.tip.next_box <= first);
+        for layer in &layers[start..] {
+            let mut requests = pending.as_slice();
+            if group[requests[0].slot] >= layer.tip.next_box {
+                continue;
+            }
+            let bounds = (
+                Bound::Included(requests[0].as_ref()),
+                Bound::Included(requests[requests.len() - 1].as_ref()),
+            );
+            let mut matched = false;
+            for (key, value) in layer.history.range::<[u8], _>(bounds) {
+                while requests
+                    .first()
+                    .is_some_and(|p| p.as_ref() < key.as_slice())
+                {
+                    requests = &requests[1..];
+                }
+                while let Some(p) = requests.first().filter(|p| p.as_ref() == key.as_slice()) {
+                    // A later member of the group may not exist yet.
+                    if group[p.slot] < layer.tip.next_box {
+                        hits[p.slot] = Some(spend(value)?);
+                        matched = true;
+                    }
+                    requests = &requests[1..];
+                }
+                if requests.is_empty() {
+                    break;
+                }
+            }
+            if matched {
+                pending.retain(|p| hits[p.slot].is_none());
+                if pending.is_empty() {
+                    break;
+                }
             }
         }
         Ok(())

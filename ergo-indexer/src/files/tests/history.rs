@@ -159,6 +159,12 @@ fn deep_pages_and_live_removals_agree_across_a_merge_and_a_rollback() -> Result<
         page.extend([0, 1, 0, 1, 511, 512, 512, 511, 1023, 1024]);
         page.extend(1025..u64::from(end));
         check_spend_page(view, &page)?;
+        // One adjacent group straddles the last sealed spend, visits
+        // newer spends twice, and includes the still-live output.
+        let mut end_group: Vec<u64> = (1020..u64::from(end)).collect();
+        end_group.extend((1020..u64::from(end)).rev());
+        end_group.extend([1020, 1021, 1021, 1020, 1021, 1022, 1023, 1024]);
+        check_spend_page(view, &end_group)?;
         let mut lookup = view.lookup();
         for number in [0, 510, 511, 512, 1023, 1024, u64::from(end) - 1] {
             let tx = lookup.transaction(number)?.unwrap();
