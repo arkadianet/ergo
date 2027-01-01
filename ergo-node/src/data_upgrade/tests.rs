@@ -118,9 +118,9 @@ fn current_schema_v2_indexer_is_migrated_and_probe_does_not_write() {
     let dir = tempfile::tempdir().unwrap();
     let lock = DataDirectoryLock::acquire(dir.path()).unwrap();
     let path = dir.path().join("custom-index.redb");
-    let bytes = indexer(&path, ergo_indexer::store::INDEXER_SCHEMA_VERSION);
+    let bytes = indexer(&path, ergo_indexer::files::upgrade::TABLE_SCHEMA);
     let (schema, probe_lock) = legacy_indexer_schema(&path, &mut |_| {}).unwrap();
-    assert_eq!(schema, ergo_indexer::store::INDEXER_SCHEMA_VERSION);
+    assert_eq!(schema, ergo_indexer::files::upgrade::TABLE_SCHEMA);
     // Windows byte-range locks are mandatory: read only after releasing the probe.
     drop(probe_lock);
     assert_eq!(fs::read(&path).unwrap(), bytes);
@@ -737,7 +737,7 @@ fn discard_refuses_to_delete_a_sole_state_or_current_schema_indexer_backup() {
         let bytes = if name == "state.redb" {
             legacy(&path)
         } else {
-            indexer(&path, ergo_indexer::store::INDEXER_SCHEMA_VERSION)
+            indexer(&path, ergo_indexer::files::upgrade::TABLE_SCHEMA)
         };
         let backup = sibling(&path, ".redb2-backup");
         fs::rename(&path, &backup).unwrap();
@@ -1064,7 +1064,7 @@ fn unclean_indexer_fixture_worker() {
         return;
     };
     let path = Path::new(&path);
-    indexer(path, ergo_indexer::store::INDEXER_SCHEMA_VERSION);
+    indexer(path, ergo_indexer::files::upgrade::TABLE_SCHEMA);
     let db = redb_legacy::Database::open(path).unwrap();
     let write = db.begin_write().unwrap();
     write

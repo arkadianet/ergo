@@ -2,13 +2,14 @@
 //! block, including its last spend, has succeeded.
 
 use super::{decode, invalid, rows::*, Applied, Id, Live, Tip};
-use crate::{
-    segment_id::tree_hash_from_bytes,
-    ser::boxes::as_written,
-    template::template_hash_for_box_bytes,
-    token::{is_mint, IndexedToken},
+use crate::fields::{
+    as_written, decode_decimals_r6, decode_description_r5, decode_name_r4, is_mint,
+    template_hash_for_box_bytes,
 };
-use ergo_primitives::{digest::Digest32, writer::VlqWriter};
+use ergo_primitives::{
+    digest::{blake2b256, Digest32},
+    writer::VlqWriter,
+};
 use ergo_ser::{
     ergo_box::{box_id_with, ErgoBox, ErgoBoxCandidate},
     transaction::Transaction,
@@ -205,17 +206,13 @@ impl<L: Live> Changes<'_, L> {
                             metadata
                         }
                         None => {
-                            let minted = IndexedToken::from_box(
-                                &Digest32::from_bytes(id),
-                                token,
-                                c.additional_registers(),
-                            );
+                            let registers = c.additional_registers();
                             Metadata {
                                 creating_box: id,
                                 emission: token.amount,
-                                name: minted.name.unwrap_or_default(),
-                                description: minted.description.unwrap_or_default(),
-                                decimals: minted.decimals.unwrap_or_default(),
+                                name: decode_name_r4(registers),
+                                description: decode_description_r5(registers),
+                                decimals: decode_decimals_r6(registers),
                             }
                         }
                     };
@@ -233,7 +230,7 @@ impl<L: Live> Changes<'_, L> {
                     .len()
                     .try_into()
                     .map_err(|_| invalid("standalone box too large"))?,
-                address: *tree_hash_from_bytes(c.ergo_tree_bytes()).as_bytes(),
+                address: *blake2b256(c.ergo_tree_bytes()).as_bytes(),
                 template: template_hash_for_box_bytes(c.ergo_tree_bytes())
                     .map_err(decode)?
                     .map(|d| *d.as_bytes()),

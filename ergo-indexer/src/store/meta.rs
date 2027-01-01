@@ -18,7 +18,7 @@ use crate::HeaderId;
 /// issuing boxes and wrapped-tree outputs; schema 3 by moving template and
 /// token spill rows to their own tables. Older schemas are rebuilt; a newer
 /// schema halts the indexer and is left unchanged.
-pub const INDEXER_SCHEMA_VERSION: u32 = 4;
+pub const INDEXER_SCHEMA_VERSION: u32 = crate::files::upgrade::TABLE_SCHEMA;
 
 pub(crate) const KEY_SCHEMA_VERSION: &str = "schema_version";
 pub(crate) const KEY_INDEXED_HEIGHT: &str = "indexed_height";

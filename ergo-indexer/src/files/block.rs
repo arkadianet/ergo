@@ -89,7 +89,11 @@ fn record(
     writer: &mut VlqWriter,
 ) -> Result<Record> {
     let id = *transaction_id_with(writer, tx).map_err(decode)?.as_bytes();
-    let api_len = crate::apply::serialized_tx_size(writer, tx).map_err(decode)? as u32;
+    // The ID uses bytes to sign. The API reports the full serialized
+    // transaction size, including the input proofs.
+    writer.clear();
+    ergo_ser::transaction::write_transaction(writer, tx).map_err(decode)?;
+    let api_len = i32::try_from(writer.len()).map_err(decode)? as u32;
     if tx.inputs.len() != r.inputs.len()
         || tx.output_candidates.len() != r.outputs.len()
         || !r.tokens.len().is_multiple_of(32)

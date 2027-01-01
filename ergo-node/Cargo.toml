@@ -80,6 +80,7 @@ tikv-jemallocator = { workspace = true }
 tikv-jemallocator = { workspace = true, features = ["background_threads"] }
 
 [dev-dependencies]
+ergo-indexer    = { workspace = true, features = ["table-index-tests"] }
 axum = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 ergo-api           = { workspace = true }

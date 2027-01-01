@@ -401,8 +401,8 @@ impl Follower {
         reader: ChainStoreReader,
         cancel: Arc<AtomicBool>,
         idle: Duration,
-    ) -> Result<crate::task::IndexerWorker> {
-        crate::task::IndexerWorker::spawn(cancel, move |stop| self.run(reader, stop, idle))
+    ) -> Result<crate::IndexerWorker> {
+        crate::IndexerWorker::spawn(cancel, move |stop| self.run(reader, stop, idle))
     }
 
     pub(super) fn run(mut self, reader: ChainStoreReader, cancel: Arc<AtomicBool>, idle: Duration) {
