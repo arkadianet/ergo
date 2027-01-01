@@ -220,3 +220,77 @@ fn failed_build_or_second_manifest_never_discards_unsealed_changes() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn first_manifest_write_failure_can_release_the_entire_private_seal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut index = Index::open(dir.path(), Anchor::default(), 32 << 20, |_| Ok(None))?;
+    let ids = fill(&mut index, GROUP, false)?;
+    let durable = anchor(GROUP, &ids);
+    let applied = |h: u32| Ok(Some(ids[h as usize]));
+    let watch = Watch::start(dir.path());
+    watch.fail(Fault::Write("MANIFEST.new", 0));
+    assert!(index.seal(durable, 0, false, applied).is_err());
+    assert_eq!(watch.faults_left(), 0);
+    // No manifest may refer to these files, so recovery must not need
+    // another write to a full volume.
+    watch.fail(Fault::Write("MANIFEST.new", 0));
+    index.recover(durable, 0, applied)?;
+    assert_eq!(watch.faults_left(), 1);
+    assert_eq!(index.window().base(), Tip::default());
+    assert_eq!(index.view().tip().anchor, durable);
+    assert!(std::fs::read_dir(dir.path())?.all(|p| p.unwrap().file_name() == "LOCK"));
+    drop(watch);
+    assert_eq!(index.seal(durable, 0, false, applied)?, GROUP);
+    Ok(())
+}
+
+#[test]
+fn retry_and_merge_after_a_small_rollback_still_check_both_chain_ids() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut index = Index::open(dir.path(), Anchor::default(), 32 << 20, |_| Ok(None))?;
+    let end = 2 * GROUP + 200;
+    let ids = fill(&mut index, end, false)?;
+    let durable = anchor(end, &ids);
+    let applied = |h: u32| Ok(Some(ids[h as usize]));
+    assert_eq!(index.seal(durable, 200, false, applied)?, GROUP);
+    let watch = Watch::start(dir.path());
+    watch.fail(Fault::Write("MANIFEST.new", 1));
+    assert!(index.seal(durable, 200, false, applied).is_err());
+    assert_eq!(watch.faults_left(), 0);
+    let shorter = anchor(end - 10, &ids);
+    let wrong = |h: u32| {
+        if h == 2 * GROUP {
+            Ok(Some([99; 32]))
+        } else {
+            applied(h)
+        }
+    };
+    assert!(index.recover(shorter, 200, wrong).is_err());
+    let mut other = shorter;
+    other.head[0] ^= 1;
+    assert!(index.recover(other, 200, applied).is_err());
+    assert!(index
+        .recover(anchor(2 * GROUP - 1, &ids), 200, applied)
+        .is_err());
+    index.recover(shorter, 200, applied)?;
+    assert_eq!(index.window().base().anchor, anchor(2 * GROUP, &ids));
+    index.rollback(shorter)?;
+    let job = index.next_merge()?.unwrap().build()?;
+    assert!(index.publish_merge(job, shorter, 200, wrong).is_err());
+    index.recover(shorter, 200, applied)?;
+    let job = index.next_merge()?.unwrap().build()?;
+    index.publish_merge(job, shorter, 200, applied)?;
+    assert_eq!(
+        index
+            .view()
+            .prefix()
+            .generation()
+            .unwrap()
+            .manifest()
+            .runs()
+            .len(),
+        1
+    );
+    Ok(())
+}

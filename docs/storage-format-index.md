@@ -45,7 +45,10 @@ and F are zero. A new, empty index can start without a manifest.
 1. Resolve the durable applied height **and header ID**. Persist only
    complete, aligned groups of 512 blocks strictly outside the retained
    rollback window and no higher than the durable chain. Catch-up can
-   seal four groups together. A directory always covers one group.
+   seal four groups together. A retry of a possibly published manifest
+   or a merge at the same sealed height rechecks both applied IDs and
+   the durable height. Only a new seal advances the rollback boundary.
+   A directory always covers one group.
    A run covers `512 * 2^k` blocks, beginning at one plus a multiple
    of its span. The small [fixtures](../test-vectors/storage-v1/README.md)
    use short intervals solely to exercise the byte encodings.
@@ -54,12 +57,17 @@ and F are zero. A new, empty index can start without a manifest.
    a temporary file, sync it, rename to A, sync the directory. Repeat for B
    with identical bytes. Advance the view and retire old files only after
    both copies are durable and the old readers have finished.
+   A failure before the first rename allows discarding the new outputs.
+   From the first rename attempt, retain all files named by the old and
+   pending generations and retry only those exact manifest bytes.
 3. On restart, check the hashes, bounds, coverage, referenced files and
    anchor of each candidate. Pick the greatest valid generation anchored
-   in the recovered applied chain. Equal generations must agree. Restore
-   the second copy before reclaiming files, including any retained by
-   the other manifest. With no usable copy, report the index unavailable
-   and rebuild it. Never treat a damaged manifest as an empty result.
+   in the recovered applied chain. Equal generations must agree. Before
+   restoring the other copy, remove abandoned builds and files named by
+   neither readable manifest. Release files specific to the superseded
+   copy only after the replacement is durable. With no usable copy,
+   report the index unavailable and rebuild it. Never treat a damaged
+   manifest as an empty result.
 4. Replay recent heights into memory. For a live sync, pass the applied
    block and its exact section bytes directly to the index, in applied
    order. Check the parent, height and applied header. A missed handoff,
