@@ -349,3 +349,23 @@ fn invalid_tree_structure_is_rejected_even_with_fresh_checksums() -> Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn lengths_outside_the_one_byte_key_limit_are_rejected() -> Result<()> {
+    // Prefix, suffix and branch separator respectively. Keep the checksum
+    // valid so the key parser sees the damaged lengths.
+    for (page, offset) in [(1, 2), (1, 3), (5, 2)] {
+        for bad in [(MAX_KEY + 1) as u8, 0x80, 0xff] {
+            let mut bytes = BRANCHES.to_vec();
+            let start = page * PAGE;
+            bytes[start + 12 + offset] = bad;
+            let end = start + PAGE - 4;
+            let crc = crc32fast::hash(&bytes[start..end]);
+            bytes[end..end + 4].copy_from_slice(&crc.to_le_bytes());
+            let run = example(&bytes, 6, 3)?;
+            assert!(run.get(&[]).is_err());
+            assert!(run.at(0).is_err());
+        }
+    }
+    Ok(())
+}

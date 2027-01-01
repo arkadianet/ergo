@@ -40,6 +40,10 @@ impl Value {
     }
 }
 
+// A canonical unsigned base-128 length never needs a second byte for
+// these keys. Reject the continuation bit along with other oversize lengths.
+const _: () = assert!(MAX_KEY < 128);
+
 // A separator or reconstructed key never outlives a lookup or cursor.
 // Its encoded length is already bounded by MAX_KEY.
 struct Key {
@@ -90,8 +94,11 @@ fn leaf<'a>(
     let mut first = &[][..];
     let mut key = Key::empty();
     for i in 0..count {
-        let prefix = c.size(key.len)?;
-        let suffix = c.blob(MAX_KEY - prefix)?;
+        let [prefix, len] = c.array::<2>()?.map(usize::from);
+        if prefix > key.len || prefix + len > MAX_KEY {
+            return Err(invalid("length exceeds storage format limit"));
+        }
+        let suffix = c.take(len)?;
         if suffix.is_empty() || (prefix < key.len && suffix[0] <= key.bytes[prefix]) {
             return Err(invalid("unordered or noncanonical leaf key"));
         }
@@ -209,7 +216,11 @@ impl Run {
             let mut chosen = None;
             let mut right = None;
             for i in 0..n {
-                let key = c.blob(MAX_KEY)?;
+                let len = usize::from(c.u8()?);
+                if len > MAX_KEY {
+                    return Err(invalid("length exceeds storage format limit"));
+                }
+                let key = c.take(len)?;
                 let index = c.u32()?;
                 let count = c.u64()?;
                 if key <= previous
