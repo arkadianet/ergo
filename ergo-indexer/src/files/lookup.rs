@@ -217,6 +217,7 @@ impl Lookup<'_> {
             if let Some(spill) = self.view.spill.as_ref().filter(|s| number < limit(s.tip())) {
                 let h = spill.numbered(number, limit)?;
                 if self.block.as_ref().is_none_or(|b| b.height != h) {
+                    self.block = None;
                     self.block = Some(spill.located(h)?);
                 }
                 return Ok(Some(self.cached()));
@@ -249,8 +250,11 @@ impl Lookup<'_> {
                 .generation()
                 .ok_or_else(|| invalid("missing directory generation"))?;
             let d = generation.by_number(number, boxes)?;
-            self.directory = Some(Directory::open(generation.read(d)?)?);
+            // Release the old file, locators and variable-sized record
+            // before allocating the next ones, even on a failed open.
             self.block = None;
+            self.directory = None;
+            self.directory = Some(Directory::open(generation.read(d)?)?);
         }
         let dir = self.directory.as_ref().expect("directory opened");
         let height = if boxes {
@@ -259,6 +263,7 @@ impl Lookup<'_> {
             dir.height_by_tx(number)?
         };
         if self.block.as_ref().is_none_or(|b| b.height != height) {
+            self.block = None;
             self.block = Some(dir.get(height, RECORD_LIMIT)?);
         }
         Ok(Some(self.cached()))
