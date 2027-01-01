@@ -184,6 +184,40 @@ fn one_snapshot_resolves_ranges_across_frames_by_height_and_by_id() -> Result<()
 }
 
 #[test]
+fn catalog_handles_are_lazy_and_last_only_for_one_read() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let (db, files) = attach(&dir.path().join("state.redb"));
+    let a = section(1, 102, 1, b"applied");
+    let b = section(2, 102, 2, b"displaced");
+    apply(&db, &files, &[a, b])?;
+    let tx = crate::begin_write_qr(&db)?;
+    files.rollback(&tx, 1)?;
+
+    // redb forbids opening a table twice on a writer. Only the
+    // applied section needs the height table. Its open error must
+    // propagate, and release any handles acquired before the error.
+    let held = tx.open_table(SECTION_HEIGHT_INDEX)?;
+    assert!(matches!(files.read(&tx, &b.id)?, Lookup::Stored(..)));
+    assert!(files.read(&tx, &a.id).is_err());
+    drop(held);
+    let ids = [a.id, b.id, a.id, b.id];
+    let reads = files.read_many(&tx, &ids.map(Request::whole), false)?;
+    for (got, expected) in reads.into_iter().zip([a, b, a, b]) {
+        let Lookup::Stored(section, bytes) = got else {
+            panic!("lost section")
+        };
+        assert_eq!(section.id, expected.id);
+        assert_eq!(bytes, expected.bytes);
+    }
+    // No handle is retained after resolution.
+    drop(tx.open_table(catalog::BY_ID)?);
+    drop(tx.open_table(catalog::FRAMES)?);
+    drop(tx.open_table(SECTION_HEIGHT_INDEX)?);
+    tx.commit()?;
+    Ok(())
+}
+
+#[test]
 fn rollback_respects_deletions_and_newer_bytes_in_shared_frames() -> Result<()> {
     let dir = tempdir().unwrap();
     let (db, files) = attach(&dir.path().join("state.redb"));

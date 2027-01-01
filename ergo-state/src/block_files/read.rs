@@ -104,6 +104,19 @@ enum Source {
     },
 }
 
+// Open each table at most once per group of requests. Keep a missing
+// table distinct from a failed open, including on a write transaction.
+fn table_once<T>(
+    slot: &mut Option<Option<T>>,
+    open: impl FnOnce() -> Result<Option<T>>,
+) -> Result<Option<&T>> {
+    let table = match slot {
+        Some(table) => table,
+        None => slot.insert(open()?),
+    };
+    Ok(table.as_ref())
+}
+
 impl BlockFiles {
     pub(crate) fn read(&self, tx: &impl Tables, id: &Id) -> Result<Lookup> {
         let mut result = self.read_many(tx, &[Request::whole(*id)], false)?;
@@ -137,6 +150,9 @@ impl BlockFiles {
         let mut answers: Vec<_> = queries.iter().map(|_| Answer::default()).collect();
         let mut frames: BTreeMap<Location, Vec<(Range<usize>, Source)>> = BTreeMap::new();
         let mut rows = BTreeMap::new();
+        let mut ids = None;
+        let mut heights = None;
+        let mut applied = None;
         let removed = prune::intervals(tx)?;
         let hidden = |height| removed.iter().any(|r| r.contains(&height));
         // A transaction page often needs many pieces of one section.
@@ -147,7 +163,8 @@ impl BlockFiles {
             let slots = start..start + group.len();
             start = slots.end;
             let q = &group[0];
-            match catalog::by_id(tx, &q.id)? {
+            let by_id = table_once(&mut ids, || tx.table(catalog::BY_ID))?;
+            match catalog::by_id_in(by_id, &q.id)? {
                 Some(ById::Deleted) => answers[slots].fill_with(|| Answer::Deleted),
                 Some(ById::Present {
                     section,
@@ -165,7 +182,9 @@ impl BlockFiles {
                     }
                 }
                 None => {
-                    let Some(heights) = tx.table(SECTION_HEIGHT_INDEX)? else {
+                    let Some(heights) =
+                        table_once(&mut heights, || tx.table(SECTION_HEIGHT_INDEX))?
+                    else {
                         continue;
                     };
                     let Some(h) = heights.get(q.id.as_slice())? else {
@@ -195,7 +214,9 @@ impl BlockFiles {
                         let entries = match rows.entry((stream, height)) {
                             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                             std::collections::btree_map::Entry::Vacant(e) => {
-                                e.insert(catalog::at_height(tx, stream, height)?)
+                                let catalog =
+                                    table_once(&mut applied, || tx.table(catalog::FRAMES))?;
+                                e.insert(catalog::at_height_in(catalog, stream, height)?)
                             }
                         };
                         for row in entries {
@@ -213,6 +234,7 @@ impl BlockFiles {
                 }
             }
         }
+        drop((ids, heights, applied, rows));
         if !frames.is_empty() {
             let mut decoder = match mode {
                 Mode::Presence => None,
