@@ -8,6 +8,7 @@ mod branch;
 mod catalog;
 mod handles;
 use handles::Readers;
+pub(crate) mod check;
 mod collect;
 pub(crate) use collect::Pin;
 #[cfg(test)]
@@ -15,6 +16,7 @@ pub(crate) mod power;
 mod prune;
 mod read;
 mod references;
+pub(crate) mod repair;
 #[cfg(test)]
 mod tests;
 pub(crate) use read::Lookup;

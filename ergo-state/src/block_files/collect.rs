@@ -97,6 +97,11 @@ impl BlockFiles {
                     retire.push((n, info));
                 }
             }
+            // Never delete physical bytes on a zero counter alone. Check
+            // the primary references once per retirement batch while
+            // publication and rollback are excluded.
+            let numbers = retire.iter().map(|(n, _)| *n).collect();
+            references::ensure_unlinked(&tx, &numbers)?;
             if let Err(e) = tx.commit() {
                 writer.stopped = Some(e.to_string());
                 return Err(e.into());

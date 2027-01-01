@@ -468,3 +468,5 @@ fn swapping_matching_block_files_between_stores_is_rejected_on_open() -> Result<
     Ok(())
 }
 mod pruning;
+
+mod maintenance;

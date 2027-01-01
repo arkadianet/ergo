@@ -124,3 +124,56 @@ fn retiring_a_file_waits_for_earlier_snapshots_and_retries_directory_sync() -> R
     assert_eq!(after.block_section(&[2; 32])?.unwrap(), b"second");
     Ok(())
 }
+
+#[test]
+fn expiring_proofs_needs_no_permanent_marker_but_hidden_bodies_stay_hidden() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let (db, files) = attach(&dir.path().join("state.redb"));
+    apply(
+        &db,
+        &files,
+        &[
+            section(1, 102, 1, b"body"),
+            section(2, 104, 1, b"proof"),
+            section(3, 108, 1, b"ext"),
+        ],
+    )?;
+    let ids = [[1; 32], [2; 32]];
+    let tx = crate::begin_write_qr(&db)?;
+    for id in &ids {
+        assert!(files.hide(&tx, id, false)?);
+    }
+    BlockFiles::trim(&tx, 1..2, true)?;
+    files.forget_markers(&tx, &ids, 1..2, true)?;
+    tx.commit()?;
+    let view = db.begin_read()?;
+    assert_eq!(catalog::by_id(&view, &ids[0])?, Some(ById::Deleted));
+    assert_eq!(catalog::by_id(&view, &ids[1])?, None);
+    assert_eq!(files.presence(&view, &ids)?, [Some(false), None]);
+    assert_eq!(files.presence(&view, &[[3; 32]])?, [Some(true)]);
+    Ok(())
+}
+
+#[test]
+fn a_bad_zero_counter_cannot_destroy_applied_or_displaced_bytes() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let (db, files) = attach(&dir.path().join("state.redb"));
+    apply(&db, &files, &[section(1, 102, 1, b"body")])?;
+    let path = files.dir.join(Stream::Body.name(1));
+    let original = std::fs::read(&path).unwrap();
+    for displaced in [false, true] {
+        let tx = crate::begin_write_qr(&db)?;
+        tx.open_table(references::COUNTS)?.insert(1, 1)?;
+        if displaced {
+            files.rollback(&tx, 0)?;
+        }
+        tx.open_table(references::COUNTS)?.insert(1, 0)?;
+        tx.commit()?;
+        assert!(files.collect(&db).is_err());
+        let view = db.begin_read()?;
+        assert_eq!(file_table(&view)?.len(), 1);
+        assert_eq!(files.presence(&view, &[[1; 32]])?, [Some(true)]);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+    Ok(())
+}

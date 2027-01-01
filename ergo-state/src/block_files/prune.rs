@@ -175,12 +175,14 @@ impl BlockFiles {
     /// Called only after removing both legacy rows and matching applied
     /// intervals. A missing height is never enough to drop a tombstone.
     pub(crate) fn forget_markers(
+        &self,
         tx: &WriteTransaction,
         ids: &[Id],
         range: Range<u32>,
         proof_only: bool,
     ) -> Result<()> {
         let heights = tx.open_table(crate::store::SECTION_HEIGHT_INDEX)?;
+        let mut check = Vec::new();
         for id in ids {
             let Some(h) = heights.get(id.as_slice())? else {
                 continue;
@@ -188,12 +190,23 @@ impl BlockFiles {
             if !range.contains(&h.value()) {
                 continue;
             }
-            if proof_only && !catalog::at_height(tx, Stream::Body, h.value())?.is_empty() {
-                // An untyped legacy ID might belong to the other stream.
-                continue;
-            }
             if matches!(catalog::by_id(tx, id)?, Some(ById::Deleted)) {
                 catalog::erase_id(tx, id)?;
+                if proof_only {
+                    check.push(*id);
+                }
+            }
+        }
+        drop(heights);
+        // The type tag has just been deleted. Check actual IDs in
+        // surviving body frames once per frame, and keep any marker
+        // whose removal would expose a previously hidden section.
+        if !check.is_empty() {
+            let visible = self.presence(tx, &check)?;
+            for (id, present) in check.into_iter().zip(visible) {
+                if present == Some(true) {
+                    catalog::put_id(tx, &id, &ById::Deleted)?;
+                }
             }
         }
         Ok(())

@@ -192,6 +192,9 @@ slices. A file offset is always relative to byte zero of its own file.
 | `block_files_v1` redb `u64` number | `u8 stream, u8 sealed, u32 end, H[32]` |
 | `block_frames_v1` byte key `u8 stream, be32 last, be64 number, be32 offset` | `u32 first, u32 frame_length, frame H[32]` |
 | `block_by_id_v1` byte key `section_id[32]` | `u8 status` and the fields below |
+| `block_removed_v1` redb `u32` first height | redb `u32` exclusive limit |
+| `block_links_v1` redb `u64` number | redb `u64` reference count |
+| `block_side_height_v1` byte key `be32 height, section_id[32]` | redb unit, zero bytes |
 
 An active file has `sealed = 0`, a zero hash and an exclusive end just
 after its last committed frame, or just after its padded prefix. At seal,
@@ -249,6 +252,21 @@ Deleting one section must not hide neighbors sharing a frame.
   when neither a physical interval reachable by height nor a legacy
   source can expose that section. An unknown height alone never justifies
   deletion.
+
+The removal table stores the coalesced union of nonempty, positive,
+half-open height ranges. An interval starting at 1 defines the floor.
+A former archive may also have gaps. Split an applied interval around
+an interior gap, retaining two references to the same physical frame.
+Expiring only proofs clips the proof stream without advancing the
+all-section floor.
+
+The two derived tables change atomically with the primary rows. Count
+one link per applied interval and one per location in each status-1
+row. Include a count of zero for files pending retirement. Index only
+status-1 rows of known height in the side-height table. Validate a zero
+count against both primary tables before retiring a file. Readers pin
+a generation before opening their state transaction. Readers starting
+after retirement need not delay unlinking.
 
 ### Publication and recovery
 

@@ -98,3 +98,33 @@ pub(super) fn initialize(db: &Database, infos: &BTreeMap<u64, FileInfo>) -> Resu
     tx.commit()?;
     Ok(())
 }
+
+pub(super) fn ensure_unlinked(
+    tx: &WriteTransaction,
+    numbers: &std::collections::BTreeSet<u64>,
+) -> Result<()> {
+    if numbers.is_empty() {
+        return Ok(());
+    }
+    if let Some(rows) = tx.table(catalog::FRAMES)? {
+        for row in rows.iter()? {
+            let (k, v) = row?;
+            let applied = decode(Applied::decode(k.value(), v.value()))?;
+            if numbers.contains(&applied.at.number) {
+                return Err(bad("retired block file still has an applied interval"));
+            }
+        }
+    }
+    if let Some(rows) = tx.table(catalog::BY_ID)? {
+        for row in rows.iter()? {
+            let (k, v) = row?;
+            let id = k.value().try_into().map_err(|_| bad("invalid by-ID key"))?;
+            if let ById::Present { frames, .. } = decode(ById::decode(id, v.value()))? {
+                if frames.iter().any(|at| numbers.contains(&at.number)) {
+                    return Err(bad("retired block file still has a by-ID reference"));
+                }
+            }
+        }
+    }
+    Ok(())
+}

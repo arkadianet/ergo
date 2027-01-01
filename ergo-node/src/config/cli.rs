@@ -55,6 +55,9 @@ pub enum Command {
     },
     /// Inspect a stopped node without repairing or changing its databases.
     Doctor { data_dir: PathBuf },
+    /// Restore damaged sealed block files of a stopped node from local
+    /// parity. Require an exact hash match and run a full inspection.
+    RepairBlocks { data_dir: PathBuf },
     /// Verify and report logical current-UTXO storage usage.
     UtxoStats { data_dir: PathBuf },
     /// Validate a stopped node's stored blocks again with this binary; reads the extra index, writes no block.

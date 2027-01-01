@@ -119,9 +119,9 @@ pub(super) fn remove(
     let write_txn = crate::redb_util::begin_write_light(db)?;
     let files = crate::block_files::of(db);
     sections::remove(&write_txn, files.as_deref(), ids)?;
-    if files.is_some() {
+    if let Some(files) = files {
         crate::block_files::BlockFiles::trim(&write_txn, heights.clone(), proof_only)?;
-        crate::block_files::BlockFiles::forget_markers(&write_txn, ids, heights, proof_only)?;
+        files.forget_markers(&write_txn, ids, heights, proof_only)?;
     }
     write_txn
         .open_table(STATE_META)?
