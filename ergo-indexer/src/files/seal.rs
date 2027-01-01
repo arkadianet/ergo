@@ -115,17 +115,14 @@ impl View {
                 .ok_or_else(|| invalid("missing offline applied header"))?;
             let expected = Anchor { height, head };
             let block = chain.block(expected)?;
-            if !window.apply(&*prefix, genesis, block.source())? {
-                return Err(invalid(
-                    "offline replay exceeded the index memory limit, start the node to catch up",
-                ));
-            }
+            window.apply(&*prefix, genesis, block.source())?;
             if window.tip().anchor != expected {
                 return Err(invalid("offline replay left the applied branch"));
             }
         }
         Ok(Self {
             prefix,
+            spill: window.spill.clone(),
             layers: window.layers().iter().cloned().collect(),
         })
     }

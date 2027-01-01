@@ -143,7 +143,7 @@ fn the_handoff_waits_for_commit_and_rejects_a_superseded_branch() -> Result<()> 
 }
 
 #[test]
-fn overflow_falls_back_and_memory_pressure_never_advances_the_window() -> Result<()> {
+fn overflow_falls_back_and_a_tiny_budget_still_reaches_the_tip() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut chain = Branch::default();
     chain.extend(4, TREE_A);
@@ -159,7 +159,7 @@ fn overflow_falls_back_and_memory_pressure_never_advances_the_window() -> Result
     assert!(feed.counts().used < 4);
     assert_eq!(feed.counts().used + feed.counts().from_store, 4);
     let tiny = tempfile::tempdir()?;
-    let mut paused = Follower::open(
+    let mut tiny_task = Follower::open(
         tiny.path(),
         &chain,
         vec![*token_id().as_bytes()],
@@ -167,10 +167,10 @@ fn overflow_falls_back_and_memory_pressure_never_advances_the_window() -> Result
         1,
         Feed::new(0),
     )?;
-    assert!(paused.step(&chain, 4)?.waiting_for_memory);
-    assert_eq!(paused.tip(), Anchor::default());
-    assert_eq!(paused.memory(), 0);
-    assert!(paused.publication().pin(&chain, 2)?.is_none());
+    assert!(tiny_task.step(&chain, 4)?.caught_up);
+    assert_eq!(tiny_task.tip(), chain.tip());
+    assert_eq!(tiny_task.memory(), 0);
+    assert!(tiny_task.publication().pin(&chain, 2)?.is_some());
     Ok(())
 }
 
@@ -258,9 +258,15 @@ fn observers_skip_replayed_history_and_reverse_only_announced_changes() -> Resul
     let mut chain = Branch::default();
     chain.extend(3, TREE_A);
     let observer = Arc::new(Observer::default());
-    let mut task = chain
-        .follower(dir.path(), &Feed::new(0))?
-        .with_observer(observer.clone(), 3);
+    let mut task = Follower::open(
+        dir.path(),
+        &chain,
+        vec![*token_id().as_bytes()],
+        200,
+        0,
+        Feed::new(0),
+    )?
+    .with_observer(observer.clone(), 3);
     task.step(&chain, 3)?;
     assert!(observer.0.lock().unwrap().is_empty());
     chain.extend(5, TREE_A);
@@ -378,7 +384,7 @@ fn offline_revalidation_replays_only_the_requested_tail_without_writing() -> Res
     std::fs::write(&copy, b"torn")?;
     let tmp = dir.path().join("MANIFEST.new");
     std::fs::write(&tmp, b"unfinished")?;
-    assert!(open(GROUP + 1, 0, false).is_err());
+    assert_eq!(open(GROUP + 1, 0, false)?.tip().anchor, chain.at(GROUP + 1));
     assert!(open(GROUP + 1, 64 << 20, true).is_err());
     assert!(open(GROUP + 206, 64 << 20, false).is_err());
     chain.reads.set(0);

@@ -61,6 +61,10 @@ impl Window {
             .map_or_else(|| self.resident_base(), |layer| layer.tip)
     }
 
+    pub(super) fn under_pressure(&self) -> bool {
+        self.spill.is_some() || self.bytes >= self.limit / 2
+    }
+
     pub fn memory(&self) -> usize {
         self.bytes
     }

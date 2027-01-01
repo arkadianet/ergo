@@ -68,7 +68,6 @@ pub struct Step {
     pub rolled_back: u32,
     pub sealed: u32,
     pub merged: bool,
-    pub waiting_for_memory: bool,
     pub caught_up: bool,
 }
 
@@ -220,14 +219,7 @@ impl Follower {
                 return Err(invalid("index input disagrees with committed branch"));
             }
             let parent = self.tip();
-            if !self.index.apply(&self.genesis, block.source())? {
-                let n = self.seal(snapshot, true)?;
-                report.sealed += n;
-                if n == 0 || !self.index.apply(&self.genesis, block.source())? {
-                    report.waiting_for_memory = true;
-                    break;
-                }
-            }
+            self.index.apply(&self.genesis, block.source())?;
             if let Some(events) = &mut self.events {
                 if let Err(e) = events.applied(snapshot, &self.index, &block, &self.genesis) {
                     self.index.rollback(parent)?;
@@ -254,8 +246,7 @@ impl Follower {
         let height = self.tip().height;
         report.caught_up = height == target;
         let was_ready = self.ready;
-        self.ready = report.caught_up
-            || (was_ready && target.saturating_sub(height) <= 2 && !report.waiting_for_memory);
+        self.ready = report.caught_up || (was_ready && target.saturating_sub(height) <= 2);
         if self.ready != was_ready
             || report.applied != 0
             || report.rolled_back != 0
@@ -282,7 +273,11 @@ impl Follower {
             .min(snapshot.durable().height.saturating_sub(self.keep))
             .saturating_sub(base);
         let catch_up = highest.saturating_sub(self.tip().height) > self.keep;
-        let group = if catch_up && base.is_multiple_of(GROUP * 4) {
+        // Seal at the first eligible group under pressure. Otherwise
+        // batch aligned groups during catch-up to avoid an extra merge.
+        let group = if self.index.window().under_pressure() {
+            GROUP
+        } else if catch_up && base.is_multiple_of(GROUP * 4) {
             GROUP * 4
         } else if catch_up && base.is_multiple_of(GROUP * 2) {
             GROUP * 2
@@ -318,7 +313,7 @@ impl Follower {
         let wait = idle.clamp(Duration::from_millis(50), Duration::from_secs(1));
         while !cancel.load(Ordering::Acquire) {
             match Chain::open(&reader).and_then(|s| self.step(&s, 128)) {
-                Ok(s) if !s.caught_up && !s.waiting_for_memory => continue,
+                Ok(s) if !s.caught_up => continue,
                 Ok(_) => {}
                 Err(e) => {
                     self.publication.replace(self.tip().height, None);

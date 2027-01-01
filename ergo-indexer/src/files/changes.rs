@@ -2,7 +2,7 @@
 //! by number and check the full ID before handing a box to the observer.
 //! Keep just the identities of announcements still inside the window.
 use super::{
-    decode, inspect_transaction, invalid, records, Anchor, Id, Index, Layer, Snapshot, View, Wire,
+    decode, inspect_transaction, invalid, records, Anchor, Id, Index, Snapshot, View, Wire,
 };
 use crate::{BlockChanges, BoxChange, BoxChangeKind, IndexerObserver};
 use ergo_primitives::{digest::Digest32, writer::VlqWriter};
@@ -36,11 +36,7 @@ impl Observations {
             return Ok(());
         }
         let view = index.view();
-        let layer = view
-            .layers()
-            .last()
-            .ok_or_else(|| invalid("missing announced layer"))?;
-        let changes = describe(snapshot, &view, layer, block, genesis)?;
+        let changes = describe(snapshot, &view, at, block, genesis)?;
         self.observer.on_committed(changes);
         self.announced.insert(at.height, at.head);
         Ok(())
@@ -60,20 +56,15 @@ impl Observations {
         self.through = self.through.min(fork.height);
         let tip = snapshot.tip().height.max(snapshot.headers());
         let view = index.view();
-        for layer in view
-            .layers()
-            .iter()
-            .rev()
-            .take_while(|b| b.tip.anchor.height > fork.height)
-        {
-            let at = layer.tip.anchor;
-            if self.announced.get(&at.height) != Some(&at.head) {
-                continue;
+        while let Some((&height, &head)) = self.announced.last_key_value() {
+            if height <= fork.height {
+                break;
             }
+            let at = Anchor { height, head };
             let id = Digest32::from_bytes(at.head);
             if self.observer.observes(at.height, tip, Some(&id)) {
                 let block = snapshot.block(at)?;
-                let mut changes = describe(snapshot, &view, layer, &block, genesis)?;
+                let mut changes = describe(snapshot, &view, at, &block, genesis)?;
                 changes.boxes.reverse();
                 for change in &mut changes.boxes {
                     change.kind = match change.kind {
@@ -98,25 +89,40 @@ impl Observations {
 fn describe(
     snapshot: &impl Snapshot,
     view: &View,
-    layer: &Layer,
+    at: Anchor,
     wire: &Wire,
     genesis: &[Id],
 ) -> Result<BlockChanges> {
-    let at = layer.tip.anchor;
     let height = at.height;
-    let first = layer.previous.next_box;
-    if ergo_storage::hash(&wire.header) != at.head || !wire.transactions.starts_with(&at.head) {
+    let (first, positions) =
+        if let Some(layer) = view.layers().iter().rev().find(|l| l.tip.anchor == at) {
+            (
+                layer.previous.next_box,
+                std::borrow::Cow::Borrowed(&layer.block),
+            )
+        } else {
+            let located = view
+                .spill
+                .as_ref()
+                .ok_or_else(|| invalid("missing announced layer"))?
+                .located(height)?;
+            (located.first_box, std::borrow::Cow::Owned(located.block))
+        };
+    if positions.head != at.head
+        || ergo_storage::hash(&wire.header) != at.head
+        || !wire.transactions.starts_with(&at.head)
+    {
         return Err(invalid("event bytes for another block"));
     }
     let mut txs = Vec::new();
     let mut wanted = Vec::new();
-    for i in 0..layer.block.transactions.len() {
-        let (row, span) = layer.block.transaction(i)?;
+    for i in 0..positions.transactions.len() {
+        let (row, span) = positions.transaction(i)?;
         let bytes = wire
             .transactions
             .get(span.start as usize..span.end as usize)
             .ok_or_else(|| invalid("short event transaction"))?;
-        let tx = inspect_transaction(bytes, layer.block.version, &at.head, row)?;
+        let tx = inspect_transaction(bytes, positions.version, &at.head, row)?;
         for (input, known) in tx.inputs.iter().zip(&row.inputs) {
             if known.number < first && !genesis.contains(input.box_id.as_bytes()) {
                 wanted.push(known.number);
