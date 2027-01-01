@@ -53,6 +53,7 @@ pub struct Lookup<'a> {
     view: &'a View,
     directory: Option<Directory>,
     block: Option<Located>,
+    last: Option<Boundary>,
 }
 
 // Borrow the checked directory row for projection. Only a whole-wire
@@ -80,10 +81,106 @@ impl Row<'_> {
 }
 
 struct At<'a> {
-    hint: Body,
+    height: u32,
     first_tx: u64,
     first_box: u64,
     block: &'a Block,
+    last: &'a mut Option<Boundary>,
+}
+
+// A pinned view has one immutable block per height. Remember just one
+// transaction boundary for the duration of a lookup. Sequential pages
+// can then cross a transaction in either direction without recounting
+// all the preceding outputs and wire lengths.
+#[derive(Clone, Copy)]
+struct Boundary {
+    height: u32,
+    ordinal: u32,
+    bytes: u32,
+    boxes: u32,
+}
+
+impl<'a> At<'a> {
+    fn body(&self) -> Body {
+        Body {
+            height: self.height,
+            head: self.block.head,
+            version: self.block.version,
+        }
+    }
+
+    #[inline]
+    fn boundary(&self, target: u32, boxes: bool) -> Option<Boundary> {
+        let rows = &self.block.transactions;
+        let key = |p: Boundary| if boxes { p.boxes } else { p.ordinal };
+        let start = Boundary {
+            height: self.height,
+            ordinal: 0,
+            bytes: self.block.preamble,
+            boxes: 0,
+        };
+        if !boxes && target == 0 {
+            return Some(start);
+        }
+        let mut p = self
+            .last
+            .filter(|&p| p.height == self.height && key(p).abs_diff(target) <= target)
+            .unwrap_or(start);
+        while key(p) > target {
+            p.ordinal = p.ordinal.checked_sub(1)?;
+            let tx = rows.get(p.ordinal as usize)?;
+            p.bytes = p.bytes.checked_sub(tx.wire_len)?;
+            p.boxes = p.boxes.checked_sub(u32::try_from(tx.outputs.len()).ok()?)?;
+        }
+        if boxes {
+            for tx in rows.get(p.ordinal as usize..)? {
+                let end = p.boxes.checked_add(u32::try_from(tx.outputs.len()).ok()?)?;
+                if target < end {
+                    return Some(p);
+                }
+                p.boxes = end;
+                p.bytes = p.bytes.checked_add(tx.wire_len)?;
+                p.ordinal = p.ordinal.checked_add(1)?;
+            }
+            return None;
+        }
+        // At most u32::MAX rows, with u32 lengths and u16 output
+        // counts. Accumulate in u64 and check the final offsets once.
+        let skipped = rows.get(p.ordinal as usize..target as usize)?;
+        let (bytes, outputs) = skipped
+            .iter()
+            .fold((u64::from(p.bytes), u64::from(p.boxes)), |(b, n), tx| {
+                (b + u64::from(tx.wire_len), n + tx.outputs.len() as u64)
+            });
+        p.bytes = u32::try_from(bytes).ok()?;
+        p.boxes = u32::try_from(outputs).ok()?;
+        p.ordinal = target;
+        Some(p)
+    }
+
+    #[inline]
+    fn seek(
+        &mut self,
+        target: u32,
+        boxes: bool,
+    ) -> Result<(Boundary, &'a Transaction, Range<u32>)> {
+        let p = self
+            .boundary(target, boxes)
+            .ok_or_else(|| invalid("number outside block"))?;
+        let tx = self
+            .block
+            .transactions
+            .get(p.ordinal as usize)
+            .ok_or_else(|| invalid("transaction ordinal out of bounds"))?;
+        let end = p
+            .bytes
+            .checked_add(tx.wire_len)
+            .ok_or_else(|| invalid("directory position overflow"))?;
+        if p.ordinal != 0 {
+            *self.last = Some(p);
+        }
+        Ok((p, tx, p.bytes..end))
+    }
 }
 
 impl View {
@@ -92,6 +189,7 @@ impl View {
             view: self,
             directory: None,
             block: None,
+            last: None,
         }
     }
 }
@@ -129,14 +227,11 @@ impl Lookup<'_> {
                 .get(i)
                 .ok_or_else(|| invalid("unsealed number missing"))?;
             return Ok(Some(At {
-                hint: Body {
-                    height: layer.tip.anchor.height,
-                    head: layer.block.head,
-                    version: layer.block.version,
-                },
+                height: layer.tip.anchor.height,
                 first_tx: layer.previous.next_tx,
                 first_box: layer.previous.next_box,
                 block: &layer.block,
+                last: &mut self.last,
             }));
         }
         let generation = prefix
@@ -163,17 +258,14 @@ impl Lookup<'_> {
         Ok(Some(self.cached()))
     }
 
-    fn cached(&self) -> At<'_> {
+    fn cached(&mut self) -> At<'_> {
         let b = self.block.as_ref().expect("block loaded");
         At {
-            hint: Body {
-                height: b.height,
-                head: b.block.head,
-                version: b.block.version,
-            },
+            height: b.height,
             first_tx: b.first_tx,
             first_box: b.first_box,
             block: &b.block,
+            last: &mut self.last,
         }
     }
 
@@ -182,17 +274,17 @@ impl Lookup<'_> {
     }
 
     pub(super) fn row(&mut self, number: u64) -> Result<Option<Row<'_>>> {
-        let Some(at) = self.numbered(number, false)? else {
+        let Some(mut at) = self.numbered(number, false)? else {
             return Ok(None);
         };
         let ordinal = relative(number, at.first_tx)?;
-        let (tx, bytes) = at.block.transaction(ordinal as usize)?;
-        let first_box = at.block.transactions[..ordinal as usize]
-            .iter()
-            .try_fold(at.first_box, |n, t| n.checked_add(t.outputs.len() as u64))
+        let (position, tx, bytes) = at.seek(ordinal, false)?;
+        let first_box = at
+            .first_box
+            .checked_add(u64::from(position.boxes))
             .ok_or_else(|| invalid("first box number overflow"))?;
         Ok(Some(Row {
-            body: at.hint,
+            body: at.body(),
             number,
             ordinal,
             first_box,
@@ -228,18 +320,19 @@ impl Lookup<'_> {
         number: u64,
         previous: Option<&OutputLocation>,
     ) -> Result<Option<OutputLocation>> {
-        let Some(at) = self.numbered(number, true)? else {
+        let Some(mut at) = self.numbered(number, true)? else {
             return Ok(None);
         };
-        let (i, ordinal) = at.block.output(relative(number, at.first_box)?)?;
-        let (tx, bytes) = at.block.transaction(i)?;
+        let target = relative(number, at.first_box)?;
+        let (position, tx, bytes) = at.seek(target, true)?;
+        let ordinal = target - position.boxes;
         let transaction = at
             .first_tx
-            .checked_add(i as u64)
+            .checked_add(u64::from(position.ordinal))
             .ok_or_else(|| invalid("transaction number overflow"))?;
         let ordinal = u16::try_from(ordinal).map_err(|_| invalid("output ordinal overflow"))?;
         let nearby = previous
-            .filter(|p| p.transaction == transaction && p.body == at.hint && p.id == tx.id)
+            .filter(|p| p.transaction == transaction && p.body == at.body() && p.id == tx.id)
             .and_then(|p| {
                 let (table, range) = p.direct.as_ref()?;
                 let len = tx.outputs[usize::from(ordinal)];
@@ -253,7 +346,7 @@ impl Lookup<'_> {
             },
         };
         Ok(Some(OutputLocation {
-            body: at.hint,
+            body: at.body(),
             number,
             ordinal,
             transaction,
@@ -331,11 +424,11 @@ impl Lookup<'_> {
         ordinal: u16,
         previous: Option<&InputLocation>,
     ) -> Result<InputLocation> {
-        let at = self
+        let mut at = self
             .numbered(transaction, false)?
             .ok_or_else(|| invalid("unknown spending transaction"))?;
-        let i = relative(transaction, at.first_tx)? as usize;
-        let (tx, bytes) = at.block.transaction(i)?;
+        let i = relative(transaction, at.first_tx)?;
+        let (_, tx, bytes) = at.seek(i, false)?;
         let input = tx
             .inputs
             .get(usize::from(ordinal))
@@ -344,7 +437,7 @@ impl Lookup<'_> {
             return Err(invalid("spending input refers to another box"));
         }
         let nearby = previous
-            .filter(|p| p.transaction == transaction && p.body == at.hint && p.id == tx.id)
+            .filter(|p| p.transaction == transaction && p.body == at.body() && p.id == tx.id)
             .and_then(|p| adjacent(p.ordinal, p.direct.as_ref()?, ordinal, input.length));
         let direct = match nearby {
             Some(range) => Some(range),
@@ -354,7 +447,7 @@ impl Lookup<'_> {
                 .transpose()?,
         };
         Ok(InputLocation {
-            body: at.hint,
+            body: at.body(),
             ordinal,
             transaction,
             id: tx.id,
@@ -368,4 +461,104 @@ fn relative(number: u64, first: u64) -> Result<u32> {
         .checked_sub(first)
         .and_then(|n| n.try_into().ok())
         .ok_or_else(|| invalid("number outside block"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(counts: &[usize], preamble: u32) -> Block {
+        let transactions = counts
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| {
+                let outputs: Vec<_> = (0..n).map(|j| 1 + (i + j) as u32).collect();
+                Transaction {
+                    wire_len: 4 + outputs.iter().sum::<u32>(),
+                    api_len: 11,
+                    id: [i as u8; 32],
+                    direct: true,
+                    tokens: 0,
+                    outputs,
+                    inputs: vec![],
+                }
+            })
+            .collect();
+        Block {
+            head: [1; 32],
+            version: 1,
+            preamble,
+            transactions,
+        }
+    }
+
+    #[test]
+    fn both_number_spaces_match_independent_point_reads() -> Result<()> {
+        let mut last = None;
+        for height in [1, 2, 1] {
+            let block = if height == 1 {
+                block(&[1, 2, 0, 4, 0, 1, 6, 0], 34)
+            } else {
+                block(&[0, 3, 1, 2, 0, 0, 1, 4], 38)
+            };
+            let (_, boxes) = block.sizes()?;
+            let mut at = At {
+                height,
+                first_tx: 12,
+                first_box: 34,
+                block: &block,
+                last: &mut last,
+            };
+            let txs = block.transactions.len() as u32;
+            for target in [txs - 1, 0, 2, 5, 4]
+                .into_iter()
+                .chain(0..txs)
+                .chain((0..txs).rev())
+            {
+                let (p, tx, bytes) = at.seek(target, false)?;
+                assert_eq!((tx, bytes), block.transaction(target as usize)?);
+                assert_eq!(p.ordinal, target);
+                assert_eq!(
+                    p.boxes,
+                    block.transactions[..target as usize]
+                        .iter()
+                        .map(|tx| tx.outputs.len() as u32)
+                        .sum::<u32>()
+                );
+            }
+            for target in (0..boxes)
+                .chain((0..boxes).rev())
+                .chain([4, 7, 2, 2, 8, 0, boxes - 1])
+            {
+                let (p, tx, bytes) = at.seek(target, true)?;
+                let (i, j) = block.output(target)?;
+                assert_eq!((tx, bytes), block.transaction(i)?);
+                assert_eq!((p.ordinal as usize, (target - p.boxes) as usize), (i, j));
+            }
+            assert!(at.seek(boxes, true).is_err());
+            assert!(at.seek(txs, false).is_err());
+            assert!(at.seek(u32::MAX, false).is_err());
+            assert!(at.seek(u32::MAX, true).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_seek_cannot_wrap_positions_or_advance_the_boundary() -> Result<()> {
+        let mut block = block(&[1, 1, 1], 34);
+        block.transactions[2].wire_len = u32::MAX;
+        let mut last = None;
+        let mut at = At {
+            height: 1,
+            first_tx: 0,
+            first_box: 0,
+            block: &block,
+            last: &mut last,
+        };
+        let (_, _, before) = at.seek(1, false)?;
+        assert!(at.seek(2, true).is_err());
+        assert!(at.seek(2, false).is_err());
+        assert_eq!(at.seek(1, true)?.2, before);
+        Ok(())
+    }
 }
