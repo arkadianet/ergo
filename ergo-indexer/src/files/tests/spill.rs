@@ -140,3 +140,46 @@ fn failed_spill_preserves_the_resident_window_for_retry() -> Result<()> {
     assert!(std::fs::read_dir(&missing)?.next().is_none());
     Ok(())
 }
+
+#[test]
+fn failed_spill_snapshot_can_switch_forks_and_retain_its_pinned_history() -> Result<()> {
+    for trim in [false, true] {
+        let a = tempfile::tempdir()?;
+        let b = tempfile::tempdir()?;
+        let mut disk = Index::open(a.path(), Anchor::default(), 0, |_| Ok(None))?;
+        let mut ram = Index::open(b.path(), Anchor::default(), usize::MAX, |_| Ok(None))?;
+        let ids = fill(&mut disk, 5, false)?;
+        fill(&mut ram, 5, false)?;
+        let pin = disk.view();
+        let original = ram.view();
+        crate::files::spill::FAIL_SNAPSHOT_AFTER.set(Some(0));
+        if trim {
+            assert!(disk.rollback(anchor(2, &ids)).is_err());
+        } else {
+            assert!(fill(&mut disk, 6, false).is_err());
+        }
+        same_answers(&disk.view(), &original)?;
+        fill(&mut disk, 9, true)?;
+        fill(&mut ram, 9, true)?;
+        same_answers(&disk.view(), &ram.view())?;
+        let spill = disk.view();
+        let rows = spill
+            .spill
+            .as_ref()
+            .unwrap()
+            .changes(9)?
+            .collect::<Result<Vec<_>>>()?;
+        let expected =
+            crate::files::merge::ordered(ram.window().layers().iter().map(std::sync::Arc::as_ref))
+                .map(|(key, _, value)| (key.to_vec(), value.map(<[u8]>::to_vec)))
+                .collect::<Vec<_>>();
+        assert_eq!(
+            rows.into_iter()
+                .map(|r| (r.key, r.value))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        same_answers(&pin, &original)?;
+    }
+    Ok(())
+}

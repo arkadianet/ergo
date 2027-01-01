@@ -564,3 +564,154 @@ fn a_low_volume_pauses_writes_but_a_deferred_merge_keeps_serving() -> Result<()>
     );
     Ok(())
 }
+
+#[derive(Default)]
+struct Notifications(std::sync::Mutex<Vec<(u32, Digest32)>>);
+
+impl crate::IndexerObserver for Notifications {
+    fn on_committed(&self, changes: crate::BlockChanges) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((changes.height, changes.header_id))
+    }
+}
+
+fn observed(path: &std::path::Path, chain: &Branch, obs: &Arc<Notifications>) -> Result<Follower> {
+    Ok(Follower::open(
+        path,
+        chain,
+        vec![*token_id().as_bytes()],
+        200,
+        0,
+        Feed::new(0),
+    )?
+    .with_observer(obs.clone(), 0))
+}
+
+fn notification(at: Anchor) -> (u32, Digest32) {
+    (at.height, Digest32::from_bytes(at.head))
+}
+
+#[test]
+fn spill_retry_after_a_failed_snapshot_does_not_need_a_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut chain = Branch::default();
+    chain.extend(3, TREE_A);
+    let obs = Arc::new(Notifications::default());
+    let mut task = observed(dir.path(), &chain, &obs)?;
+    assert_eq!(task.step(&chain, 1)?.applied, 1);
+    for _ in 0..2 {
+        crate::files::spill::FAIL_SNAPSHOT_AFTER.set(Some(0));
+        let first = task.step(&chain, 1).unwrap_err();
+        assert!(first
+            .to_string()
+            .contains("injected spill snapshot failure"));
+        assert_eq!(task.tip(), chain.at(1));
+        assert!(!task.publication().available());
+    }
+    assert!(task.step(&chain, 2)?.caught_up);
+    assert_eq!(task.tip(), chain.at(3));
+    assert_eq!(
+        *obs.0.lock().unwrap(),
+        (1..=3)
+            .map(|h| notification(chain.at(h)))
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[test]
+fn only_a_committed_rollback_publishes_retractions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut chain = Branch::default();
+    chain.extend(3, TREE_A);
+    let old = chain.clone();
+    let obs = Arc::new(Notifications::default());
+    let mut task = observed(dir.path(), &chain, &obs)?;
+    assert!(task.step(&chain, 3)?.caught_up);
+    obs.0.lock().unwrap().clear();
+    chain.anchors.truncate(1);
+    chain.durable = 1;
+    crate::files::spill::FAIL_SNAPSHOT_AFTER.set(Some(0));
+    let first = task.step(&chain, 3).unwrap_err();
+    assert!(first
+        .to_string()
+        .contains("injected spill snapshot failure"));
+    assert_eq!(task.tip(), old.at(3));
+    assert!(obs.0.lock().unwrap().is_empty());
+    assert!(task.step(&chain, 3)?.caught_up);
+    assert_eq!(
+        *obs.0.lock().unwrap(),
+        vec![notification(old.at(3)), notification(old.at(2))]
+    );
+    Ok(())
+}
+
+#[test]
+fn retraction_payload_retry_preserves_order_and_never_repeats_a_callback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut chain = Branch::default();
+    chain.extend(4, TREE_A);
+    let old = chain.clone();
+    let obs = Arc::new(Notifications::default());
+    let mut task = observed(dir.path(), &chain, &obs)?;
+    assert!(task.step(&chain, 4)?.caught_up);
+    obs.0.lock().unwrap().clear();
+    chain.anchors.truncate(1);
+    chain.extend(3, TREE_B);
+    // Block 4 can be reversed, then reading the input of block 3 fails.
+    let damaged = &mut chain.blocks.get_mut(&old.at(2).head).unwrap().transactions;
+    let saved = std::mem::take(damaged);
+    assert!(task.step(&chain, 4).is_err());
+    assert_eq!(task.tip(), old.at(1));
+    assert_eq!(*obs.0.lock().unwrap(), vec![notification(old.at(4))]);
+    assert!(task.step(&chain, 4).is_err());
+    chain.blocks.get_mut(&old.at(2).head).unwrap().transactions = saved;
+    assert!(task.step(&chain, 4)?.caught_up);
+    let expected = [old.at(4), old.at(3), old.at(2), chain.at(2), chain.at(3)].map(notification);
+    assert_eq!(*obs.0.lock().unwrap(), expected);
+    Ok(())
+}
+
+#[test]
+fn retry_failed_compensation_before_following_either_branch() -> Result<()> {
+    for fork in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let mut chain = Branch::default();
+        chain.extend(3, TREE_A);
+        let obs = Arc::new(Notifications::default());
+        let mut task = observed(dir.path(), &chain, &obs)?;
+        task.step(&chain, 1)?;
+        // Only reconstruction of the spent box needs the old transaction.
+        let old = chain.at(1).head;
+        let saved = std::mem::take(&mut chain.blocks.get_mut(&old).unwrap().transactions);
+        // Accept the next append, fail opening the compensating trim's snapshot.
+        crate::files::spill::FAIL_SNAPSHOT_AFTER.set(Some(1));
+        let first = task.step(&chain, 1).unwrap_err();
+        assert!(
+            first
+                .to_string()
+                .contains("injected spill snapshot failure"),
+            "{first}"
+        );
+        assert_eq!(task.tip(), chain.at(2));
+        chain.blocks.get_mut(&old).unwrap().transactions = saved;
+        if fork {
+            chain.anchors.truncate(1);
+            chain.extend(3, TREE_B);
+        }
+        crate::files::spill::FAIL_SNAPSHOT_AFTER.set(Some(0));
+        assert!(task.step(&chain, 3).is_err());
+        assert_eq!(*obs.0.lock().unwrap(), vec![notification(chain.at(1))]);
+        assert!(task.step(&chain, 3)?.caught_up);
+        assert_eq!(task.tip(), chain.tip());
+        assert_eq!(
+            *obs.0.lock().unwrap(),
+            (1..=3)
+                .map(|h| notification(chain.at(h)))
+                .collect::<Vec<_>>()
+        );
+    }
+    Ok(())
+}

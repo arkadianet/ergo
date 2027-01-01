@@ -49,13 +49,12 @@ impl Observations {
     pub(super) fn rollback(
         &mut self,
         snapshot: &impl Snapshot,
-        index: &Index,
+        view: &View,
         fork: Anchor,
         genesis: &[Id],
     ) -> Result<()> {
         self.through = self.through.min(fork.height);
         let tip = snapshot.tip().height.max(snapshot.headers());
-        let view = index.view();
         while let Some((&height, &head)) = self.announced.last_key_value() {
             if height <= fork.height {
                 break;
@@ -64,7 +63,7 @@ impl Observations {
             let id = Digest32::from_bytes(at.head);
             if self.observer.observes(at.height, tip, Some(&id)) {
                 let block = snapshot.block(at)?;
-                let mut changes = describe(snapshot, &view, at, &block, genesis)?;
+                let mut changes = describe(snapshot, view, at, &block, genesis)?;
                 changes.boxes.reverse();
                 for change in &mut changes.boxes {
                     change.kind = match change.kind {

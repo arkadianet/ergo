@@ -79,6 +79,13 @@ pub struct Step {
     pub caught_up: bool,
 }
 
+// Resolve these before following a new branch or advancing another
+// block. A pinned view lets us reverse a deep fork one block at a time.
+enum PendingEvent {
+    UndoApply(Anchor),
+    Retract(View),
+}
+
 pub struct Follower {
     index: Index,
     genesis: Vec<Id>,
@@ -92,6 +99,7 @@ pub struct Follower {
     retry: bool,
     ready: bool,
     events: Option<super::changes::Observations>,
+    pending_event: Option<PendingEvent>,
 }
 
 impl Follower {
@@ -119,6 +127,7 @@ impl Follower {
             retry: false,
             ready: false,
             events: None,
+            pending_event: None,
         })
     }
 
@@ -181,6 +190,21 @@ impl Follower {
         }
     }
 
+    fn finish_event(&mut self, snapshot: &impl Snapshot) -> Result<()> {
+        match &self.pending_event {
+            None => return Ok(()),
+            Some(PendingEvent::UndoApply(parent)) => self.index.rollback(*parent)?,
+            Some(PendingEvent::Retract(view)) => {
+                let fork = self.tip();
+                if let Some(events) = &mut self.events {
+                    events.rollback(snapshot, view, fork, &self.genesis)?;
+                }
+            }
+        }
+        self.pending_event = None;
+        Ok(())
+    }
+
     fn advance(&mut self, snapshot: &impl Snapshot, budget: u32) -> Result<Step> {
         let durable = snapshot.durable();
         if !snapshot.contains(durable)? || !snapshot.contains(snapshot.tip())? {
@@ -189,6 +213,7 @@ impl Follower {
         if self.retry {
             self.index
                 .recover(durable, self.keep, |h| snapshot.applied(h))?;
+            self.finish_event(snapshot)?;
             self.retry = false;
         }
         let mut report = Step::default();
@@ -206,10 +231,12 @@ impl Follower {
                     .ok_or_else(|| invalid("missing rollback layer"))?
                     .anchor;
                 if snapshot.contains(candidate)? {
-                    if let Some(events) = &mut self.events {
-                        events.rollback(snapshot, &self.index, candidate, &self.genesis)?;
-                    }
+                    let prior_view = self.events.as_ref().map(|_| self.index.view());
                     self.index.rollback(candidate)?;
+                    if let Some(view) = prior_view {
+                        self.pending_event = Some(PendingEvent::Retract(view));
+                        self.finish_event(snapshot)?;
+                    }
                     break;
                 }
                 height = height
@@ -282,7 +309,8 @@ impl Follower {
             self.index.apply(&self.genesis, block.source())?;
             if let Some(events) = &mut self.events {
                 if let Err(e) = events.applied(snapshot, &self.index, &block, &self.genesis) {
-                    self.index.rollback(parent)?;
+                    self.pending_event = Some(PendingEvent::UndoApply(parent));
+                    self.finish_event(snapshot)?;
                     return Err(e);
                 }
             }

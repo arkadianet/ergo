@@ -6,12 +6,15 @@ use super::{history::Bounds, invalid, Layer, Tip};
 use ergo_storage::index::{positions::Block, run::Record, Located};
 use redb::{
     backends::FileBackend, Database, Durability, ReadOnlyTable, ReadableDatabase, ReadableTable,
-    TableDefinition,
+    TableDefinition, WriteTransaction,
 };
 use std::{
     io::{Error, Result},
     path::Path,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc,
+    },
 };
 
 type Version = (&'static [u8], u32);
@@ -19,7 +22,15 @@ type Value = Option<&'static [u8]>;
 const ROWS: TableDefinition<Version, Value> = TableDefinition::new("versions");
 const BLOCKS: TableDefinition<u32, &[u8]> = TableDefinition::new("positions");
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_SNAPSHOT_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 pub(super) struct Spill {
+    // Only the follower writes. A commit can succeed even if we fail to
+    // open its snapshot. In that case this pinned view still owns the tip.
+    restore: AtomicBool,
     rows: ReadOnlyTable<Version, Value>,
     blocks: ReadOnlyTable<u32, &'static [u8]>,
     db: Arc<Database>,
@@ -46,14 +57,63 @@ impl Spill {
     }
 
     fn snapshot(db: Arc<Database>, base: Tip, tips: Vec<Tip>) -> Result<Arc<Self>> {
+        #[cfg(test)]
+        if let Some(left) = FAIL_SNAPSHOT_AFTER.get() {
+            FAIL_SNAPSHOT_AFTER.set(left.checked_sub(1));
+            if left == 0 {
+                return Err(Error::other("injected spill snapshot failure"));
+            }
+        }
         let read = db.begin_read().map_err(Error::other)?;
         Ok(Arc::new(Self {
+            restore: AtomicBool::new(false),
             rows: read.open_table(ROWS).map_err(Error::other)?,
             blocks: read.open_table(BLOCKS).map_err(Error::other)?,
             db,
             base,
             tips,
         }))
+    }
+
+    // A previous append or trim may have changed the backing tables even
+    // though the window never accepted the replacement snapshot. Replay
+    // the exact pinned rows only on this error path. A new fork may reuse
+    // the same heights with entirely different keys.
+    fn begin_write(db: &Database, old: Option<&Self>) -> Result<WriteTransaction> {
+        let mut tx = db.begin_write().map_err(Error::other)?;
+        tx.set_durability(Durability::None).map_err(Error::other)?;
+        if let Some(pin) = old.filter(|s| s.restore.load(Relaxed)) {
+            tx.delete_table(ROWS).map_err(Error::other)?;
+            tx.delete_table(BLOCKS).map_err(Error::other)?;
+            let mut rows = tx.open_table(ROWS).map_err(Error::other)?;
+            let mut blocks = tx.open_table(BLOCKS).map_err(Error::other)?;
+            for row in pin.rows.iter().map_err(Error::other)? {
+                let (k, v) = row.map_err(Error::other)?;
+                rows.insert(k.value(), v.value()).map_err(Error::other)?;
+            }
+            for row in pin.blocks.iter().map_err(Error::other)? {
+                let (h, v) = row.map_err(Error::other)?;
+                blocks.insert(h.value(), v.value()).map_err(Error::other)?;
+            }
+        }
+        Ok(tx)
+    }
+
+    fn commit(
+        tx: WriteTransaction,
+        old: Option<&Self>,
+        db: Arc<Database>,
+        base: Tip,
+        tips: Vec<Tip>,
+    ) -> Result<Arc<Self>> {
+        tx.commit()
+            .map_err(Error::other)
+            .and_then(|_| Self::snapshot(db, base, tips))
+            .inspect_err(|_| {
+                if let Some(previous) = old {
+                    previous.restore.store(true, Relaxed);
+                }
+            })
     }
 
     pub fn append<'a>(
@@ -76,8 +136,7 @@ impl Spill {
                 .map_err(Error::other)?;
             (Arc::new(db), Vec::new())
         };
-        let mut txn = db.begin_write().map_err(Error::other)?;
-        txn.set_durability(Durability::None).map_err(Error::other)?;
+        let txn = Self::begin_write(&db, old)?;
         {
             let mut rows = txn.open_table(ROWS).map_err(Error::other)?;
             let mut positions = txn.open_table(BLOCKS).map_err(Error::other)?;
@@ -104,8 +163,7 @@ impl Spill {
                     .map_err(Error::other)?;
             }
         }
-        txn.commit().map_err(Error::other)?;
-        Self::snapshot(db, base, tips)
+        Self::commit(txn, old, db, base, tips)
     }
 
     /// Discard sealed or rolled-back heights. The all-sealed case drops
@@ -120,8 +178,7 @@ impl Spill {
             return Ok(Some(self.clone()));
         }
         let range = start + 1..=end;
-        let mut txn = self.db.begin_write().map_err(Error::other)?;
-        txn.set_durability(Durability::None).map_err(Error::other)?;
+        let txn = Self::begin_write(&self.db, Some(self))?;
         txn.open_table(ROWS)
             .map_err(Error::other)?
             .retain(|(_, h), _| range.contains(&h))
@@ -130,14 +187,13 @@ impl Spill {
             .map_err(Error::other)?
             .retain(|h, _| range.contains(&h))
             .map_err(Error::other)?;
-        txn.commit().map_err(Error::other)?;
         let tips = self
             .tips
             .iter()
             .filter(|t| range.contains(&t.anchor.height))
             .copied()
             .collect();
-        Self::snapshot(self.db.clone(), base, tips).map(Some)
+        Self::commit(txn, Some(self), self.db.clone(), base, tips).map(Some)
     }
 
     pub fn numbered(&self, number: u64, limit: impl Fn(Tip) -> u64) -> Result<u32> {
