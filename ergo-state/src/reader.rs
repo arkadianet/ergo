@@ -35,6 +35,13 @@ pub(crate) fn applied_header_id_in_txn(
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
         Err(error) => return Err(error.into()),
     };
+    applied_header_id_in_table(&table, height)
+}
+
+pub(crate) fn applied_header_id_in_table(
+    table: &redb::ReadOnlyTable<u64, &'static [u8]>,
+    height: u32,
+) -> Result<Option<[u8; 32]>, StateError> {
     match table.get(u64::from(height))? {
         Some(row) => row
             .value()
