@@ -12,17 +12,28 @@ use ergo_primitives::{
 use ergo_ser::{block_transactions::stored, token::TokenId};
 use std::{io::Result, ops::Range};
 
-enum Layout {
-    Direct,
+enum Layout<D> {
+    Direct(D),
     Full(Box<TransactionLocation>),
 }
 
-struct Request<T> {
-    source: T,
-    layout: Layout,
+// The transaction's outputs share a single token table. Each page reads
+// and retains only one copy for a run of requests in that transaction.
+enum Table {
+    Empty,
+    Read,
+    Reuse,
 }
 
-type Row = (Request<OutputLocation>, Option<Request<InputLocation>>);
+struct Request<T, D = ()> {
+    source: T,
+    layout: Layout<D>,
+}
+
+type Row = (
+    Request<OutputLocation, Table>,
+    Option<Request<InputLocation>>,
+);
 
 fn need(ranges: &mut Vec<Piece>, body: Body, bytes: Range<u32>) {
     ranges.push(Piece {
@@ -34,7 +45,12 @@ fn need(ranges: &mut Vec<Piece>, body: Body, bytes: Range<u32>) {
     });
 }
 
-fn whole(lookup: &mut Lookup<'_>, ranges: &mut Vec<Piece>, number: u64, id: Id) -> Result<Layout> {
+fn whole(
+    lookup: &mut Lookup<'_>,
+    ranges: &mut Vec<Piece>,
+    number: u64,
+    id: Id,
+) -> Result<Box<TransactionLocation>> {
     let tx = lookup
         .transaction(number)?
         .ok_or_else(|| invalid("unknown transaction"))?;
@@ -42,23 +58,33 @@ fn whole(lookup: &mut Lookup<'_>, ranges: &mut Vec<Piece>, number: u64, id: Id) 
         return Err(invalid("box position disagrees with transaction ID"));
     }
     need(ranges, tx.body, tx.bytes.clone());
-    Ok(Layout::Full(Box::new(tx)))
+    Ok(Box::new(tx))
 }
 
 fn plan_output(
     lookup: &mut Lookup<'_>,
     ranges: &mut Vec<Piece>,
     out: OutputLocation,
-) -> Result<Request<OutputLocation>> {
+    previous: Option<&OutputLocation>,
+) -> Result<Request<OutputLocation, Table>> {
     let layout = match &out.direct {
         Some((tokens, bytes)) => {
-            if !tokens.is_empty() {
+            let table = if tokens.is_empty() {
+                Table::Empty
+            } else if previous.is_some_and(|p| {
+                p.transaction == out.transaction
+                    && p.body == out.body
+                    && p.direct.as_ref().is_some_and(|(r, _)| r == tokens)
+            }) {
+                Table::Reuse
+            } else {
                 need(ranges, out.body, tokens.clone());
-            }
+                Table::Read
+            };
             need(ranges, out.body, bytes.clone());
-            Layout::Direct
+            Layout::Direct(table)
         }
-        None => whole(lookup, ranges, out.transaction, out.id)?,
+        None => Layout::Full(whole(lookup, ranges, out.transaction, out.id)?),
     };
     Ok(Request {
         source: out,
@@ -74,9 +100,9 @@ fn plan_input(
     let layout = match &input.direct {
         Some(bytes) => {
             need(ranges, input.body, bytes.clone());
-            Layout::Direct
+            Layout::Direct(())
         }
-        None => whole(lookup, ranges, input.transaction, input.id)?,
+        None => Layout::Full(whole(lookup, ranges, input.transaction, input.id)?),
     };
     Ok(Request {
         source: input,
@@ -108,6 +134,7 @@ pub(super) fn created(
 
 fn resolve(
     row: Row,
+    ids: &mut Vec<TokenId>,
     writer: &mut VlqWriter,
     mut next_output: impl FnMut() -> Result<Vec<u8>>,
     mut next_input: impl FnMut() -> Result<Vec<u8>>,
@@ -117,25 +144,30 @@ fn resolve(
     let ordinal = usize::from(out.ordinal);
     let body = out.body;
     let candidate = match output.layout {
-        Layout::Direct => {
-            let mut ids = Vec::new();
-            if out.direct.as_ref().is_some_and(|(r, _)| !r.is_empty()) {
-                let table = next_output()?;
-                let (tokens, extra) = table.as_chunks::<32>();
-                if !extra.is_empty() {
-                    return Err(invalid("unaligned token table"));
+        Layout::Direct(table) => {
+            match table {
+                Table::Empty => *ids = Vec::new(),
+                Table::Read => {
+                    *ids = Vec::new();
+                    let table = next_output()?;
+                    let (tokens, extra) = table.as_chunks::<32>();
+                    if !extra.is_empty() {
+                        return Err(invalid("unaligned token table"));
+                    }
+                    *ids = tokens.iter().copied().map(TokenId::from_bytes).collect();
                 }
-                ids.extend(tokens.iter().copied().map(TokenId::from_bytes));
+                Table::Reuse => {}
             }
             stored::output(
                 &next_output()?,
                 body.version,
                 &ModifierId::from_bytes(body.head),
-                &ids,
+                ids,
             )
             .map_err(decode)?
         }
         Layout::Full(tx) => {
+            *ids = Vec::new();
             let decoded =
                 inspect_transaction(&next_output()?, body.version, &body.head, &tx.transaction)?;
             decoded
@@ -150,7 +182,7 @@ fn resolve(
         let s = spend.source;
         let body = s.body;
         let input = match spend.layout {
-            Layout::Direct => stored::input(
+            Layout::Direct(()) => stored::input(
                 &next_input()?,
                 body.version,
                 &ModifierId::from_bytes(body.head),
@@ -204,7 +236,7 @@ impl View {
             let out = lookup
                 .output_after(n, prior)?
                 .ok_or_else(|| invalid("unknown box number"))?;
-            rows.push((plan_output(&mut lookup, &mut ranges, out)?, None));
+            rows.push((plan_output(&mut lookup, &mut ranges, out, prior)?, None));
         }
         // Each lookup retains just the last directory and block. Plan the
         // spending inputs in a second pass so adjacent outputs of a payout
@@ -235,8 +267,17 @@ impl View {
         let mut next_output = pieces(outputs);
         let mut next_input = pieces(inputs);
         let mut writer = VlqWriter::new();
+        let mut ids = Vec::new();
         rows.into_iter()
-            .map(|row| resolve(row, &mut writer, &mut next_output, &mut next_input))
+            .map(|row| {
+                resolve(
+                    row,
+                    &mut ids,
+                    &mut writer,
+                    &mut next_output,
+                    &mut next_input,
+                )
+            })
             .collect()
     }
 
@@ -262,5 +303,60 @@ impl View {
             (None, None) => Ok(None),
             _ => Err(invalid("box lookup disagrees with its binding")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_adjacent_requests_for_the_same_table_share_a_read() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let view =
+            super::super::Index::open(dir.path(), Anchor::default(), 0, |_| Ok(None))?.view();
+        let mut lookup = view.lookup();
+        let mut ranges = Vec::new();
+        let mut previous = None;
+        for (transaction, ordinal, table) in [
+            (0, 3, 64..96),
+            (0, 0, 64..96),
+            (0, 3, 64..96),
+            (1, 0, 128..128),
+            (0, 2, 64..96),
+            (2, 0, 256..320),
+        ] {
+            let start = table.end + 1 + u32::from(ordinal);
+            let out = OutputLocation {
+                body: Body {
+                    height: 1,
+                    head: [2; 32],
+                    version: 1,
+                },
+                number: transaction * 4 + u64::from(ordinal),
+                transaction,
+                ordinal,
+                id: [transaction as u8; 32],
+                direct: Some((table, start..start + 1)),
+            };
+            let row = plan_output(&mut lookup, &mut ranges, out, previous.as_ref())?;
+            previous = Some(row.source);
+        }
+        let spans: Vec<_> = ranges.into_iter().map(|p| p.bytes).collect();
+        assert_eq!(
+            spans,
+            [
+                64..96,
+                100..101,
+                97..98,
+                100..101,
+                129..130,
+                64..96,
+                99..100,
+                256..320,
+                321..322
+            ]
+        );
+        Ok(())
     }
 }
