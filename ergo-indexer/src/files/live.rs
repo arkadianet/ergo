@@ -41,6 +41,9 @@ impl View {
                 sources.push(Box::new(run.ranks(range, desc)?));
             }
         }
+        if let Some(spill) = &self.spill {
+            sources.push(Box::new(spill.range(bounds, desc)?));
+        }
         for layer in self.layers() {
             let iter = layer.live.range::<[u8], _>(bounds.keys());
             if iter.clone().next().is_none() {

@@ -60,12 +60,18 @@ and F are zero. A new, empty index can start without a manifest.
    the second copy before reclaiming files, including any retained by
    the other manifest. With no usable copy, report the index unavailable
    and rebuild it. Never treat a damaged manifest as an empty result.
-4. Replay recent heights into memory. For a live sync, pass the applied
+4. Replay recent heights into the window. For a live sync, pass the applied
    block and its exact section bytes directly to the index, in applied
    order. Check the parent, height and applied header. A missed handoff,
    restart or changed branch requires reconciliation with the state.
-   Drop displaced layers. If a seal cannot proceed within the disk or
-   memory limit, let the node continue and recover the gap from storage.
+   Drop displaced layers. The layer budget can be smaller than a block.
+   Move completed layers into an anonymous temporary file on the index
+   volume as needed. The current projection, a 4 MiB page cache and the
+   per-height counters are separate from the resident layer budget.
+   Readers pin their versions across rollback. A seal reduces private
+   and resident data to exactly the same complete groups. A restart
+   replays from the published prefix and never reads temporary data.
+   If the disk fills, let the node continue and recover the gap from storage.
    A partially rebuilt index returns HTTP 503 on `/blockchain/...`.
 
 ## Page layout

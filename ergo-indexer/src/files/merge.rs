@@ -118,3 +118,29 @@ pub(super) fn runs(writer: &mut RunWriter, a: &Run, b: &Run) -> Result<()> {
     }
     Ok(())
 }
+
+/// A spill is already sorted by key and then height. Reduce adjacent
+/// versions without materializing a whole layer during the seal.
+pub(super) fn spilled(
+    writer: &mut RunWriter,
+    rows: impl Iterator<Item = Result<Record>>,
+    from_start: bool,
+) -> Result<()> {
+    let mut rows = rows.peekable();
+    while let Some(row) = rows.next() {
+        let Record { key, value } = row?;
+        let tag = *key.first().ok_or_else(|| invalid("empty private key"))?;
+        let mut reduced = combine(tag, None, value)?;
+        while matches!(rows.peek(),Some(Ok(next)) if next.key==key) {
+            let next = rows.next().expect("checked next key")?;
+            reduced = combine(tag, reduced, next.value)?;
+        }
+        emit(
+            writer,
+            &key,
+            reduced.as_ref().map(|v| v.as_deref()),
+            from_start,
+        )?;
+    }
+    Ok(())
+}

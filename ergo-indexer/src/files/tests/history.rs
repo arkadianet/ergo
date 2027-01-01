@@ -173,7 +173,7 @@ fn every_mainnet_position_resolves_its_full_id_and_proof() -> Result<()> {
     let mut index = Index::open(dir.path(), Anchor::default(), 64 << 20, |_| Ok(None))?;
     let blocks = blocks();
     for block in &blocks {
-        assert!(index.apply(&GENESIS, block.source())?);
+        index.apply(&GENESIS, block.source())?;
     }
     let view = index.view();
     let mut lookup = view.lookup();
@@ -249,7 +249,7 @@ fn mixed_unspent_and_rent_pages_apply_the_cursor_after_removals() -> Result<()> 
     let genesis = [*token_id().as_bytes()];
     for txs in &chain {
         let block = make_block(index.view().tip(), txs.clone(), 1);
-        assert!(index.apply(&genesis, block.source())?);
+        index.apply(&genesis, block.source())?;
     }
     let view = index.view();
     let owner = BoxOwner::Address(tree_id(TREE_A));

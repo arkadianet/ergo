@@ -1,14 +1,17 @@
 //! Only the follower mutates this window. Readers retain immutable layers
 //! and the corresponding manifest when a rollback or seal replaces them.
 
-use super::{invalid, project, Applied, Id, Layer, Live, Tip};
+use super::{invalid, project, spill::Spill, Applied, Id, Layer, Live, Tip};
 use ergo_storage::index::Anchor;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Result;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub struct Window {
     base: Tip,
+    dir: Option<PathBuf>,
+    pub(super) spill: Option<Arc<Spill>>,
     layers: VecDeque<Arc<Layer>>,
     newest: BTreeMap<Vec<u8>, u32>,
     bytes: usize,
@@ -30,6 +33,8 @@ impl Window {
     pub fn new(base: Tip, limit: usize) -> Self {
         Self {
             base,
+            dir: None,
+            spill: None,
             layers: VecDeque::new(),
             newest: BTreeMap::new(),
             bytes: 0,
@@ -37,18 +42,30 @@ impl Window {
         }
     }
 
+    pub(super) fn in_dir(mut self, dir: &std::path::Path) -> Self {
+        self.dir = Some(dir.to_owned());
+        self
+    }
+
+    fn resident_base(&self) -> Tip {
+        self.spill.as_ref().map_or(self.base, |s| s.tip())
+    }
+
     pub fn base(&self) -> Tip {
         self.base
     }
 
     pub fn tip(&self) -> Tip {
-        self.layers.back().map_or(self.base, |layer| layer.tip)
+        self.layers
+            .back()
+            .map_or_else(|| self.resident_base(), |layer| layer.tip)
     }
 
     pub fn memory(&self) -> usize {
         self.bytes
     }
 
+    /// The resident tail only. Use at() for the complete window.
     pub fn layers(&self) -> &VecDeque<Arc<Layer>> {
         &self.layers
     }
@@ -57,34 +74,67 @@ impl Window {
         if height == self.base.anchor.height {
             return Some(self.base);
         }
+        if let Some(t) = self.spill.as_ref().and_then(|s| s.at(height)) {
+            return Some(t);
+        }
         let index = height
-            .checked_sub(self.base.anchor.height)?
+            .checked_sub(self.resident_base().anchor.height)?
             .checked_sub(1)?;
         self.layers.get(index as usize).map(|layer| layer.tip)
     }
 
     pub fn read(&self, base: &impl Live, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let Some(height) = self.newest.get(key) else {
+            if let Some(spill) = &self.spill {
+                if let Some(v) = spill.latest(key)? {
+                    return Ok(v);
+                }
+            }
             return base.live(key);
         };
-        let index = (height - self.base.anchor.height - 1) as usize;
+        let index = (height - self.resident_base().anchor.height - 1) as usize;
         Ok(self.layers[index].live[key].clone())
     }
 
-    /// Returns false on budget pressure, leaving the old tip intact. The
-    /// follower may seal a durable prefix and retry the same source.
-    pub fn apply(&mut self, base: &impl Live, genesis: &[Id], source: Applied<'_>) -> Result<bool> {
+    /// Keep a contiguous disk prefix followed by a resident tail. Commit
+    /// the private batch before releasing any of its input layers.
+    fn spill(&mut self, n: usize, extra: Option<&Layer>) -> Result<()> {
+        let batch = self.layers.iter().take(n).map(Arc::as_ref).chain(extra);
+        let spill = Spill::append(self.spill.as_deref(), self.dir.as_deref(), self.base, batch)?;
+        self.spill = Some(spill);
+        for _ in 0..n {
+            self.remove_front();
+        }
+        Ok(())
+    }
+
+    /// When a seal spans both sources, give the run writer one sorted
+    /// stream up to the boundary. Leave any newer resident layers alone.
+    pub(super) fn prepare(&mut self, end: u32) -> Result<()> {
+        if let Some(spill) = &self.spill {
+            let n = end.saturating_sub(spill.tip().anchor.height) as usize;
+            if n > 0 {
+                self.spill(n, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Even a single block larger than the layer budget can advance.
+    /// Only the current projection and the bounded file cache are needed
+    /// in addition to the retained layer budget.
+    pub fn apply(&mut self, base: &impl Live, genesis: &[Id], source: Applied<'_>) -> Result<()> {
         let layer = project(&Overlay { window: self, base }, self.tip(), genesis, source)?;
         let charge = layer.memory();
         if charge > self.limit.saturating_sub(self.bytes) {
-            return Ok(false);
+            return self.spill(self.layers.len(), Some(&layer));
         }
         for k in layer.live.keys() {
             self.newest.insert(k.clone(), layer.tip.anchor.height);
         }
         self.bytes += charge;
         self.layers.push_back(Arc::new(layer));
-        Ok(true)
+        Ok(())
     }
 
     /// An anchor on a different branch, or an attempt to roll the
@@ -93,7 +143,14 @@ impl Window {
         if self.at(anchor.height).map(|t| t.anchor) != Some(anchor) {
             return Err(invalid("rollback is outside this index branch"));
         }
-        while self.tip().anchor.height > anchor.height {
+        if let Some(spill) = &self.spill {
+            self.spill = spill.keep(self.base, anchor.height)?;
+        }
+        while self
+            .layers
+            .back()
+            .is_some_and(|b| b.tip.anchor.height > anchor.height)
+        {
             let removed = self.layers.pop_back().expect("checked rollback anchor");
             self.bytes -= removed.memory();
         }
@@ -113,16 +170,27 @@ impl Window {
                 "sealed generation does not match this index branch",
             ));
         }
-        while self.base.anchor.height < tip.anchor.height {
-            let layer = self.layers.pop_front().expect("checked sealed tip");
-            self.bytes -= layer.memory();
-            for k in layer.live.keys() {
-                if self.newest.get(k) == Some(&layer.tip.anchor.height) {
-                    self.newest.remove(k);
-                }
-            }
-            self.base = layer.tip;
+        if let Some(spill) = &self.spill {
+            self.spill = spill.keep(tip, u32::MAX)?;
         }
+        while self
+            .layers
+            .front()
+            .is_some_and(|b| b.tip.anchor.height <= tip.anchor.height)
+        {
+            self.remove_front();
+        }
+        self.base = tip;
         Ok(())
+    }
+
+    fn remove_front(&mut self) {
+        let layer = self.layers.pop_front().expect("checked resident layer");
+        self.bytes -= layer.memory();
+        for k in layer.live.keys() {
+            if self.newest.get(k) == Some(&layer.tip.anchor.height) {
+                self.newest.remove(k);
+            }
+        }
     }
 }

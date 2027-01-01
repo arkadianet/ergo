@@ -20,12 +20,12 @@ redb               = { workspace = true, features = ["logging", "cache_metrics"]
 serde              = { workspace = true, features = ["derive"] }
 thiserror          = { workspace = true }
 tracing            = { workspace = true }
+tempfile           = { workspace = true }
 
 [dev-dependencies]
 ergo-storage = { workspace = true, features = ["power-cuts"] }
 tokio      = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 serde_json = { workspace = true }
-tempfile   = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["fmt"] }
 
 [[test]]

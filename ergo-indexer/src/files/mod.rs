@@ -10,6 +10,7 @@ mod lookup;
 mod merge;
 pub mod rows;
 mod seal;
+mod spill;
 mod window;
 
 use ergo_storage::index::Anchor;
