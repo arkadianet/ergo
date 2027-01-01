@@ -21,7 +21,7 @@ use ergo_storage::{
     },
     wire::put_var,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{btree_map::Entry, BTreeMap, HashSet};
 use std::io::Result;
 
 /// Sorted immutable changes and the exact directory record for one height.
@@ -136,11 +136,13 @@ struct Changes<'a, L> {
 }
 
 impl<L: Live> Changes<'_, L> {
-    fn read(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        match self.live.get(key) {
-            Some(change) => Ok(change.clone()),
-            None => self.base.live(key),
+    // Decode earlier changes in the same block in place. A removal
+    // masks the previous layer just as it does for an external reader.
+    fn read<T>(&self, key: &[u8], decode: impl FnOnce(&[u8]) -> Result<T>) -> Result<Option<T>> {
+        if let Some(change) = self.live.get(key) {
+            return change.as_deref().map(decode).transpose();
         }
+        self.base.live(key)?.as_deref().map(decode).transpose()
     }
 
     fn transaction(
@@ -166,14 +168,13 @@ impl<L: Live> Changes<'_, L> {
                 // never delete or mark a spend against global box zero.
                 continue;
             }
-            let bytes = self.read(&key(BOX, id))?.ok_or_else(|| {
+            let old = self.read(&key(BOX, id), LiveBox::decode)?.ok_or_else(|| {
                 invalid(format!(
                     "missing input {} at height {}",
                     hex::encode(id),
                     self.height
                 ))
             })?;
-            let old = LiveBox::decode(&bytes)?;
             if old.number >= *next || old.inclusion > self.height {
                 return Err(invalid("spent box lies beyond the applied prefix"));
             }
@@ -199,9 +200,8 @@ impl<L: Live> Changes<'_, L> {
             for token in &c.tokens {
                 let k = key(METADATA, token.token_id.as_bytes());
                 if is_mint(&token.token_id, &first, &input_tokens) {
-                    let metadata = match self.read(&k)? {
-                        Some(old) => {
-                            let mut metadata = Metadata::decode(&old)?;
+                    let metadata = match self.read(&k, Metadata::decode)? {
+                        Some(mut metadata) => {
                             metadata.emission = change(metadata.emission, token.amount, true)?;
                             metadata
                         }
@@ -251,10 +251,16 @@ impl<L: Live> Changes<'_, L> {
     fn entry(&mut self, k: Vec<u8>, credit: bool, data: impl FnOnce() -> Vec<u8>) {
         if credit {
             self.live.insert(k, Some(data()));
-        } else if self.live.get(&k).is_some_and(Option::is_some) {
-            self.live.remove(&k);
         } else {
-            self.live.insert(k, None);
+            match self.live.entry(k) {
+                Entry::Occupied(e) if e.get().is_some() => {
+                    e.remove();
+                }
+                Entry::Occupied(_) => {}
+                Entry::Vacant(e) => {
+                    e.insert(None);
+                }
+            }
         }
     }
 
@@ -274,12 +280,7 @@ impl<L: Live> Changes<'_, L> {
             self.listing(TEMPLATE, LIVE_TEMPLATE, template, b.number, credit);
         }
         let k = key(ERG, &b.address);
-        let old = self
-            .read(&k)?
-            .as_deref()
-            .map(read_amount)
-            .transpose()?
-            .unwrap_or(0);
+        let old = self.read(&k, read_amount)?.unwrap_or(0);
         let n = change(old, b.value, credit)?;
         self.live.insert(k, (n != 0).then(|| amount(n)));
         for (i, (token, count)) in b.tokens.iter().enumerate() {
@@ -294,16 +295,11 @@ impl<L: Live> Changes<'_, L> {
                 self.entry(list(LIVE_TOKEN, token, b.number), credit, Vec::new);
             }
             let k = balance(&b.address, token);
-            let mut value = self
-                .read(&k)?
-                .as_deref()
-                .map(Balance::decode)
-                .transpose()?
-                .unwrap_or(Balance {
-                    amount: 0,
-                    first_box: b.number,
-                    ordinal: i as u32,
-                });
+            let mut value = self.read(&k, Balance::decode)?.unwrap_or(Balance {
+                amount: 0,
+                first_box: b.number,
+                ordinal: i as u32,
+            });
             value.amount = change(value.amount, *count, credit)?;
             self.live
                 .insert(k, (value.amount != 0).then(|| value.encode()));
