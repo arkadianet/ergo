@@ -47,6 +47,43 @@ fn blocks() -> Vec<Fixture> {
 }
 
 #[test]
+fn index_keys_and_live_rows_preserve_integer_widths() -> std::io::Result<()> {
+    let id = [0x71; 32];
+    for number in [0, 127, 128, 16_383, 16_384, u64::MAX] {
+        let key = rows::by_id(rows::BOX_ID, &id, number);
+        assert_eq!(key[0], rows::BOX_ID);
+        assert_eq!(&key[1..9], &id[..8]);
+        assert_eq!(rows::read_amount(&key[9..])?, number);
+        let mut position = rows::list(rows::TOKEN, &id, number);
+        let capacity = position.capacity();
+        position.push(u8::MAX);
+        assert_eq!(position.capacity(), capacity);
+        assert_eq!(&position[33..41], &number.to_be_bytes());
+
+        let balance = rows::Balance {
+            amount: number.max(1),
+            first_box: number,
+            ordinal: u32::MAX,
+        };
+        assert_eq!(rows::Balance::decode(&balance.encode())?, balance);
+        for template in [None, Some(id)] {
+            let b = rows::LiveBox {
+                number,
+                value: u64::MAX,
+                inclusion: 128,
+                creation: 127,
+                length: u32::MAX,
+                address: id,
+                template,
+                tokens: (0..128).map(|i| ([i; 32], number.max(1))).collect(),
+            };
+            assert_eq!(rows::LiveBox::decode(&b.encode())?, b);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn project_the_first_five_blocks_and_rewind() {
     let blocks = blocks();
     let mut window = Window::new(Tip::default(), usize::MAX);
