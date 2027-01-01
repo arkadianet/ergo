@@ -63,39 +63,54 @@ fn read_tip_n_bits(state: &NodeState, id: &[u8; 32], height: u32, which: &str) -
 /// cause rather than silently reported as the same zeroed shape a genuinely
 /// empty chain would produce, which would otherwise mask the fault as
 /// "nothing committed yet".
-fn header_meta_or_default(
+fn read_tip_meta(
     state: &NodeState,
     id: &[u8; 32],
     height: u32,
     which: &str,
-) -> ([u8; 32], u64, Vec<u8>) {
+) -> Option<([u8; 32], u64, Vec<u8>)> {
     if height == 0 {
-        return ([0u8; 32], 0, Vec::new());
+        return Some(Default::default());
     }
     match state.store.get_header_meta(id) {
-        Ok(Some(m)) => (m.parent_id, m.timestamp, m.cumulative_score),
+        Ok(Some(m)) => Some((m.parent_id, m.timestamp, m.cumulative_score)),
         Ok(None) => {
             tracing::error!(
                 which,
                 "snapshot: tip header meta absent; reporting zeroed defaults"
             );
-            ([0u8; 32], 0, Vec::new())
+            None
         }
         Err(e) => {
             tracing::error!(error = %e, which, "snapshot: tip header meta read failed; reporting zeroed defaults");
-            ([0u8; 32], 0, Vec::new())
+            None
         }
     }
+}
+
+/// Fetch once when the header and applied block are the same tip. Retry
+/// a failed lookup independently for the full block, as for distinct tips.
+fn read_tip_pair<T: Clone>(
+    header: (&[u8; 32], u32),
+    full: (&[u8; 32], u32),
+    mut read: impl FnMut(&[u8; 32], u32, &str) -> Option<T>,
+) -> (Option<T>, Option<T>) {
+    let header_value = read(header.0, header.1, "best_header");
+    let full_value = match &header_value {
+        Some(value) if header == full => Some(value.clone()),
+        _ => read(full.0, full.1, "best_full_block"),
+    };
+    (header_value, full_value)
 }
 
 /// Build the operator-API snapshot once per sync_tick.
 ///
 /// Bounded work: collects connected peers (capped naturally by socket
 /// count), reads `chain_state()` + `root_digest()` (already on the hot
-/// path for the heartbeat above), one `get_header_meta` lookup each for
-/// the best-header and best-full-block tips, a priority-ordered mempool
-/// walk capped by `MempoolConfig::max_pool_size`, and the recent-blocks
-/// tail. Its cache tracks the full-block tip and AD proof cleanup so
+/// path for the heartbeat above), one metadata and difficulty read per
+/// distinct tip, a priority-ordered mempool walk capped by
+/// `MempoolConfig::max_pool_size`, and the recent-blocks tail. Its
+/// cache tracks the full-block tip and AD proof cleanup so
 /// steady-state ticks need no additional section reads.
 pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
     let now_unix_ms = unix_now_ms();
@@ -106,35 +121,19 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
     let cs_best_header_height = cs.best_header_height;
     let cs_best_full_block_height = cs.best_full_block_height;
 
-    let (best_header_parent, best_header_ts, best_header_score) = header_meta_or_default(
-        state,
-        &cs_best_header_id,
-        cs_best_header_height,
-        "best_header",
-    );
-    let (best_full_parent, best_full_ts, best_full_block_score) = header_meta_or_default(
-        state,
-        &cs_best_full_block_id,
-        cs_best_full_block_height,
-        "best_full_block",
-    );
-    // Difficulty surface: HeaderMeta doesn't carry `n_bits`, so deserialize
-    // each tip header for it. Height 0 = no tip yet (legit 0); for a real
-    // tip a failure is a store/serializer fault, logged with its cause, and
-    // `None` tells the publisher to carry the last-known value forward
-    // (never a synthetic 0).
-    let best_header_n_bits = read_tip_n_bits(
-        state,
-        &cs_best_header_id,
-        cs_best_header_height,
-        "best_header",
-    );
-    let best_full_block_n_bits = read_tip_n_bits(
-        state,
-        &cs_best_full_block_id,
-        cs_best_full_block_height,
-        "best_full_block",
-    );
+    let header = (&cs_best_header_id, cs_best_header_height);
+    let full = (&cs_best_full_block_id, cs_best_full_block_height);
+    let (header_meta, full_meta) = read_tip_pair(header, full, |id, height, name| {
+        read_tip_meta(state, id, height, name)
+    });
+    let (best_header_parent, best_header_ts, best_header_score) = header_meta.unwrap_or_default();
+    let (best_full_parent, best_full_ts, best_full_block_score) = full_meta.unwrap_or_default();
+    // HeaderMeta does not include n_bits. Keep difficulty lookups independent
+    // so the publisher can carry forward a prior value on a read failure.
+    let (best_header_n_bits, best_full_block_n_bits) =
+        read_tip_pair(header, full, |id, height, name| {
+            read_tip_n_bits(state, id, height, name)
+        });
     // Ergo genesis is height 1 in HEADER_CHAIN_INDEX (h=0 is never written —
     // see `rewrite_best_chain_into_index` walk terminating at cur_height == 1).
     // Matches Scala's chain numbering. A NiPoPoW-bootstrapped store does not
@@ -256,8 +255,8 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
         }
     });
 
-    let peer_count = state.peer_manager.connected_peers().count() as u32;
     let peers_vec: Vec<&ergo_p2p::peer::PeerInfo> = state.peer_manager.connected_peers().collect();
+    let peer_count = peers_vec.len() as u32;
     // Most-recent peer message: convert each peer's `last_seen` Instant to
     // wall-clock by subtracting from `now_unix_ms`. 0 if no peers.
     let last_seen_message_unix_ms = peers_vec
@@ -691,4 +690,26 @@ fn pool_payloads_follow_revision_while_ages_refresh_each_tick() {
         assert_eq!(entry.tx_id, *id);
         assert!(Arc::ptr_eq(&entry.bytes, payload));
     }
+}
+
+#[test]
+fn only_successful_reads_of_identical_tips_are_shared() {
+    let header = (&[1u8; 32], 10);
+    let mut calls = 0;
+    let values = read_tip_pair(header, header, |_, _, _| {
+        calls += 1;
+        Some(calls)
+    });
+    assert_eq!(values, (Some(1), Some(1)));
+    assert_eq!(calls, 1);
+
+    for full in [(&[2u8; 32], 10), (&[1u8; 32], 9)] {
+        let (first, second) = read_tip_pair(header, full, |id, height, _| Some((*id, height)));
+        assert_eq!(first, Some((*header.0, header.1)));
+        assert_eq!(second, Some((*full.0, full.1)));
+    }
+    let retried = read_tip_pair(header, header, |_, _, name| {
+        (name == "best_full_block").then_some(7)
+    });
+    assert_eq!(retried, (None, Some(7)));
 }
