@@ -283,24 +283,44 @@ impl Writer {
 
 #[test]
 fn page_padding_is_checked_even_with_a_valid_crc() -> Result<()> {
+    use std::io::ErrorKind;
+
     let file = tempfile::NamedTempFile::new()?;
     let payload = [0x55; PAYLOAD];
-    for n in [0, 1, 31, 256, PAYLOAD - 1, PAYLOAD] {
+    let read = |raw: &[u8]| {
+        fs::write_all_at(file.as_file(), file.path(), raw, PAGE as u64)?;
+        Page::read(file.as_file(), 1)
+    };
+    let reject = |raw: &mut [u8; PAGE]| {
+        let crc = crc32fast::hash(&raw[..CRC_START]);
+        raw[CRC_START..].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(read(raw).err().unwrap().kind(), ErrorKind::InvalidData);
+    };
+    for n in [
+        0,
+        1,
+        31,
+        88,
+        255,
+        256,
+        PAYLOAD / 2,
+        PAYLOAD - 33,
+        PAYLOAD - 1,
+        PAYLOAD,
+    ] {
         let mut raw = encode(1, LEAF, &payload[..n])?;
-        let read = |raw: &[u8]| {
-            fs::write_all_at(file.as_file(), file.path(), raw, PAGE as u64)?;
-            Page::read(file.as_file(), 1)
-        };
-        assert_eq!(read(&raw)?.bytes(), &payload[..n]);
+        assert_eq!(read(&raw)?.expect(LEAF)?, &payload[..n]);
         if n < PAYLOAD {
-            for at in [PREFIX + n, CRC_START - 1] {
+            let start = PREFIX + n;
+            for at in [start, (start + CRC_START) / 2, CRC_START - 1] {
                 raw[at] = 1;
-                let crc = crc32fast::hash(&raw[..CRC_START]);
-                raw[CRC_START..].copy_from_slice(&crc.to_le_bytes());
-                assert!(read(&raw).is_err());
+                reject(&mut raw);
                 raw[at] = 0;
             }
         }
     }
+    let mut bad_len = encode(1, LEAF, &[])?;
+    bad_len[10..12].copy_from_slice(&u16::MAX.to_le_bytes());
+    reject(&mut bad_len);
     Ok(())
 }
