@@ -432,7 +432,10 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
                     .map(|(_, id, ..)| id.clone())
                     .unwrap_or_default(),
                 recent: &recent_tuples,
-                peers: peers_vec.iter().map(|p| p.addr.to_string()).collect(),
+                peers: peers_vec
+                    .iter()
+                    .map(|p| super::event_feed::peer_key(p.addr))
+                    .collect(),
                 indexer_status,
                 sync_wedged: sync_wedged
                     .as_ref()
@@ -441,7 +444,7 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
                     sh.snapshot_active()
                         .map(|d| (d.kind.to_string(), d.height, d.ours, d.theirs))
                 }),
-                reorg_enrichment: state.last_reorg_enrichment.clone(),
+                reorg_enrichment: state.last_reorg_enrichment.as_ref(),
             },
         );
         for r in tick_reorgs {
