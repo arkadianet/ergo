@@ -71,6 +71,7 @@ pub struct CommittedSnapshot {
     #[allow(dead_code)]
     db: Arc<Database>,
     txn: ReadTransaction,
+    _pin: Option<crate::block_files::Pin>,
     /// The state tree at the block of `txn`.
     nodes: NodeReader,
     block_files: Option<Arc<crate::block_files::BlockFiles>>,
@@ -107,6 +108,7 @@ impl CommittedSnapshot {
         block_files: Option<Arc<crate::block_files::BlockFiles>>,
         offline_path: Option<&std::path::Path>,
     ) -> Result<Option<Self>, StateError> {
+        let pin = block_files.as_ref().map(|f| f.pin());
         let files = crate::redb_util::tree_files_of(db);
         let (txn, nodes) = NodeReader::begin_at(db, files.as_deref(), offline_path)?;
 
@@ -142,6 +144,7 @@ impl CommittedSnapshot {
                     db: db.clone(),
                     block_files,
                     txn,
+                    _pin: pin,
                     nodes,
                     chain_state,
                     state_meta,

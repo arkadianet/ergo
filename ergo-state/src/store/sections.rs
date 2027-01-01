@@ -196,6 +196,12 @@ pub(crate) fn insert_untagged(
     Ok(())
 }
 
+pub(crate) fn remove_legacy(txn: &WriteTransaction, id: &[u8; 32]) -> Result<bool, StateError> {
+    let mut table = txn.open_table(BLOCK_SECTIONS)?;
+    let found = table.remove(id.as_slice())?.is_some();
+    Ok(found)
+}
+
 /// Height eviction retains the modifier tag and the section's height
 /// tombstone. A late delivery still has to pass the prune guard.
 pub(super) fn prune(

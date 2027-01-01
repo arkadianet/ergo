@@ -116,6 +116,8 @@ impl BlockFiles {
         let mut answers: Vec<_> = queries.iter().map(|_| Answer::default()).collect();
         let mut frames: BTreeMap<Location, Vec<(usize, Source)>> = BTreeMap::new();
         let mut rows = BTreeMap::new();
+        let removed = prune::intervals(tx)?;
+        let hidden = |height| removed.iter().any(|r| r.contains(&height));
         for (i, q) in queries.iter().enumerate() {
             match catalog::by_id(tx, &q.id)? {
                 Some(ById::Deleted) => answers[i] = Answer::Deleted,
@@ -123,6 +125,10 @@ impl BlockFiles {
                     section,
                     frames: refs,
                 }) => {
+                    if hidden(section.height) {
+                        answers[i] = Answer::Deleted;
+                        continue;
+                    }
                     for at in refs {
                         frames.entry(at).or_default().push((i, Source::Id(section)));
                     }
@@ -136,6 +142,10 @@ impl BlockFiles {
                     };
                     let height = h.value();
                     if height == 0 {
+                        continue;
+                    }
+                    if hidden(height) {
+                        answers[i] = Answer::Deleted;
                         continue;
                     }
                     if q.expected.is_some_and(|(expected, _)| expected != height) {

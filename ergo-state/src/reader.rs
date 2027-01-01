@@ -165,6 +165,7 @@ impl ChainStoreReader {
 
     /// Check full-block availability in one committed snapshot.
     pub fn block_sections_exist(&self, ids: &[[u8; 32]]) -> Result<bool, StateError> {
+        let _pin = self.block_files.as_ref().map(|f| f.pin());
         let txn = self.db.begin_read()?;
         let table = match sections::open_with(&txn, self.block_files.as_deref()) {
             Ok(table) => table,
@@ -316,6 +317,7 @@ impl ChainStoreReader {
         Option<([u8; 32], Vec<crate::wallet::OwnedBlockTxData>)>,
         crate::wallet::scan::RescanReadError,
     > {
+        let _pin = self.block_files.as_ref().map(|f| f.pin());
         let read_txn = self.db.begin_read().map_err(|error| {
             crate::wallet::scan::RescanReadError::storage(
                 height,
@@ -454,6 +456,7 @@ impl ChainStoreReader {
     /// Serialized block-section bytes by modifier_id (NOT header_id).
     /// Section IDs come from `ergo_ser::modifier_id::ExpectedSections`.
     pub fn get_block_section(&self, modifier_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
+        let _pin = self.block_files.as_ref().map(|f| f.pin());
         let read_txn = self.db.begin_read()?;
         sections::read_with(&read_txn, self.block_files.as_deref(), modifier_id)
     }

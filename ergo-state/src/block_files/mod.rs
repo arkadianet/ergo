@@ -8,9 +8,13 @@ mod branch;
 mod catalog;
 mod handles;
 use handles::Readers;
+mod collect;
+pub(crate) use collect::Pin;
 #[cfg(test)]
 pub(crate) mod power;
+mod prune;
 mod read;
+mod references;
 #[cfg(test)]
 mod tests;
 pub(crate) use read::Lookup;
@@ -95,6 +99,7 @@ pub(crate) struct BlockFiles {
     readers: RwLock<Readers>,
     writer: Mutex<Writer>,
     waiting: Mutex<waiting::Waiting>,
+    pins: Arc<Mutex<collect::Pins>>,
 }
 
 impl std::fmt::Debug for BlockFiles {
@@ -148,6 +153,9 @@ fn load_dictionary(
 /// A database handle on its own has no parent path. It cannot distinguish
 /// a missing section from a file-backed override or a deletion.
 pub(crate) fn require_legacy(tx: &impl Tables) -> Result<()> {
+    if !prune::intervals(tx)?.is_empty() {
+        return Err(bad("section reader needs the block removal intervals"));
+    }
     if let Some(files) = tx.table(FILES)? {
         if files.first()?.is_some() {
             return Err(bad("section reader needs the database's block directory"));
@@ -202,6 +210,7 @@ impl BlockFiles {
                 ..Default::default()
             }),
             waiting: Mutex::default(),
+            pins: Arc::default(),
         })))
     }
 
@@ -236,6 +245,7 @@ impl BlockFiles {
                 .insert(META, decode(meta.encode())?.as_slice())?;
             txn.commit()?;
         }
+        references::initialize(db, &infos)?;
         let mut open = OPEN.write().unwrap_or_else(|e| e.into_inner());
         open.retain(|(d, f)| d.strong_count() != 0 && f.strong_count() != 0);
         open.push((Arc::downgrade(db), Arc::downgrade(&files)));
@@ -281,6 +291,7 @@ impl BlockFiles {
             readers: RwLock::new(readers),
             writer: Mutex::new(writer),
             waiting: Mutex::default(),
+            pins: Arc::default(),
         });
         if claimed {
             files.remove_abandoned(infos)?;

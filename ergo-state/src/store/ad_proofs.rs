@@ -158,7 +158,8 @@ impl StateStore {
                 &self.db,
                 &found.ids,
                 AD_PROOFS_REMOVED_BELOW_KEY,
-                found.next,
+                start..found.next,
+                true,
             )?;
             self.ad_proof_removal.saved = found.next;
         }

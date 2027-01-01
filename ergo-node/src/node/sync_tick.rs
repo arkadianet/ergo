@@ -169,6 +169,21 @@ const ARRIVING_BYTES: u64 = 32 * 1024;
 pub(super) fn handle_sync_tick_at(state: &mut NodeState, now: Instant) {
     let tick_started = Instant::now();
     maybe_emit_gauges(state, now);
+    if let Err(error) = state.store.collect_block_files(now) {
+        let chain = state.store.chain_state_meta();
+        ergo_state::storage_observability::report_storage_failure(
+            &ergo_state::storage_observability::StorageFailureContext {
+                subsystem: "sync",
+                component: "section_retention",
+                database_path: Some(state.store.database_path()),
+                operation: "collect_block_files",
+                best_full_block_height: Some(chain.best_full_block_height),
+                best_header_height: Some(chain.best_header_height),
+                attempted_height: None,
+            },
+            &error,
+        );
+    }
     if let ergo_state::StateBackendKind::Digest(store) = &mut state.store {
         if let Err(error) = store.flush_if_due() {
             let chain = store.chain_state();

@@ -18,6 +18,11 @@ pub(super) struct Readers {
 }
 
 impl Readers {
+    pub(super) fn remove(&mut self, number: &u64) {
+        self.known.remove(number);
+        self.recent.retain(|file| file.number() != *number);
+    }
+
     pub(super) fn add(&mut self, file: &Arc<BlockFile>) -> Result<()> {
         let Entry::Vacant(entry) = self.known.entry(file.number()) else {
             return Err(bad("reused block file number"));

@@ -112,11 +112,17 @@ pub(super) fn remove(
     db: &redb::Database,
     ids: &[[u8; 32]],
     position_key: &str,
-    next: u32,
+    heights: Range<u32>,
+    proof_only: bool,
 ) -> Result<(), StateError> {
-    let mut write_txn = crate::begin_write_qr(db)?;
-    write_txn.set_durability(redb::Durability::None)?;
-    sections::remove(&write_txn, crate::block_files::of(db).as_deref(), ids)?;
+    let next = heights.end;
+    let write_txn = crate::redb_util::begin_write_light(db)?;
+    let files = crate::block_files::of(db);
+    sections::remove(&write_txn, files.as_deref(), ids)?;
+    if files.is_some() {
+        crate::block_files::BlockFiles::trim(&write_txn, heights.clone(), proof_only)?;
+        crate::block_files::BlockFiles::forget_markers(&write_txn, ids, heights, proof_only)?;
+    }
     write_txn
         .open_table(STATE_META)?
         .insert(position_key, next.to_le_bytes().as_slice())?;

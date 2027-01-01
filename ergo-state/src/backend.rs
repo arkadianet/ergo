@@ -366,6 +366,13 @@ pub enum StateBackendKind {
 pub type SectionRef<'a> = (&'a [u8; 32], &'a [u8], u8);
 
 impl StateBackendKind {
+    /// Retire block files whose last reference has been removed. This
+    /// also runs during catch-up, when the optional expiry scans are off.
+    pub fn collect_block_files(&mut self, now: std::time::Instant) -> Result<usize, StateError> {
+        let db = self.db_arc();
+        crate::block_files::of(&db).map_or(Ok(0), |files| files.collect_due(&db, now))
+    }
+
     pub fn database_path(&self) -> &Path {
         match self {
             Self::Utxo(store) => store.database_path(),

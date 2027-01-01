@@ -1633,15 +1633,19 @@ impl PersistPipeline {
                 );
                 if new_min > current_min {
                     let advance = job.height.saturating_sub(job.old_best_full_block_height);
-                    for h in
-                        crate::store::pruned_heights(stored_min, new_min, advance, voting_length)
-                    {
+                    let removed =
+                        crate::store::pruned_heights(stored_min, new_min, advance, voting_length);
+                    for h in removed.clone() {
                         crate::store::StateStore::delete_block_sections_at_height_in_txn(
                             &write_txn,
                             block_files.as_deref(),
                             h,
                         )
                         .observe_persist_error(failure_context, "background_persist_batch")?;
+                    }
+                    if block_files.is_some() {
+                        crate::block_files::BlockFiles::trim(&write_txn, removed, false)
+                            .observe_persist_error(failure_context, "background_persist_prune")?;
                     }
                     stored_min = Some(new_min);
                     sentinel_advanced = true;
