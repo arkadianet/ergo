@@ -10,13 +10,15 @@
 //! in Scala's mempool. `CommittedOnly` is the committed set alone.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use ergo_primitives::digest::Digest32;
 use ergo_ser::ergo_box::ErgoBox;
 use ergo_validation::UtxoView;
 
-/// Source of outputs created by pooled transactions: a materialized map, or
-/// the pool itself (borrowed, no copy).
+use crate::{pool::OrderedPool, types::TxId};
+
+/// Read a pooled output from the live pool, a recheck index, or a snapshot.
 pub trait PoolOutputs {
     fn pool_output(&self, box_id: &Digest32) -> Option<&ErgoBox>;
 }
@@ -27,9 +29,68 @@ impl PoolOutputs for HashMap<Digest32, ErgoBox> {
     }
 }
 
-impl PoolOutputs for crate::pool::OrderedPool {
+impl PoolOutputs for OrderedPool {
     fn pool_output(&self, box_id: &Digest32) -> Option<&ErgoBox> {
         self.output_box(box_id)
+    }
+}
+
+/// Direct lookup for a batch of rechecks. Each box shares its transaction's
+/// immutable output slice. Remove all of a producer's keys on eviction.
+pub(crate) struct RecheckOutputs {
+    by_id: HashMap<Digest32, (Arc<[ErgoBox]>, usize)>,
+}
+
+impl RecheckOutputs {
+    pub(crate) fn new(pool: &OrderedPool) -> Self {
+        let count = pool
+            .iter_prioritized()
+            .map(|e| e.outputs.len().min(e.output_boxes.len()))
+            .sum();
+        let mut by_id = HashMap::with_capacity(count);
+        for e in pool.iter_prioritized() {
+            for (index, id) in e.outputs.iter().take(e.output_boxes.len()).enumerate() {
+                by_id.insert(*id, (Arc::clone(&e.output_boxes), index));
+            }
+        }
+        Self { by_id }
+    }
+
+    /// A short list can borrow the live pool directly. Estimate how many
+    /// input lookups it could need: each regular or data input occupies
+    /// at least one 32-byte box id. For a wider pass pay once for a direct
+    /// index instead of repeatedly walking the ordered pool. This choice
+    /// affects only lookup cost, never eligibility or the validation budget.
+    pub(crate) fn for_suspects(pool: &OrderedPool, ids: &[TxId]) -> Option<Self> {
+        // Bound the pre-scan even if many stale ids are supplied.
+        if ids.len() > pool.len() {
+            return Some(Self::new(pool));
+        }
+        let mut remaining = pool.len();
+        for id in ids {
+            let Some(entry) = pool.get(id) else {
+                continue;
+            };
+            let lookups = entry.bytes.len().div_ceil(32);
+            let Some(left) = remaining.checked_sub(lookups) else {
+                return Some(Self::new(pool));
+            };
+            remaining = left;
+        }
+        None
+    }
+
+    pub(crate) fn remove(&mut self, outputs: &[Digest32]) {
+        for id in outputs {
+            self.by_id.remove(id);
+        }
+    }
+}
+
+impl PoolOutputs for RecheckOutputs {
+    fn pool_output(&self, box_id: &Digest32) -> Option<&ErgoBox> {
+        let (outputs, index) = self.by_id.get(box_id)?;
+        outputs.get(*index)
     }
 }
 

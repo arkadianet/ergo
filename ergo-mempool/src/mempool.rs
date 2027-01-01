@@ -18,7 +18,7 @@ use crate::admission::{
 };
 use crate::budget::{BudgetVerdict, CostBudgets};
 use crate::invalidation::InvalidationCache;
-use crate::overlay::PoolUtxoOverlay;
+use crate::overlay::{PoolOutputs, PoolUtxoOverlay, RecheckOutputs};
 use crate::pool::{Entry, FamilyBounds, OrderedPool};
 use crate::reorg;
 use crate::revalidation::{topological_demote_order, RevalidationQueue};
@@ -1700,7 +1700,6 @@ impl Mempool {
             self.config.max_family_depth,
             bounds,
             self.config.max_tx_cost,
-            &mut HashMap::new(),
             &mut removed,
             &mut cost,
             cost_cap,
@@ -1866,10 +1865,7 @@ impl Mempool {
         let cost_cap: u128 = u128::from(self.config.mempool_cleanup_cost_mult)
             .saturating_mul(u128::from(tip_ctx.params.max_block_cost));
 
-        // Build the pool-output overlay map ONCE (output_map is O(pool)); prune
-        // it as evictions remove entries so it stays consistent within the pass.
-        let mut pool_outputs = self.pool.output_map();
-
+        let mut output_view = RecheckOutputs::new(&self.pool);
         // Visit oldest-checked first (tie-break tx id) so the per-pass cap
         // rotates coverage across blocks without starving the tail.
         let mut ids: Vec<(std::time::Instant, TxId)> = self
@@ -1877,7 +1873,9 @@ impl Mempool {
             .iter_prioritized()
             .map(|e| (e.last_checked_at, e.tx_id))
             .collect();
-        ids.sort_by(|a, b| {
+        // A unique transaction id breaks every time tie. Sorting in place
+        // gives the same rotation order without a second buffer.
+        ids.sort_unstable_by(|a, b| {
             a.0.cmp(&b.0)
                 .then_with(|| a.1.as_bytes().cmp(b.1.as_bytes()))
         });
@@ -1894,22 +1892,23 @@ impl Mempool {
             if cost_acc >= cost_cap {
                 break; // per-pass budget spent; remainder deferred to next block
             }
-            if !self.pool.contains(&id) {
-                continue; // already cascade-evicted earlier this pass
-            }
-            rechecked += 1;
-            cost_acc = cost_acc.saturating_add(u128::from(self.recheck_one(
+            if let Some((cost, passed)) = self.recheck_one(
                 id,
+                Some(&mut output_view),
                 now,
                 tip_ctx,
                 validator,
-                &mut pool_outputs,
                 max_tx_cost,
                 max_family_depth,
                 bounds,
                 &mut removed_for_actions,
-                &mut passed_ids,
-            )));
+            ) {
+                rechecked += 1;
+                cost_acc = cost_acc.saturating_add(u128::from(cost));
+                if passed {
+                    passed_ids.push(id);
+                }
+            }
         }
 
         // Dependency-evict queued descendants the depth cap left pooled, from
@@ -1921,7 +1920,6 @@ impl Mempool {
             max_family_depth,
             bounds,
             max_tx_cost,
-            &mut pool_outputs,
             &mut dependency_removed,
             &mut cost_acc,
             cost_cap,
@@ -1982,54 +1980,45 @@ impl Mempool {
     ///   cache for an unresolved data input, which a reorg could make valid
     ///   again). Cascade descendants are dependency-evicted, never cached.
     ///
-    /// `pool_outputs` is the once-per-pass overlay map, pruned in place on
-    /// eviction. Removed tx ids are appended to `removed_for_actions`; ids that
-    /// PASSED cleanly (verdict Ok — all inputs in place) are appended to
-    /// `passed_ids` for the full pass's re-broadcast selection (a kept-but-FAILED
-    /// non-hard-invalid tx is NOT recorded). Returns the validation cost the
-    /// caller charges to its per-pass budget. A no-op returning 0 if `id` is no
-    /// longer pooled (already cascade-evicted).
+    /// A small check uses the live pool. A full pass keeps a direct
+    /// index for repeated lookups and removes keys as entries are evicted.
+    /// Return the cost charged to the pass and whether the transaction
+    /// passed validation. Only a clean pass permits re-broadcast. Missing
+    /// entries (an earlier eviction or a stale suspect) do not count.
     #[allow(clippy::too_many_arguments)]
     fn recheck_one<V: Validator>(
         &mut self,
         id: TxId,
+        mut view: Option<&mut RecheckOutputs>,
         now: std::time::Instant,
         tip_ctx: &admission::TipContext<'_>,
         validator: &V,
-        pool_outputs: &mut std::collections::HashMap<
-            ergo_primitives::digest::Digest32,
-            ergo_ser::ergo_box::ErgoBox,
-        >,
         max_tx_cost: u64,
         max_family_depth: usize,
         bounds: crate::pool::FamilyBounds,
         removed_for_actions: &mut Vec<TxId>,
-        passed_ids: &mut Vec<TxId>,
-    ) -> u64 {
-        let Some(bytes) = self.pool.get(&id).map(|e| e.bytes.clone()) else {
-            return 0; // already gone (cascade-evicted, or a stale suspect id)
+    ) -> Option<(u64, bool)> {
+        let entry = self.pool.get(&id)?;
+        let outputs: &dyn PoolOutputs = match view.as_deref() {
+            Some(index) => index,
+            None => &self.pool,
         };
-        let (consumed, verdict) =
-            admission::revalidate_pooled(&bytes, tip_ctx, pool_outputs, max_tx_cost, validator);
+        let (consumed, verdict) = admission::revalidate_with_outputs(
+            &entry.bytes,
+            tip_ctx,
+            outputs,
+            max_tx_cost,
+            validator,
+        );
+        let passed = verdict.is_ok();
         match verdict {
-            Ok(()) => {
-                self.pool.touch_rechecked(&id, now);
-                // Passed cleanly (all inputs in place) — a re-broadcast candidate.
-                // A kept-but-FAILED tx (non-hard-invalid: unresolved / Other) is
-                // deliberately NOT recorded: Scala only re-broadcasts txs whose
-                // inputs all resolve, which a non-resolution failure violates.
-                passed_ids.push(id);
-            }
+            Ok(()) => self.pool.touch_rechecked(&id, now),
             Err(ref err) if !self.is_recheck_evictable_now(err) => {
                 self.pool.touch_rechecked(&id, now);
             }
             Err(err) => {
+                let bytes = entry.bytes.clone();
                 let removed = self.remove_invalid_family(&id, max_family_depth, bounds);
-                for e in &removed {
-                    for out in &e.outputs {
-                        pool_outputs.remove(out);
-                    }
-                }
                 admission::record_failed_tx(
                     &mut self.invalidation,
                     &mut self.unresolved,
@@ -2040,11 +2029,14 @@ impl Mempool {
                     now,
                 );
                 for e in removed {
+                    if let Some(index) = &mut view {
+                        index.remove(&e.outputs);
+                    }
                     removed_for_actions.push(e.tx_id);
                 }
             }
         }
-        consumed
+        Some((consumed, passed))
     }
 
     /// Whether a recheck failure removes the pooled tx. An unresolved regular
@@ -2066,20 +2058,15 @@ impl Mempool {
     /// orphan subtree is cleared over successive passes rather than in one
     /// O(family) spike. Orphans no longer pooled (confirmed / already swept) are
     /// skipped; those not reached this pass stay queued for the next. Appends
-    /// removed ids to `removed_for_actions` and prunes `pool_outputs`; does NOT
-    /// blacklist — this is dependency eviction, not a per-tx verdict. Charges
+    /// removed ids to `removed_for_actions`. Dependency evictions do not
+    /// blacklist transactions. Charges
     /// `max_tx_cost` per removal op against `cost_acc` so the same anti-DoS
     /// budget that bounds the validation pass also bounds the sweep.
-    #[allow(clippy::too_many_arguments)]
     fn drain_orphan_evictions(
         &mut self,
         max_family_depth: usize,
         bounds: crate::pool::FamilyBounds,
         max_tx_cost: u64,
-        pool_outputs: &mut std::collections::HashMap<
-            ergo_primitives::digest::Digest32,
-            ergo_ser::ergo_box::ErgoBox,
-        >,
         removed_for_actions: &mut Vec<TxId>,
         cost_acc: &mut u128,
         cost_cap: u128,
@@ -2101,12 +2088,7 @@ impl Mempool {
                 .pool
                 .remove_with_descendants_debiting(&id, max_family_depth, bounds);
             *cost_acc = cost_acc.saturating_add(u128::from(max_tx_cost.max(1)));
-            for e in &removed {
-                for out in &e.outputs {
-                    pool_outputs.remove(out);
-                }
-                removed_for_actions.push(e.tx_id);
-            }
+            removed_for_actions.extend(removed.into_iter().map(|e| e.tx_id));
         }
     }
 
@@ -2160,36 +2142,30 @@ impl Mempool {
         );
         let cost_cap: u128 = u128::from(self.config.mempool_cleanup_cost_mult)
             .saturating_mul(u128::from(tip_ctx.params.max_block_cost));
-        let mut pool_outputs = self.pool.output_map();
 
         let mut cost_acc: u128 = 0;
         let mut rechecked: usize = 0;
         let mut removed_for_actions: Vec<TxId> = Vec::new();
-        // The targeted suspect pass (Component B) is eviction-only; it does NOT
-        // re-broadcast (that is the full `MempoolAuditor` pass's job), so the
-        // passed-id set is collected and discarded.
-        let mut passed_ids: Vec<TxId> = Vec::new();
+        let mut output_view = RecheckOutputs::for_suspects(&self.pool, ids);
 
         for id in ids {
             if cost_acc >= cost_cap {
                 break; // per-pass budget spent; suspects re-surface on the next build
             }
-            if !self.pool.contains(id) {
-                continue; // suspect already confirmed / evicted / never pooled
-            }
-            rechecked += 1;
-            cost_acc = cost_acc.saturating_add(u128::from(self.recheck_one(
+            if let Some((cost, _)) = self.recheck_one(
                 *id,
+                output_view.as_mut(),
                 now,
                 tip_ctx,
                 validator,
-                &mut pool_outputs,
                 max_tx_cost,
                 max_family_depth,
                 bounds,
                 &mut removed_for_actions,
-                &mut passed_ids,
-            )));
+            ) {
+                rechecked += 1;
+                cost_acc = cost_acc.saturating_add(u128::from(cost));
+            }
         }
 
         // Same orphan-cascade drain as the full pass (see `recheck_and_evict`).
@@ -2198,7 +2174,6 @@ impl Mempool {
             max_family_depth,
             bounds,
             max_tx_cost,
-            &mut pool_outputs,
             &mut dependency_removed,
             &mut cost_acc,
             cost_cap,
