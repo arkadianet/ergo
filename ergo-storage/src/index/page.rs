@@ -55,11 +55,12 @@ impl Page {
         let kind = c.u8()?;
         c.expect(&[0])?;
         let n = usize::from(c.u16()?);
+        const ZEROES: [u8; PAYLOAD] = [0; PAYLOAD];
         if n > PAYLOAD
             || kind > OVERFLOW
             || (index == 0) != (kind == HEADER)
             || crc32fast::hash(&bytes[..CRC_START]).to_le_bytes() != bytes[CRC_START..]
-            || bytes[PREFIX + n..CRC_START].iter().any(|b| *b != 0)
+            || bytes[PREFIX + n..CRC_START] != ZEROES[..PAYLOAD - n]
         {
             return Err(invalid("corrupt index page"));
         }
@@ -278,4 +279,28 @@ impl Writer {
             seal,
         })
     }
+}
+
+#[test]
+fn page_padding_is_checked_even_with_a_valid_crc() -> Result<()> {
+    let file = tempfile::NamedTempFile::new()?;
+    let payload = [0x55; PAYLOAD];
+    for n in [0, 1, 31, 256, PAYLOAD - 1, PAYLOAD] {
+        let mut raw = encode(1, LEAF, &payload[..n])?;
+        let read = |raw: &[u8]| {
+            fs::write_all_at(file.as_file(), file.path(), raw, PAGE as u64)?;
+            Page::read(file.as_file(), 1)
+        };
+        assert_eq!(read(&raw)?.bytes(), &payload[..n]);
+        if n < PAYLOAD {
+            for at in [PREFIX + n, CRC_START - 1] {
+                raw[at] = 1;
+                let crc = crc32fast::hash(&raw[..CRC_START]);
+                raw[CRC_START..].copy_from_slice(&crc.to_le_bytes());
+                assert!(read(&raw).is_err());
+                raw[at] = 0;
+            }
+        }
+    }
+    Ok(())
 }
