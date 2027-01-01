@@ -13,6 +13,7 @@ members = [
     "ergo-wallet-service",
     "ergo-walletd",
     "ergo-wallet-protocol",
+    "ergo-storage",
     "ergo-state",
     "ergo-p2p",
     "ergo-sync",
@@ -62,6 +63,7 @@ ergo-wallet        = { path = "ergo-wallet" }
 ergo-wallet-service = { path = "ergo-wallet-service" }
 ergo-walletd         = { path = "ergo-walletd" }
 ergo-wallet-protocol = { path = "ergo-wallet-protocol" }
+ergo-storage       = { path = "ergo-storage" }
 ergo-state         = { path = "ergo-state" }
 ergo-p2p           = { path = "ergo-p2p" }
 ergo-sync          = { path = "ergo-sync" }
@@ -132,6 +134,7 @@ tikv-jemallocator = { version = "0.8.0", default-features = false }
 
 # Storage / data structures
 redb              = { version = "4.5", features = ["cache_metrics"] }
+zstd              = { version = "0.14", default-features = false }
 # Read-only source locking and copy-only v2-to-v3 migration.
 redb_legacy = { package = "redb", version = "=2.6.3" }
 lru               = "0.18"
