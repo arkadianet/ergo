@@ -10,6 +10,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Last table format recognized by the pre-upgrade checks.
+pub const TABLE_SCHEMA: u32 = 4;
+
 const MAGIC: &[u8; 8] = b"ERGBLD01";
 const RECORD: usize = 8 + 32 + 36 + 36 + 32;
 const BYTES: &[&str] = &[
@@ -118,7 +121,7 @@ fn anchor(tx: &redb::ReadTransaction) -> Result<Anchor> {
         }
         Ok(v.value().to_vec())
     };
-    if field("schema_version")? != 4u32.to_be_bytes() {
+    if field("schema_version")? != TABLE_SCHEMA.to_be_bytes() {
         return Err(invalid("unrecognized previous index schema"));
     }
     let counter = |key| -> Result<u64> {

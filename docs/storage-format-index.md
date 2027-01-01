@@ -4,11 +4,16 @@ The [block storage draft](storage-format.md) defines the integers, hashes,
 checksums, padding, error handling and seal used here. This format is
 provisional until independent review and the release candidate.
 
-The optional index is derived from the applied chain. It owns a directory
-named `index-v1` beside the node's existing index database. Only the
-manifest names live files. Each request holds one view of the manifest,
-recent layers and the matching applied chain. A header-only fork cannot
-change the header ID returned by that view.
+The optional index is derived from the applied chain. Resolve the
+configured `[indexer] db_filename` relative to the data directory if it
+is a relative path, then append `.files` to the entire name. The default
+is `indexer.redb.files/`. For example, `archive/history` selects
+`archive/history.files/`. Keep the configured name unchanged during an
+[upgrade](storage-upgrade.md).
+
+Only the manifest names live files. Each request holds one view of the
+manifest, recent layers and the matching applied chain. A header-only
+fork cannot change the header ID returned by that view.
 
 ## Manifest
 

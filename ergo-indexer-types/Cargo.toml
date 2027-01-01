@@ -1,6 +1,6 @@
 [package]
 name        = "ergo-indexer-types"
-description = "Read-side types and trait surface for the Ergo Rust node's optional extra-index. Hosts the protocol-genesis fixtures, query DTOs, and the `IndexerQuery` trait that ergo-indexer's `IndexerHandle` implements; consumed by ergo-api so the HTTP layer never depends on the writer crate."
+description = "Shared query traits, status types, API records and genesis fixtures for the optional blockchain index."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

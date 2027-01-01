@@ -132,6 +132,42 @@ fn merge_pair(s: &mut Store, mut m: Manifest) -> Result<Manifest> {
 }
 
 #[test]
+fn size_reads_only_published_files_and_never_changes_damaged_copies() -> Result<()> {
+    let tmp = tempdir()?;
+    let dir = tmp.path();
+    assert_eq!(published_bytes(dir)?, 0);
+    let mut s = Store::open(dir, anchor(1400), applied)?;
+    let first = empty();
+    s.publish(first.clone(), anchor(1400), 200, applied)?;
+    let m = two_groups(&mut s)?;
+    // The private outputs are complete but still unpublished.
+    assert_eq!(published_bytes(dir)?, 0);
+    let old = s.publish(m.clone(), anchor(1400), 200, applied)?;
+    let len = |m: &Manifest| {
+        m.files
+            .iter()
+            .map(|d| fs::metadata(dir.join(d.name())).unwrap().len())
+            .sum::<u64>()
+    };
+    assert_eq!(published_bytes(dir)?, len(&m));
+    let merged = merge_pair(&mut s, m.clone())?;
+    assert_eq!(published_bytes(dir)?, len(&m));
+    s.publish(merged.clone(), anchor(1400), 200, applied)?;
+    assert_eq!(published_bytes(dir)?, len(&merged));
+    verify(&old)?;
+    let a = dir.join("MANIFEST.A");
+    let b = dir.join("MANIFEST.B");
+    fs::write(&a, m.encode()?)?;
+    assert_eq!(published_bytes(dir)?, len(&merged));
+    fs::write(&a, b"torn")?;
+    assert_eq!(published_bytes(dir)?, len(&merged));
+    assert_eq!(fs::read(&a)?, b"torn");
+    fs::write(&b, b"torn")?;
+    assert!(published_bytes(dir).is_err());
+    Ok(())
+}
+
+#[test]
 fn readers_pin_their_generation_and_the_store_lock_until_the_last_drop() -> Result<()> {
     let tmp = tempdir()?;
     let dir = tmp.path();

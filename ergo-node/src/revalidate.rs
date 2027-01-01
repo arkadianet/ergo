@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use ergo_indexer::{files, store::IndexerStore, IndexedErgoBox};
+use ergo_indexer::files;
 use ergo_primitives::digest::Digest32;
 use ergo_ser::ergo_box::ErgoBox;
 use ergo_state::reader::ChainStoreReader;
@@ -26,62 +26,23 @@ use ergo_validation::context::UtxoView;
 use rayon::prelude::*;
 use serde::Serialize;
 
-/// Why the transactions of the applied block at `height` cannot be read, if they
-/// are stored.
-pub(crate) fn stored_transactions_error(
-    reader: &ChainStoreReader,
-    height: u32,
-) -> Result<Option<ergo_primitives::reader::ReadError>> {
-    use ergo_primitives::reader::VlqReader;
-    let Some(id) = reader.applied_header_id_at_height(height)? else {
-        return Ok(None);
-    };
-    let Some(header) = reader.get_header(&id)? else {
-        return Ok(None);
-    };
-    let header = ergo_ser::header::read_header(&mut VlqReader::new(&header))?;
-    let section = ergo_ser::modifier_id::compute_section_id(
-        ergo_ser::modifier_id::TYPE_BLOCK_TRANSACTIONS,
-        &id,
-        header.transactions_root.as_bytes(),
-    );
-    Ok(reader.get_block_section(&section)?.and_then(|bytes| {
-        ergo_ser::block_transactions::read_block_transactions(&mut VlqReader::new(&bytes)).err()
-    }))
-}
-
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Blocks handed to the worker pool at a time; progress is reported and an
 /// interruption is honoured between batches.
 const BATCH: u32 = 2_000;
 
-/// Page cache of each database. The blocks are read once and the boxes they
-/// spend are all over the index: 10,000 recent blocks took the same CPU time
-/// with 1 GiB, and 2.6 GB of memory instead of 0.3 GB.
+/// Cache for the exclusively opened chain store.
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Failures kept in the report. The count is always complete.
 const MAX_REPORTED_FAILURES: usize = 100;
 
-enum BoxReader<'a> {
-    Legacy(Box<IndexerStore>),
-    Files(files::Offline<'a>, files::View),
-}
-
-impl BoxReader<'_> {
-    fn read_box(&self, id: &Digest32) -> Result<Option<IndexedErgoBox>> {
-        match self {
-            Self::Legacy(index) => Ok(index.read_box(id)?),
-            Self::Files(chain, view) => Ok(view.box_by_id(chain, id.as_bytes())?),
-        }
-    }
-}
-
 /// The boxes that were unspent just before the block at `height`, read from
 /// the index.
 struct BoxesBefore<'a> {
-    index: &'a BoxReader<'a>,
+    chain: &'a files::Offline<'a>,
+    index: &'a files::View,
     /// The network's genesis boxes. The index holds only boxes a transaction
     /// created, as the reference's does, so a spend of a genesis box (the
     /// foundation box at mainnet height 3,850) reads it from here.
@@ -107,7 +68,7 @@ fn as_stored(indexed: &ErgoBox) -> Option<ErgoBox> {
 
 impl UtxoView for BoxesBefore<'_> {
     fn get_box(&self, box_id: &Digest32) -> Option<ErgoBox> {
-        match self.index.read_box(box_id) {
+        match self.index.box_by_id(self.chain, box_id.as_bytes()) {
             Ok(Some(indexed)) => spendable_at(
                 indexed.inclusion_height,
                 indexed.spending_height,
@@ -185,18 +146,23 @@ pub fn revalidate(
     request: &RevalidationRequest<'_>,
     interrupted: &AtomicBool,
 ) -> Result<RevalidationReport> {
+    revalidate_with_index(request, Path::new("indexer.redb"), interrupted)
+}
+
+pub(crate) fn revalidate_with_index(
+    request: &RevalidationRequest<'_>,
+    indexer_db: &Path,
+    interrupted: &AtomicBool,
+) -> Result<RevalidationReport> {
     let started = Instant::now();
     ergo_ser::ergo_box::set_script_sharing(request.script_sharing);
     let state_path = request.data_dir.join("state.redb");
-    let index_path = request.data_dir.join("indexer.redb");
-    let dir = files::directory(&index_path);
-    let has_files = dir.try_exists()?;
-    if !has_files && !index_path.is_file() {
+    let dir = files::directory(&request.data_dir.join(indexer_db));
+    if !dir.try_exists()? {
         return Err(format!(
-            "{} not found: revalidation reads spent boxes from the extra index",
-            index_path.display()
-        )
-        .into());
+            "file index {} is missing. Start the node with the extra index enabled and let it rebuild before revalidating. Use --indexer-db to select a custom index name.",
+            dir.display()
+        ).into());
     }
     // `Database::open` takes the exclusive lock, so a running node is refused.
     let database = redb::Database::builder()
@@ -211,49 +177,14 @@ pub fn revalidate(
     if from > to {
         return Err(format!("empty range: from {from}, to {to} (tip {tip})").into());
     }
-    let (index, indexed) = if has_files {
-        let chain = files::Offline::new(&reader)?;
-        let genesis: Vec<_> = crate::genesis::genesis_boxes_for(request.network)
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
-        let view = files::View::offline(&dir, &chain, to, &genesis, 512 << 20, || {
-            interrupted.load(Ordering::Relaxed)
-        })?;
-        let indexed = u64::from(view.tip().anchor.height);
-        (BoxReader::Files(chain, view), indexed)
-    } else {
-        // Read-only use: an index awaiting a schema migration is read as it is
-        // and left for the node to migrate.
-        let index = IndexerStore::open_existing_unmigrated(&index_path, CACHE_BYTES)?;
-        let meta = index.read_meta()?;
-        let indexed = meta.indexed_height;
-        // The index follows the chain store and can be left on another branch.
-        // Its boxes then carry that branch's spending heights.
-        if let (Some(index_tip), Ok(height)) = (meta.indexed_header_id, u32::try_from(indexed)) {
-            let applied = reader.applied_header_id_at_height(height)?;
-            if applied.as_ref() != Some(index_tip.as_bytes()) {
-                return Err(format!(
-                "the extra index stopped at height {indexed} on a block the chain store did not \
-                 apply; start the node so the index follows the applied chain, then stop it"
-            )
-                .into());
-            }
-        }
-
-        (BoxReader::Legacy(Box::new(index)), indexed)
-    };
-    if indexed < u64::from(to) {
-        // The index waits below a block whose transactions it cannot read.
-        let next = indexed as u32 + 1;
-        let reason = stored_transactions_error(&reader, next)?.map_or_else(String::new, |error| {
-            format!("; this version does not read the stored transactions of block {next}: {error}")
-        });
-        return Err(format!(
-            "the extra index has reached height {indexed}, below the requested end {to}{reason}"
-        )
-        .into());
-    }
+    let chain = files::Offline::new(&reader)?;
+    let genesis: Vec<_> = crate::genesis::genesis_boxes_for(request.network)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let index = files::View::offline(&dir, &chain, to, &genesis, 512 << 20, || {
+        interrupted.load(Ordering::Relaxed)
+    })?;
 
     let spec = ergo_chain_spec::ChainSpec::for_network(request.network);
     let reemission = ergo_validation::ReemissionRuleInputs::from_chain_spec(
@@ -289,6 +220,7 @@ pub fn revalidate(
                 let unresolved = AtomicBool::new(false);
                 let boxes = BoxesBefore {
                     index: &index,
+                    chain: &chain,
                     genesis: &genesis,
                     height: height as i32,
                     unresolved: &unresolved,
@@ -406,6 +338,30 @@ mod tests {
     }
 
     #[test]
+    fn revalidate_selects_the_configured_index_name() {
+        use crate::config::{Cli, Command};
+        use clap::Parser;
+        for (extra, expected) in [
+            (&[][..], "indexer.redb"),
+            (
+                &["--indexer-db", "extra/archive.redb"][..],
+                "extra/archive.redb",
+            ),
+        ] {
+            let cli = Cli::try_parse_from(
+                ["ergo-node", "revalidate", "data"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+            .unwrap();
+            let Some(Command::Revalidate { indexer_db, .. }) = cli.command else {
+                panic!("expected revalidate");
+            };
+            assert_eq!(indexer_db, Path::new(expected));
+        }
+    }
+
+    #[test]
     fn a_data_directory_without_the_extra_index_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let request = RevalidationRequest {
@@ -417,6 +373,14 @@ mod tests {
             script_sharing: ergo_ser::ergo_box::ScriptSharing::On,
         };
         let error = revalidate(&request, &AtomicBool::new(false)).unwrap_err();
-        assert!(error.to_string().contains("indexer.redb"), "{error}");
+        assert!(error.to_string().contains("indexer.redb.files"), "{error}");
+        // A retained table index must never be reopened as a current index.
+        let base = Path::new("custom.redb");
+        let old = dir.path().join(base);
+        std::fs::write(&old, b"retained index").unwrap();
+        let error = revalidate_with_index(&request, base, &AtomicBool::new(false)).unwrap_err();
+        assert!(error.to_string().contains("custom.redb.files"), "{error}");
+        assert_eq!(std::fs::read(&old).unwrap(), b"retained index");
+        assert!(!dir.path().join("state.redb").exists());
     }
 }

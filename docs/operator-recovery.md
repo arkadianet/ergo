@@ -81,7 +81,7 @@ string. Dead arena nodes and redb page overhead are excluded.
 
 ```sh
 ergo-node revalidate /srv/ergo [--network <name>] [--from <height>] [--to <height>] \
-    [--check-reemission-rules] [--script-sharing <on|off|verify>]
+    [--indexer-db <name>] [--check-reemission-rules] [--script-sharing <on|off|verify>]
 ```
 
 `revalidate` reads every applied block in the range back from the chain store
@@ -103,12 +103,14 @@ confirm that a new binary still accepts the chain the node already holds.
   one; the report then gains a `script_sharing` section, and any difference
   makes the command exit non-zero.
 
-- It needs the extra index (`indexer.redb`) built to the end of the range,
-  because spent boxes are read from it. Each block is checked on its own, on
-  every core.
-- Nothing is applied and no block is written. The stores are opened as the
-  node opens them, which can convert an older on-disk format, so run it on a
-  copy of the data directory when the binary is newer than the node.
+- It needs the file index. Finish the [upgrade](storage-upgrade.md) first.
+  Use `--indexer-db` with the same value as `[indexer] db_filename`
+  (default `indexer.redb`). The command appends `.files`. A retained
+  old table database cannot supply the index. The command reads the
+  sealed generation and replays any missing suffix through the requested
+  height in a private view.
+- Nothing is applied to the node and no index generation is published.
+  Stop the node first. Test a newer binary on a copy of the directory.
 - State roots are not recomputed. A block whose boxes the index cannot supply
   is listed under `unchecked`, not as a failure.
 - A stored block whose transactions this binary cannot read, for example one an

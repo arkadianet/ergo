@@ -13,6 +13,39 @@ use std::{
     time::Duration,
 };
 
+/// Only local file operations count here. Space reservations, incomplete
+/// snapshots and lock contention are expected reasons to wait. A real
+/// ENOSPC carries an OS error number, unlike a rejected reservation.
+pub(super) fn report_io(
+    operation: &'static str,
+    height: Option<u32>,
+    error: &std::io::Error,
+) -> bool {
+    use ergo_state::storage_observability::{report_storage_failure, StorageFailureContext};
+    use std::io::ErrorKind::{Interrupted, UnexpectedEof, WouldBlock, WriteZero};
+
+    match error.kind() {
+        Interrupted | WouldBlock => return false,
+        UnexpectedEof | WriteZero => {}
+        _ if error.raw_os_error().is_none() => return false,
+        _ => {}
+    }
+    report_storage_failure(
+        &StorageFailureContext {
+            subsystem: "indexer",
+            component: "index_files",
+            // There is no redb handle to retire on a retryable file error.
+            database_path: None,
+            operation,
+            best_full_block_height: None,
+            best_header_height: None,
+            attempted_height: height,
+        },
+        error,
+    );
+    true
+}
+
 pub struct Service {
     pub path: PathBuf,
     pub genesis: Vec<Id>,
@@ -75,6 +108,7 @@ impl Service {
                     }
                     Ok(None) => {}
                     Err(error) => {
+                        report_io("index_files_open", None, &error);
                         let message = error.to_string();
                         if last_failure.as_ref() != Some(&message) {
                             tracing::warn!(%error,path=%self.path.display(),"cannot open file index, retrying in the background");
@@ -95,6 +129,29 @@ mod tests {
     use ergo_indexer_types::{IndexerQuery, IndexerStatus};
     use ergo_state::store::StateStore;
     use std::time::Instant;
+
+    #[test]
+    fn count_file_io_but_not_a_reserved_margin_or_a_snapshot_retry() -> Result<()> {
+        use ergo_state::storage_observability::storage_error_totals;
+        use std::io::ErrorKind;
+
+        let report = |error| report_io("index_files_open", None, &error);
+        for kind in [
+            ErrorKind::StorageFull,
+            ErrorKind::WouldBlock,
+            ErrorKind::Interrupted,
+            ErrorKind::InvalidData,
+            ErrorKind::NotFound,
+        ] {
+            assert!(!report(kind.into()));
+        }
+        let dir = tempfile::tempdir()?;
+        let before = storage_error_totals().1;
+        let error = std::fs::File::open(dir.path().join("missing.run")).unwrap_err();
+        assert!(report(error));
+        assert!(storage_error_totals().1 > before);
+        Ok(())
+    }
 
     #[test]
     fn a_pending_conversion_never_opens_or_publishes_an_index() -> Result<()> {

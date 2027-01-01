@@ -954,6 +954,7 @@ name = "ergo-indexer"
 version = "0.19.0"
 dependencies = [
  "ergo-crypto",
+ "ergo-indexer",
  "ergo-indexer-types",
  "ergo-primitives",
  "ergo-ser",

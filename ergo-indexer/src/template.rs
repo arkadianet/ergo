@@ -25,7 +25,6 @@ use std::collections::HashMap;
 use ergo_primitives::digest::Digest32;
 use ergo_primitives::reader::{ReadError, VlqReader};
 use ergo_primitives::writer::VlqWriter;
-use ergo_ser::ergo_tree::{template_hash_from_bytes, TemplateHashError};
 use redb::{ReadableTable, Table};
 
 use crate::error::IndexerError;
@@ -96,17 +95,12 @@ pub fn read_indexed_template(r: &mut VlqReader) -> Result<IndexedTemplate, ReadE
 pub(crate) fn template_hash_for_box_bytes(
     tree_bytes: &[u8],
 ) -> Result<Option<Digest32>, IndexerError> {
-    match template_hash_from_bytes(tree_bytes) {
-        Ok(arr) => Ok(Some(Digest32::from_bytes(arr))),
-        Err(TemplateHashError::Unparseable) => Ok(None),
-        Err(TemplateHashError::Write(source)) => Err(IndexerError::HashDerivation {
+    crate::fields::template_hash_for_box_bytes(tree_bytes).map_err(|source| {
+        IndexerError::HashDerivation {
             context: "template_hash",
             source,
-        }),
-        Err(TemplateHashError::Parse(_)) => {
-            Ok(Some(crate::segment_id::tree_hash_from_bytes(tree_bytes)))
         }
-    }
+    })
 }
 
 /// Lazy-load helper mirroring `apply::load_address_into_map`. On first

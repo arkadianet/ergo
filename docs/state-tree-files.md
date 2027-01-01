@@ -11,9 +11,10 @@ its 6.3 million nodes, or 140 KB. In a B-tree those nodes are spread over as man
 appends its changes to a journal, and the whole tree is written once in several
 thousand blocks.
 
-`state.redb` keeps everything else: headers, block sections, chain index, undo
-data, voted parameters and the metadata of the state. Digest mode has no state
-tree and no such files.
+`state.redb` keeps headers, the chain index, undo data, voted parameters,
+state metadata and references to the block files. Digest mode has no
+state tree. The [block and index upgrade](storage-upgrade.md) describes
+the other changes to the directory.
 
 ## Files
 
@@ -128,10 +129,10 @@ needs the node to be stopped, is refused before it touches them.
 
 ## Backup
 
-`state.redb` and `state.tree/` belong together, and one is of no use without the
-other. `ergo-node backup` copies both while the database is locked; a snapshot of
-the file system works as well, because it has both at one moment. Copying the
-two one after the other while the node runs does not work.
+Back up `state.redb`, `state.tree/` and the matching block files together.
+Use `ergo-node backup` with the node stopped. Include every file still in
+use by an unfinished [block conversion](storage-upgrade.md). Copying
+files one after another while the node runs can combine different tips.
 
 ## Conversion
 
@@ -162,7 +163,7 @@ before 0.20 compare this text with `utxo` before they write anything, refuse to
 start and show it. Their `backup`, `doctor` and similar commands refuse the
 directory too. To return to an older version, restore a backup that it made.
 
-The old table stays during a sync. Once the node is at the tip, it removes 4,000
-rows in each second in which it has no block to write, which takes about half an
-hour. `state.redb` does not get smaller. The 1.7 GB become free pages inside it,
-and the next blocks use them before the file grows again.
+The block storage upgrade can replace `state.redb` with a smaller file
+containing the retained tables. If the node defers that copy, it can
+reclaim the old tree table in the existing database at the tip. Pages
+freed inside that database can be reused without shrinking the file.

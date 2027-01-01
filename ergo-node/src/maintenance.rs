@@ -246,6 +246,7 @@ fn run_with_status(command: &crate::config::Command) -> Result<(String, i32)> {
         }
         Command::Revalidate {
             data_dir,
+            indexer_db,
             network,
             from,
             to,
@@ -263,7 +264,7 @@ fn run_with_status(command: &crate::config::Command) -> Result<(String, i32)> {
                     )))
                 }
             };
-            let report = crate::revalidate::revalidate(
+            let report = crate::revalidate::revalidate_with_index(
                 &crate::revalidate::RevalidationRequest {
                     data_dir,
                     network: network.parse().map_err(|e: String| fail(e))?,
@@ -272,6 +273,7 @@ fn run_with_status(command: &crate::config::Command) -> Result<(String, i32)> {
                     check_reemission_rules: *check_reemission_rules,
                     script_sharing,
                 },
+                indexer_db,
                 &std::sync::atomic::AtomicBool::new(false),
             )?;
             let sharing_differs = report

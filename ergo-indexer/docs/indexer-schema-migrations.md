@@ -1,5 +1,10 @@
 # Shipping an indexer schema change
 
+> This guide covers the table implementation retained for compatibility tests.
+> For production nodes from 0.20, see [the storage upgrade](../../docs/storage-upgrade.md)
+> and [the file index](../../docs/codemap/ergo-indexer.md).
+
+
 The ordered registry in `ergo-indexer/src/store/migration_registry.rs` applies to
 indexes already using redb 4. Boot reports `MigrationPending` when the persisted
 version has a complete path to `INDEXER_SCHEMA_VERSION`; the dedicated indexer

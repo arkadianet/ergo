@@ -132,7 +132,7 @@ pub(crate) fn read_undo(
 /// The default `ROLLBACK_WINDOW = 200` mirrors the state store's
 /// `ergo_state::store::ROLLBACK_WINDOW`; callers pass the store's
 /// configured window ([`crate::IndexerStore::set_rollback_window`]).
-pub const ROLLBACK_WINDOW: u64 = 200;
+pub const ROLLBACK_WINDOW: u64 = crate::config::DEFAULT_ROLLBACK_WINDOW;
 
 pub(crate) fn prune_below_window(
     write_txn: &WriteTransaction,

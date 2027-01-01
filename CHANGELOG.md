@@ -18,11 +18,9 @@ infrastructure.
 
 ## [0.20.0] - YYYY-MM-DD
 
-**If you use the blockchain index, plan for downtime on `/blockchain/...`.** During the upgrade the node rebuilds the index from its own blocks. These requests can return HTTP 503 until the rebuild finishes.
+**Plan for downtime on `/blockchain/...`.** The node first checks the data directory and copies the state tables before it starts serving requests. It then converts the blocks and rebuilds the optional index. While the rest of the node can be online, indexed queries can return HTTP 503. Check `/blockchain/indexedHeight` for `caughtUp` and matching heights.
 
-<!-- Before release, add measured index rebuild times with the chain height, hardware and memory limit. -->
-
-**The first start changes the data directory, and older versions cannot open it afterwards. Make a backup first if you may want to go back.**
+**Stop the node and back up the entire data directory before upgrading.** Older versions cannot open the upgraded directory. With indexing enabled, the automatic upgrade can delete the old derived index after checking the chain it will rebuild from. To keep the old index, set `[store] auto_upgrade_keep_stale_indexer = true` before upgrading. See [space requirements, progress and recovery](docs/storage-upgrade.md).
 
 ### Added
 
@@ -32,11 +30,15 @@ infrastructure.
 ### Changed
 
 - **The state tree is in files of its own.** The nodes of the UTXO state move from `state.redb` to `state.tree/`: a journal with the changes of each block, and a file with the whole tree that is written again every few thousand blocks. In a test with 20,500 mainnet blocks the state wrote 0.8 MB per block instead of 2.4 MB and used a third less CPU time; the tree was the same byte for byte. In two catch-up runs per version, the node wrote an average of 58 GB instead of 94 GB and read 18 GB from disk instead of 14 GB by the time the extra index had processed 20,000 blocks. See [state tree files](docs/state-tree-files.md).
-- **An older data directory is converted at the first start.** The node copies the tree, checks it against the state root in the header of the last block, and only then switches to it. That takes some seconds and about 1 GB of free space; a node that is stopped meanwhile begins again. The place of the old table in `state.redb` is used for new blocks, the file does not get smaller. Versions before 0.20 refuse the directory with a message that says why.
-- **`state.redb` and `state.tree/` belong together.** A backup or a copy needs both; `ergo-node backup` takes both.
+- **Block sections move to compressed files.** The node checks its copy and keeps the original database until the conversion is verified. AD proofs have their own files. Pruned nodes can release files once all their sections expire. With space for safe writes but too little for the copy, the node keeps the old sections in place and writes new blocks to files. Free space and restart to retry the copy.
+- **The extra index uses the same blocks as the node.** It takes transactions from applied blocks during sync, stores their locations and reads the requested boxes and spending proofs from the block files. Its default directory is `indexer.redb.files/`. The setting `[store] indexer_redb_cache_bytes` now controls memory for recent index layers. Layers that do not fit use temporary storage.
+- **Keep `state.redb`, the matching `blocks-<store id>/` and, in UTXO mode, `state.tree/` together.** Use `ergo-node backup` on a stopped node. For damaged blocks see [offline inspection and repair](docs/operator-recovery.md).
+- **Historical sync no longer announces old activity.** Recent catch-up blocks can still produce events. Reorg notifications only retract blocks that were announced.
 
 ### Fixed
 
+- A request that races the index catching up can retry an unavailable reader. A missing record in an older view no longer produces a definitive 404 for a newer applied height.
+- The node checks embedded IPv4 addresses in translated IPv6 forms when advertising a public REST address and selecting peer destinations.
 - The dashboard discards configured votes received after the key changes. Recent block sizes follow the removal of expired AD proofs.
 - Transaction checks keep the result of a failed input. When the remaining budget cannot cover a detailed explanation, the report can show the whole script and its result. An invalid function call no longer points to an argument the interpreter never evaluated.
 - Box proof requests that exceed the state read limit return HTTP 422 with a specific reason. Retrying the same request immediately will not help.

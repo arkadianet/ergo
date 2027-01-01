@@ -65,18 +65,9 @@ pub struct RunHandle {
     /// no graceful drain needed; the store reader's redb read-txns are
     /// per-call and safe to tear down.
     pub(super) shadow_task_handle: Option<JoinHandle<()>>,
-    /// Cancel flag wired into the indexer polling task — `IndexerTask::run`
-    /// exits cleanly when it observes `cancel.load(Acquire) == true`.
-    /// Always allocated — `None`
-    /// would mean "no flag exists", which is wrong; the flag exists
-    /// and is simply unused when no indexer task was spawned.
+    /// Signal the file index worker before joining it at shutdown.
     pub(super) indexer_cancel: Arc<AtomicBool>,
-    /// Dedicated worker handle. `Some` when the indexer is enabled in
-    /// config AND boot succeeded with a wired store (the
-    /// `Halted` boot path returns a handle but no task). Awaited
-    /// during shutdown so the task observes the cancel flag and
-    /// drops its `IndexerStore` (releasing the redb file lock)
-    /// before this future returns.
+    /// Join the worker to release its pinned snapshots and the file lock.
     pub(super) indexer_task_handle: Option<ergo_indexer::IndexerWorker>,
     pub(super) block_upgrade: Option<super::block_upgrade::Worker>,
     /// JoinHandle for the Step B anchor-map background builder.
@@ -95,7 +86,7 @@ pub struct RunHandle {
     /// action loop that runs the final durable `shutdown_cleanly()`.
     pub(super) mining_engine_handle: Option<JoinHandle<()>>,
     /// JoinHandle for the mining build-worker OS thread (the
-    /// `ChainStoreReader`/`MiningHandle`/`IndexerHandle` owner). `Some` only
+    /// `ChainStoreReader`/`MiningHandle`/index reader owner). `Some` only
     /// when mining is enabled. Boot spawns the thread and the coordinator
     /// future owns only the request `Sender`, so on shutdown — even when the
     /// coordinator task is `abort()`ed at an await point — dropping the future
@@ -161,12 +152,7 @@ impl RunHandle {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        // Indexer-task cancel — flipped before draining so the polling
-        // loop can observe it during its next `step` boundary or
-        // mid-sleep wake. Idempotent (Arc<AtomicBool>), Drop will set
-        // it again safely if the await below is cancelled.
-        // `IndexerTask::run` exits cleanly when `cancel.load(Acquire)`
-        // is true; release here pairs with the loop's acquire.
+        // Let the file index stop between atomic steps before joining.
         self.indexer_cancel.store(true, Ordering::Release);
         // Anchor builder cancel — flip the latched watch value and
         // bound the wait. The builder checks the latched flag at
@@ -469,10 +455,9 @@ impl Drop for RunHandle {
         if let Some(h) = self.inbound_handle.take() {
             h.abort();
         }
-        // Indexer worker: signal cancel. We can't await the join here, so the
-        // indexer's redb file lock release isn't observable from this
-        // path. Embedders who need clean indexer shutdown call
-        // `RunHandle::shutdown().await` instead of dropping.
+        // Drop can signal cancellation but cannot wait for the worker
+        // to release the index directory lock. Embedders that need to
+        // wait for shutdown call `RunHandle::shutdown().await`.
         self.indexer_cancel.store(true, Ordering::Release);
         drop(self.indexer_task_handle.take());
         // Step B anchor builder: latched cancel + abort. We can't

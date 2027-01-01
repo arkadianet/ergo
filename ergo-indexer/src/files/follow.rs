@@ -401,8 +401,8 @@ impl Follower {
         reader: ChainStoreReader,
         cancel: Arc<AtomicBool>,
         idle: Duration,
-    ) -> Result<crate::task::IndexerWorker> {
-        crate::task::IndexerWorker::spawn(cancel, move |stop| self.run(reader, stop, idle))
+    ) -> Result<crate::IndexerWorker> {
+        crate::IndexerWorker::spawn(cancel, move |stop| self.run(reader, stop, idle))
     }
 
     pub(super) fn run(mut self, reader: ChainStoreReader, cancel: Arc<AtomicBool>, idle: Duration) {
@@ -420,6 +420,7 @@ impl Follower {
                 Err(e) => {
                     self.publication.replace(self.tip().height, None);
                     self.ready = false;
+                    super::service::report_io("index_files_follow", Some(self.tip().height), &e);
                     if last_failure != Some(e.kind()) {
                         tracing::warn!(%e, height=self.tip().height, "file index paused");
                         last_failure = Some(e.kind());

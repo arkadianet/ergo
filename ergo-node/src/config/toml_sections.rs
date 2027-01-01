@@ -140,10 +140,9 @@ pub(super) struct TomlLoggingFile {
 
 /// `[indexer]` TOML section: opt-in extra-index parity.
 ///
-/// Disabled by default. When `enabled = true`, the indexer crate opens
-/// its own redb file (`db_filename`) under the data dir, the polling
-/// task spawns alongside the action loop, and the `/blockchain/*`
-/// router mounts. When `enabled = false` (default) the
+/// When enabled, the worker uses the configured `db_filename` with
+/// `.files` appended and follows the applied chain. The node mounts
+/// the `/blockchain/*` router. When `enabled = false` (default) the
 /// `/blockchain/*` paths return 404 — a deliberate divergence from
 /// Scala's "always-mount, return 503" behavior.
 ///

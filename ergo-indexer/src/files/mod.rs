@@ -22,7 +22,7 @@ mod transactions;
 pub mod upgrade;
 mod window;
 
-pub use ergo_storage::index::Anchor;
+pub use ergo_storage::index::{published_bytes, Anchor};
 use std::io::{self, Result};
 
 pub use apply::{output_record, project, Layer};

@@ -112,6 +112,47 @@ fn read_copy(path: &Path) -> Result<Option<Manifest>> {
     Manifest::decode(&bytes).map(Some)
 }
 
+fn read_manifests(dir: &Path) -> Result<([Option<Manifest>; 2], bool)> {
+    let mut copies = [None, None];
+    let mut present = false;
+    for (i, name) in COPIES.iter().enumerate() {
+        match read_copy(&dir.join(name)) {
+            Ok(None) => {}
+            Ok(Some(m)) => {
+                present = true;
+                copies[i] = Some(m);
+            }
+            Err(e) if damage(&e) => present = true,
+            Err(e) => return Err(e),
+        }
+    }
+    if let [Some(a), Some(b)] = &copies {
+        if a.generation == b.generation && a != b {
+            return Err(invalid("conflicting copies of an index generation"));
+        }
+    }
+    Ok((copies, present))
+}
+
+/// Size of the immutable files named by the latest readable manifest.
+/// This is a background gauge. It never locks, verifies or repairs a run.
+/// A pinned old generation and a merge in progress can use additional space.
+pub fn published_bytes(dir: &Path) -> Result<u64> {
+    let (copies, present) = read_manifests(dir)?;
+    let Some(latest) = copies.iter().flatten().max_by_key(|m| m.generation) else {
+        return if present {
+            Err(invalid("no readable index manifest"))
+        } else {
+            Ok(0)
+        };
+    };
+    latest.files.iter().try_fold(0_u64, |total, file| {
+        total
+            .checked_add(file.seal.file_len())
+            .ok_or_else(|| invalid("index size overflow"))
+    })
+}
+
 fn stage_copy(dir: &Path, bytes: &[u8]) -> Result<()> {
     let temp = dir.join(STAGING);
     discard(&temp)?;
@@ -220,24 +261,7 @@ impl Store {
     ) -> Result<()> {
         let claim = self.claim.clone();
         let dir = &claim.dir;
-        let mut copies = [None, None];
-        let mut present = false;
-        for (i, name) in COPIES.iter().enumerate() {
-            match read_copy(&dir.join(name)) {
-                Ok(None) => {}
-                Ok(Some(m)) => {
-                    present = true;
-                    copies[i] = Some(m);
-                }
-                Err(e) if damage(&e) => present = true,
-                Err(e) => return Err(e),
-            }
-        }
-        if let [Some(a), Some(b)] = &copies {
-            if a.generation == b.generation && a != b {
-                return Err(invalid("conflicting copies of an index generation"));
-            }
-        }
+        let (copies, present) = read_manifests(dir)?;
         let mut candidates = copies.iter().flatten().collect::<Vec<_>>();
         candidates.sort_by_key(|m| std::cmp::Reverse(m.generation));
         candidates.dedup();

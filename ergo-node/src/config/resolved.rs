@@ -264,11 +264,10 @@ pub struct NodeConfig {
     /// workload §D). Off by default; when enabled, boot spawns the watch
     /// task and the divergence surfaces (status/metrics/event) go live.
     pub shadow_config: crate::node::ShadowConfig,
-    /// Resolved indexer configuration. Defaults match
-    /// `IndexerConfig::default()` (disabled, poll_idle 1000ms,
-    /// db_filename "indexer.redb"). When `enabled = false` the node
-    /// runtime skips both the polling task spawn and the
-    /// `/blockchain/*` router mount.
+    /// Resolved indexer configuration. The default base name
+    /// `indexer.redb` selects `indexer.redb.files/`. When disabled
+    /// (the default), the node skips the worker and the `/blockchain/*`
+    /// router.
     pub indexer_config: IndexerConfig,
     /// `[mining]` TOML section: external-miner subsystem. Defaults to
     /// disabled. CLI overrides: `--mining-enabled`,

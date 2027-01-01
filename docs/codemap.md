@@ -33,7 +33,7 @@ universal: `ergo-wallet-protocol` intentionally has neither.
 | **L6** | [ergo-p2p](./codemap/ergo-p2p.md) | P2P transport: framing, handshake, message codecs, peer accounting, and modifier delivery. |
 | **L6** | [ergo-sync](./codemap/ergo-sync.md) | Header-first sync coordinator/executor, UTXO-snapshot and NiPoPoW bootstrap reducers. |
 | **L6** | [ergo-mining](./codemap/ergo-mining.md) | External-miner candidate assembly and solution application. |
-| **L6** | [ergo-indexer](./codemap/ergo-indexer.md) | Optional extra-index writer for `/blockchain/*`, with atomic apply/rollback. |
+| **L6** | [ergo-indexer](./codemap/ergo-indexer.md) | File index for `/blockchain/*`, with a reversible window over the applied chain. |
 | **L7** API & DTOs | [ergo-api](./codemap/ergo-api.md) | Axum HTTP server for Scala-compatible and native API routes; consumes protocol DTOs through `Arc<dyn …>` traits. |
 | **L7** | [ergo-rest-json](./codemap/ergo-rest-json.md) | JSON↔canonical-wire DTOs for the Scala-compat REST surface. |
 | **L7** | [ergo-indexer-types](./codemap/ergo-indexer-types.md) | Reader-side extra-index traits and DTOs, split out so the API does not depend on redb/state. |

@@ -498,7 +498,7 @@ fn discard_existing_backup(
         )?)?);
     } else if indexer {
         let (schema, lock) = legacy_indexer_schema(&backup, warning)?;
-        if schema >= ergo_indexer::store::INDEXER_SCHEMA_VERSION {
+        if schema >= ergo_indexer::files::upgrade::TABLE_SCHEMA {
             return Err(fail(format!(
                 "current-schema indexer is missing; retain its only copy at {}",
                 backup.display()
@@ -634,7 +634,7 @@ pub fn upgrade_data(
         let (stale, indexer_lock) = if position == 0 {
             let (schema, lock) = legacy_indexer_schema(path, options.warning)?;
             (
-                schema < ergo_indexer::store::INDEXER_SCHEMA_VERSION,
+                schema < ergo_indexer::files::upgrade::TABLE_SCHEMA,
                 Some(lock),
             )
         } else {

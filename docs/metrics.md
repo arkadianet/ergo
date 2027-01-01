@@ -35,8 +35,9 @@ hangs. No alert reports a node that has all headers and never starts to apply
 blocks, so check that `ergo_node_best_full_block_height` rises above 0. On a
 headers-only node it stays 0.
 
-Metrics do not show an indexer that stopped for a reason other than a storage
-error; poll `GET /api/v1/indexer/status` for that.
+During a [storage upgrade](storage-upgrade.md) check
+`GET /blockchain/indexedHeight` for progress. The storage failure counters
+cannot tell you whether the index has caught up.
 
 ## Reading the values
 
@@ -76,10 +77,10 @@ error; poll `GET /api/v1/indexer/status` for that.
 | Metric | Type | Meaning |
 |---|---|---|
 | `ergo_node_storage_errors_state_total` | counter | Failed writes to the state database. Restart the node when it is above 0. |
-| `ergo_node_storage_errors_indexer_total` | counter | Failed writes to the index database. The indexer stops on the first one. |
+| `ergo_node_storage_errors_indexer_total` | counter | File I/O failures while opening or following the index. The worker retries. Waiting for the free-space reserve does not increment this counter. |
 | `ergo_node_storage_errors_peers_total` | counter | Failed writes to the peer address book. |
 | `ergo_state_db_bytes` | gauge | Size of `state.redb`. |
-| `ergo_index_db_bytes` | gauge | Size of `indexer.redb`. |
+| `ergo_index_db_bytes` | gauge | Bytes in published index directories and runs, including parity. Excludes manifests, temporary files and retired generations. Before a file index exists this shows the table database size. |
 | `ergo_disk_free_bytes` | gauge | Free space on the filesystem that holds the data directory. |
 | `ergo_disk_total_bytes` | gauge | Size of that filesystem. |
 | `ergo_rss_kb` | gauge | Resident memory of the process (the working set on Windows). |
