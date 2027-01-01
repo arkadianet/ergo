@@ -1,7 +1,7 @@
 //! Selected after the state-mode gate, under the node's data directory
 //! lock. Opening the existing backend first performs its normal checks
 //! and any required tree migration before we can copy retained tables.
-use super::NodeError;
+use super::{index_space::RESERVE, index_upgrade::Plan, NodeError};
 use crate::data_upgrade::{available_space, DataDirectoryLock};
 use ergo_state::{
     maintenance::upgrade::{self, Converter, Inventory, Phase, Stage},
@@ -18,7 +18,6 @@ use std::{
 };
 use tracing::{info, warn};
 
-pub(super) const RESERVE: u64 = 2_000_000_000;
 // A batch can cross the reserve check by a frame, padding and the
 // redb transaction publishing it. Check again before each batch.
 const BATCH_MARGIN: u64 = 32 << 20;
@@ -75,7 +74,11 @@ fn ensure(path: &Path, free: u64, required: u64) -> Result<(), NodeError> {
 
 /// Before the state peek, a clean database can be inspected read-only.
 /// An interrupted database may first need redb recovery.
-pub(super) fn preflight(path: &Path) -> Result<Option<Inventory>, NodeError> {
+pub(super) async fn preflight(
+    path: &Path,
+    lock: &Arc<DataDirectoryLock>,
+    index: &mut Option<Plan>,
+) -> Result<Option<Inventory>, NodeError> {
     let plan = upgrade::inventory(path)?;
     let dir = path.parent().ok_or("state path has no directory")?;
     match plan {
@@ -83,7 +86,15 @@ pub(super) fn preflight(path: &Path) -> Result<Option<Inventory>, NodeError> {
             let free = available_space(dir)?;
             report("startup", dir, p, free);
             if let Decision::Stop(missing) = decide(p, free) {
-                ensure(dir, free, free + missing)?;
+                // Only a clean, readable state and an index on the same
+                // device can fund the tree migration. Never credit a file's
+                // reported size before its removal is durable.
+                if index.as_ref().is_some_and(|plan| plan.on_volume(dir)) {
+                    if let Some(reclaim) = index.take() {
+                        reclaim.run(path, lock).await?;
+                    }
+                }
+                ensure(dir, available_space(dir)?, free + missing)?;
             }
         }
         None => ensure(dir, available_space(dir)?, RESERVE)?,
@@ -121,9 +132,17 @@ pub(super) async fn open<T>(
     path: &Path,
     lock: &Arc<DataDirectoryLock>,
     plan: Inventory,
+    index: Option<Plan>,
     open: impl Fn() -> Result<T, NodeError>,
 ) -> Result<T, NodeError> {
-    let store = open()?;
+    let mut store = open()?;
+    if let Some(index) = index {
+        // First let the backend validate its identity and complete any
+        // required tree migration. The history check opens it offline.
+        drop(store);
+        index.run(path, lock).await?;
+        store = open()?;
+    }
     if !plan.needs_swap() {
         return Ok(store);
     }
@@ -353,7 +372,7 @@ mod integration {
             tx.commit()?;
         }
         let start = || StateStore::open(&path).map_err(|e| Box::new(e) as NodeError);
-        let plan = preflight(&path)?.unwrap();
+        let plan = preflight(&path, &lock, &mut None).await?.unwrap();
         assert!(plan.needs_swap());
         // Force deferral without consuming the host's free space.
         let deferred = Inventory {
@@ -361,17 +380,17 @@ mod integration {
             ..plan
         };
         {
-            let mut store = open(&path, &lock, deferred, start).await?;
+            let mut store = open(&path, &lock, deferred, None, start).await?;
             assert_eq!(store.get_block_section(&old)?.unwrap(), b"historical");
             store.store_block_sections_durable(&[31; 32], &[(&new, b"current", 102)])?;
             assert_eq!(store.get_block_section(&new)?.unwrap(), b"current");
             assert!(Converter::open(store.db_arc(), &path)?.is_none());
             store.shutdown_cleanly()?;
         }
-        let plan = preflight(&path)?.unwrap();
+        let plan = preflight(&path, &lock, &mut None).await?.unwrap();
         assert!(plan.needs_swap());
         assert_eq!(plan.sections, 1);
-        let store = open(&path, &lock, plan, start).await?;
+        let store = open(&path, &lock, plan, None, start).await?;
         assert_eq!(store.get_block_section(&old)?.unwrap(), b"historical");
         assert_eq!(store.get_block_section(&new)?.unwrap(), b"current");
         let backend = ergo_state::StateBackendKind::Utxo(store);
@@ -379,7 +398,10 @@ mod integration {
         worker.thread.take().unwrap().join().unwrap();
         assert!(Converter::open(backend.db_arc(), &path)?.is_none());
         drop(backend);
-        assert!(!preflight(&path)?.unwrap().upgrading());
+        assert!(!preflight(&path, &lock, &mut None)
+            .await?
+            .unwrap()
+            .upgrading());
         let reopened = start()?;
         assert_eq!(reopened.get_block_section(&old)?.unwrap(), b"historical");
         assert_eq!(reopened.get_block_section(&new)?.unwrap(), b"current");

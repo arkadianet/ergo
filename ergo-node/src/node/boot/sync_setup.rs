@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ergo_indexer::{IndexerHandle, IndexerQuery, IndexerTask, IndexerWorker};
+use ergo_indexer::{IndexerQuery, IndexerWorker};
 use ergo_mempool::weight;
 use ergo_primitives::digest::blake2b256;
 use ergo_primitives::reader::VlqReader;
@@ -17,9 +17,7 @@ use ergo_sync::executor::SyncExecutor;
 use tracing::{info, warn};
 
 use crate::config::NodeConfig;
-use crate::indexer_chain::ChainReaderAdapter;
 
-use super::super::handle::StopRequest;
 use super::super::NodeError;
 
 fn report_sync_boot_failure(
@@ -170,7 +168,6 @@ pub(super) fn setup(
     store: &mut ergo_state::StateBackendKind,
     boot_sentinel: u32,
     at_tip: bool,
-    stop: &StopRequest,
 ) -> Result<SyncSetup, NodeError> {
     // Mode 6 (headers-only) — when `verify_transactions = false`, the
     // sync coordinator never requests block sections and never tracks
@@ -366,11 +363,8 @@ pub(super) fn setup(
     }
 
     // 6c. Indexer boot (opt-in via [indexer] enabled in config).
-    // `boot` returns `None` only when disabled — otherwise we get a
-    // syncing, migrating or halted handle. The worker completes migration
-    // before polling; halted handles answer
-    // status reads but never write.
-    //
+    // A kept or unrecognized table database stays untouched. All enabled
+    // nodes build in the configured volume's sibling file directory.
     // The cancel flag is allocated unconditionally so `RunHandle` can
     // signal it on shutdown regardless of whether a task was actually
     // spawned. `indexer_task_handle` is `Some` only when a task is live.
@@ -378,9 +372,7 @@ pub(super) fn setup(
     let mut indexer_event_observer = None;
     let legacy = config.data_dir.join(&config.indexer_config.db_filename);
     let index_dir = ergo_indexer::files::directory(&legacy);
-    let (indexer_handle, indexer_task_handle) = if config.indexer_config.enabled
-        && (index_dir.try_exists()? || !legacy.try_exists()?)
-    {
+    let (indexer_handle, indexer_task_handle) = if config.indexer_config.enabled {
         use ergo_indexer::files::{Anchor, Feed, Service, Wire};
         let feed = Feed::new(32 << 20);
         let offered = feed.clone();
@@ -433,52 +425,8 @@ pub(super) fn setup(
             Some(worker),
         )
     } else {
-        match IndexerHandle::boot_with_cache(
-            &config.indexer_config,
-            &config.data_dir,
-            config.redb_cache_budgets.indexer,
-            at_tip.then(|| store.chain_state_meta().best_full_block_height),
-        ) {
-            Some(handle) if !matches!(handle.status(), ergo_indexer::IndexerStatus::Halted(_)) => {
-                info!(
-                    poll_idle_ms = config.indexer_config.poll_idle_ms,
-                    db = %config.indexer_config.db_filename,
-                    "indexer enabled",
-                );
-                let gate = store.as_utxo().and_then(|store| store.flush_gate());
-                let chain = ChainReaderAdapter::with_gate(store.reader_handle(), gate);
-                let stop = stop.clone();
-                let mut task = IndexerTask::new(handle.clone(), chain)
-                    .on_database_lost(move || stop.index_lost());
-                if config.api_bind.is_some() {
-                    let observer = Arc::new(
-                        crate::realtime_indexer_bridge::RealtimeIndexerObserver::new(
-                            config.chain_spec.network_params.address_prefix,
-                        ),
-                    );
-                    task = task.with_observer(observer.clone());
-                    indexer_event_observer = Some(observer);
-                }
-                let cancel_for_task = indexer_cancel.clone();
-                let poll_idle = Duration::from_millis(config.indexer_config.poll_idle_ms);
-                let task_handle = task.spawn(cancel_for_task, poll_idle)?;
-                (
-                    Some(Arc::new(handle) as Arc<dyn IndexerQuery>),
-                    Some(task_handle),
-                )
-            }
-            Some(handle) => {
-                warn!(
-                    status = ?handle.status(),
-                    "indexer enabled but boot halted; store unavailable, status-only",
-                );
-                (Some(Arc::new(handle) as Arc<dyn IndexerQuery>), None)
-            }
-            None => {
-                info!("indexer disabled by config");
-                (None, None)
-            }
-        }
+        info!("indexer disabled by config");
+        (None, None)
     };
 
     // Shadow validation: live cross-check of this node's chain against a
@@ -773,7 +721,7 @@ mod tests {
         // The reference future remains unpolled; no service is contacted.
         config.shadow_config.reference_url = "http://127.0.0.1:1".into();
         let mut store = StateBackendKind::Utxo(store);
-        let sync = match setup(&config, &mut store, 0, false, &Default::default()) {
+        let sync = match setup(&config, &mut store, 0, false) {
             Ok(sync) => sync,
             Err(error) => panic!("{error}"),
         };
@@ -798,8 +746,7 @@ mod tests {
         config.nipopow_bootstrap = true;
         config.indexer_config.enabled = false;
         let mut store = StateBackendKind::Utxo(store);
-        let sync =
-            setup(&config, &mut store, 0, false, &Default::default()).map_err(|e| e.to_string());
+        let sync = setup(&config, &mut store, 0, false).map_err(|e| e.to_string());
         assert!(sync.expect("boot must continue").popow_bootstrap.is_none());
     }
 
@@ -822,8 +769,7 @@ mod tests {
             config.utxo_bootstrap = utxo_bootstrap;
             config.blocks_to_keep = blocks_to_keep;
             let mut store = StateBackendKind::Utxo(store);
-            let sync = setup(&config, &mut store, 0, false, &Default::default())
-                .map_err(|e| e.to_string());
+            let sync = setup(&config, &mut store, 0, false).map_err(|e| e.to_string());
             assert_eq!(
                 sync.expect("boot must continue").popow_bootstrap.is_some(),
                 uses_proof,
@@ -928,7 +874,7 @@ mod tests {
                     .unwrap(),
                 )
             };
-            let setup = setup(&config, &mut store, 0, false, &Default::default()).unwrap();
+            let setup = setup(&config, &mut store, 0, false).unwrap();
             assert_eq!(setup.coordinator.requires_proofs(), state_type == "digest");
             if let Some(utxo) = store.as_utxo() {
                 assert_eq!(
