@@ -31,6 +31,7 @@ pub mod apply;
 pub mod config;
 pub mod error;
 pub mod events;
+pub mod files;
 pub mod handle;
 mod jvm_int;
 pub mod rebuild;
