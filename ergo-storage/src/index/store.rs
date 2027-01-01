@@ -128,16 +128,19 @@ fn recover_file(dir: &Path, d: Descriptor) -> Result<Header> {
     let file = File::open(&path)?;
     match d.seal.verify(&file) {
         Ok(()) => Ok(Reader::from_file(file, d)?.header()),
-        Err(e) if damage(&e) => {
+        Err(original) => {
             let temp = dir.join(REPAIR);
             discard(&temp)?;
-            d.seal.repair_to(&file, &temp)?;
+            // A sector can fail to read even when parity is sound. If
+            // recovery fails, keep the original device error visible.
+            if let Err(repair) = d.seal.repair_to(&file, &temp) {
+                return Err(if damage(&original) { repair } else { original });
+            }
             drop(file);
             fs::rename(&temp, &path)?;
             fs::sync_dir(dir)?;
             Ok(Reader::open(dir, d)?.header())
         }
-        Err(e) => Err(e),
     }
 }
 

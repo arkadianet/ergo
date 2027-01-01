@@ -58,7 +58,9 @@ most 16,384 data pages including its prefix. An index file has at most
 
 Repair writes a fresh file. One missing or damaged page per parity lane
 can be reconstructed if the other pages and that lane's parity are
-usable. A damaged table or parity can be recomputed from intact data.
+usable. After a failed bulk read, retry in 4,096-byte pages and mark
+unreadable data as missing. A damaged table or parity can be recomputed
+from intact data.
 **Require the exact expected file hash before replacing anything.**
 If that fails, retain the source and obtain verified replacements or
 report unavailable data. Never infer an absent block from a read error.
