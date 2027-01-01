@@ -211,3 +211,159 @@ fn previous_bytes_obey_current_removals_and_an_older_snapshot_survives() -> Resu
     );
     Ok(())
 }
+
+fn live(path: &Path) -> Result<(Arc<Database>, Arc<BlockFiles>, Converter)> {
+    let db = Arc::new(Database::open(path)?);
+    let files = BlockFiles::attach(&db, path)?;
+    let converter = Converter::open(db.clone(), path)?.unwrap();
+    Ok((db, files, converter))
+}
+
+fn advance(converter: &mut Converter) -> Result<Progress> {
+    for _ in 0..64 {
+        let latest = converter.step()?;
+        if matches!(latest.stage, Stage::WaitingForReaders | Stage::Finished) {
+            return Ok(latest);
+        }
+    }
+    panic!("conversion failed to finish")
+}
+
+#[test]
+fn previous_database_outlives_pinned_readers_and_directory_sync_is_retried() -> Result<()> {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("state.redb");
+    seed(&path)?;
+    split(&path, |_| Ok(()))?;
+    let (db, files, mut converter) = live(&path)?;
+    let pin = files.pin();
+    let read = db.begin_read()?;
+    let old = pending(&read)?.unwrap().previous(&path);
+    let tx = crate::begin_write_qr(&db)?;
+    sections::remove(&tx, Some(&files), &[PROOF])?;
+    tx.commit()?;
+    let report = advance(&mut converter)?;
+    assert_eq!((report.scanned, report.written, report.skipped), (3, 2, 1));
+    assert_eq!(converter.step()?.stage, Stage::WaitingForReaders);
+    assert!(old.is_file());
+    assert_eq!(
+        sections::read_with(&read, Some(&files), &PROOF)?.unwrap(),
+        b"proof"
+    );
+    let later = files.pin();
+    let new = db.begin_read()?;
+    assert_eq!(files.read(&new, &PROOF)?, Lookup::Deleted);
+    assert!(
+        matches!(files.read(&new,&EXTRA)?,Lookup::Stored(Section{kind:0,height:0,..},bytes) if bytes==b"unattached")
+    );
+    drop((read, pin));
+    let watch = Watch::start(temp.path());
+    watch.fail(Fault::SyncDir("", 0));
+    assert!(converter.step().is_err());
+    assert_eq!(watch.faults_left(), 0);
+    assert!(!old.exists());
+    drop((watch, new, later, converter, files, db));
+    let (db, files, mut converter) = live(&path)?;
+    assert_eq!(converter.step()?.stage, Stage::Finished);
+    assert!(Converter::open(db.clone(), &path)?.is_none());
+    let tx = db.begin_read()?;
+    assert_eq!(
+        sections::read_with(&tx, Some(&files), &OLD)?.unwrap(),
+        b"historical"
+    );
+    assert!(sections::read_with(&tx, Some(&files), &PROOF)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn failed_frame_sync_never_advances_the_cursor_or_loses_the_source() -> Result<()> {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("state.redb");
+    seed(&path)?;
+    split(&path, |_| Ok(()))?;
+    let (db, files, mut converter) = live(&path)?;
+    let watch = Watch::start(temp.path());
+    watch.fail(Fault::Sync(".blk", 0));
+    assert!(converter.step().is_err());
+    assert_eq!(watch.faults_left(), 0);
+    assert_eq!(converter.progress().scanned, 0);
+    drop((watch, converter, files, db));
+    let (db, files, mut converter) = live(&path)?;
+    assert_eq!(converter.progress().scanned, 0);
+    assert_eq!(
+        sections::read_with(&db.begin_read()?, Some(&files), &EXTRA)?.unwrap(),
+        b"unattached"
+    );
+    let report = advance(&mut converter)?;
+    assert_eq!(report.written, 3);
+    assert_eq!(converter.step()?.stage, Stage::Finished);
+    Ok(())
+}
+
+fn applied_original(path: &Path) -> Result<(Id, Id)> {
+    {
+        let mut state = crate::store::StateStore::open(path)?;
+        state.initialize_genesis(&[([1; 32], vec![1; 40])])?;
+    }
+    seed(path)?;
+    let state = crate::store::StateStore::open(path)?;
+    let db = state.db_arc();
+    let add = |height: u32, bytes: &[u8]| -> Result<Id> {
+        let head = crate::maintenance::test_set_tip(&db, height);
+        let id = ergo_ser::modifier_id::compute_section_id(102, &head, &[2; 32]);
+        let tx = crate::begin_write_qr(&db)?;
+        tx.open_table(SECTION_HEIGHT_INDEX)?
+            .insert(id.as_slice(), height)?;
+        sections::publish(
+            &tx,
+            None,
+            [Input {
+                id,
+                kind: 102,
+                height,
+                bytes,
+            }],
+            true,
+            true,
+        )?;
+        tx.commit()?;
+        Ok(id)
+    };
+    Ok((add(1, b"beginning")?, add(1_701, &vec![19; 120_000])?))
+}
+
+#[test]
+fn recent_first_then_history_then_every_remaining_id_after_restart() -> Result<()> {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("state.redb");
+    let (first, last) = applied_original(&path)?;
+    split(&path, |_| Ok(()))?;
+    let (db, files, mut converter) = live(&path)?;
+    assert_eq!(converter.step()?.heights, 512);
+    assert_eq!(converter.step()?.heights, 1_000);
+    let read = db.begin_read()?;
+    assert_eq!(files.read(&read, &first)?, Lookup::Legacy);
+    assert!(matches!(files.read(&read,&last)?,Lookup::Stored(_,bytes) if bytes==vec![19;120_000]));
+    drop((read, converter, files, db));
+    let (db, files, mut converter) = live(&path)?;
+    assert_eq!(converter.progress().heights, 1_000);
+    assert_eq!(converter.step()?.heights, 1_512);
+    let tx = crate::begin_write_qr(&db)?;
+    files.rollback(&tx, 1)?;
+    tx.commit()?;
+    let report = advance(&mut converter)?;
+    assert_eq!(
+        (report.written, report.scanned, report.total_sections),
+        (5, 5, 5)
+    );
+    assert_eq!(converter.step()?.stage, Stage::Finished);
+    let read = db.begin_read()?;
+    assert!(matches!(files.read(&read,&first)?,Lookup::Stored(_,bytes) if bytes==b"beginning"));
+    assert!(matches!(files.read(&read,&last)?,Lookup::Stored(_,bytes) if bytes==vec![19;120_000]));
+    assert!(matches!(
+        catalog::by_id(&read, &last)?,
+        Some(ById::Present { .. })
+    ));
+    crate::maintenance::inspect_block_files(&path, &read, || Ok(()))?;
+    Ok(())
+}

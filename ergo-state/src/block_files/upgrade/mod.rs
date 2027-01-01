@@ -4,7 +4,11 @@ use super::*;
 use crate::store::sections::BLOCK_SECTIONS;
 use redb::{ReadTransaction, ReadableTableMetadata, TableDefinition};
 
+mod convert;
 mod copy;
+mod receipts;
+mod rows;
+pub use convert::{Converter, Progress, Stage};
 mod swap;
 pub(crate) use swap::require_settled;
 pub use swap::{recover, split, Phase};
