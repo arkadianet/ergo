@@ -11,6 +11,7 @@ pub(super) struct Pins {
     active: BTreeMap<u64, usize>,
     retired: VecDeque<(u64, u64, Stream)>,
     last: Option<Instant>,
+    source: Option<u64>,
 }
 
 pub(crate) struct Pin {
@@ -41,6 +42,41 @@ impl BlockFiles {
             pins: self.pins.clone(),
             generation,
         }
+    }
+
+    /// Advance only after the final converted rows are durable. An old
+    /// reader can still need the previous database for its first lookup.
+    pub(super) fn retire_source(&self) -> Result<()> {
+        let mut pins = self.pins.lock().unwrap_or_else(|e| e.into_inner());
+        if pins.source.is_none() {
+            let generation = pins.current;
+            pins.current = generation
+                .checked_add(1)
+                .ok_or_else(|| bad("generation exhausted"))?;
+            pins.source = Some(generation);
+        }
+        Ok(())
+    }
+
+    pub(super) fn release_source(&self) -> Result<bool> {
+        self.retire_source()?;
+        let pins = self.pins.lock().unwrap_or_else(|e| e.into_inner());
+        let retired = pins.source.expect("registered source");
+        if pins
+            .active
+            .first_key_value()
+            .is_some_and(|(&g, _)| g <= retired)
+        {
+            return Ok(false);
+        }
+        drop(pins);
+        let old = self
+            .source
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(old);
+        Ok(true)
     }
 
     pub(crate) fn collect_due(&self, db: &Database, now: Instant) -> Result<usize> {
