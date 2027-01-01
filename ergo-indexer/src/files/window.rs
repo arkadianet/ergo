@@ -106,10 +106,14 @@ impl Window {
         let batch = self.layers.iter().map(Arc::as_ref).chain([extra]);
         let spill = Spill::append(self.spill.as_deref(), self.dir.as_deref(), self.base, batch)?;
         self.spill = Some(spill);
+        self.clear_resident();
+        Ok(())
+    }
+
+    fn clear_resident(&mut self) {
         self.layers.clear();
         self.newest.clear();
         self.bytes = 0;
-        Ok(())
     }
 
     /// Even a single block larger than the layer budget can advance.
@@ -165,12 +169,18 @@ impl Window {
         if let Some(spill) = &self.spill {
             self.spill = spill.keep(tip, u32::MAX)?;
         }
-        while self
-            .layers
-            .front()
-            .is_some_and(|b| b.tip.anchor.height <= tip.anchor.height)
-        {
-            self.remove_front();
+        if self.layers.back().is_some_and(|b| b.tip == tip) {
+            // No newer layers survive. Drop the whole overlay without
+            // walking the same keys twice or remeasuring each layer.
+            self.clear_resident();
+        } else {
+            while self
+                .layers
+                .front()
+                .is_some_and(|b| b.tip.anchor.height <= tip.anchor.height)
+            {
+                self.remove_front();
+            }
         }
         self.base = tip;
         Ok(())

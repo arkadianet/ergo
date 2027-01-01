@@ -177,6 +177,12 @@ fn the_wrong_branch_root_or_missing_live_rows_never_publish() {
     assert_eq!(*window.layers(), old);
     window.sealed(tip).unwrap();
     assert_eq!(window.memory(), 0);
+    assert!(window.layers().is_empty());
+    // The pinned layer must stay readable, but no key in the window
+    // can still point to it after the complete seal.
+    for key in old[0].live.keys() {
+        assert_eq!(window.read(&Empty, key).unwrap(), None);
+    }
     assert!(window.rollback(Tip::default().anchor).is_err());
     assert_eq!(old[0].block.head, tip.anchor.head);
 }
