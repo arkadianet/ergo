@@ -140,10 +140,9 @@ pub(super) struct TomlLoggingFile {
 
 /// `[indexer]` TOML section: opt-in extra-index parity.
 ///
-/// Disabled by default. When `enabled = true`, the indexer crate opens
-/// its own redb file (`db_filename`) under the data dir, the polling
-/// task spawns alongside the action loop, and the `/blockchain/*`
-/// router mounts. When `enabled = false` (default) the
+/// When enabled, the worker uses the configured `db_filename` with
+/// `.files` appended and follows the applied chain. The node mounts
+/// the `/blockchain/*` router. When `enabled = false` (default) the
 /// `/blockchain/*` paths return 404 — a deliberate divergence from
 /// Scala's "always-mount, return 503" behavior.
 ///
@@ -168,6 +167,8 @@ pub(super) struct TomlApi {
     pub(super) peer_details: crate::peer_details::PeerLookupConfig,
     /// Bind address for the HTTP API. Default `127.0.0.1:9099`.
     pub(super) bind: Option<String>,
+    /// Public REST address advertised to peers. Never inferred from the bind.
+    pub(super) public_url: Option<String>,
     /// Disable the API server entirely.
     pub(super) disabled: Option<bool>,
     /// Permit binding a non-loopback address. Default false. Setting

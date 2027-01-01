@@ -256,13 +256,19 @@ def shape(path: str) -> str:
     return re.sub(r"\{[^}]*\}|:[A-Za-z_]+", "{}", path.rstrip("/"))
 
 
-def removed_addresses(root: Path) -> set[str]:
-    """`/api/v1` addresses of the migration table that no route answers now."""
-    table = (root / "docs/native-api.md").read_text(encoding="utf-8")
-    table = table.split("## Addresses that changed in 0.19.0", 1)[-1]
+def live_addresses(root: Path) -> set[str]:
     spec = (root / "ergo-api/tests/fixtures/openapi_native.yaml").read_text(encoding="utf-8")
     live = {shape(p) for p in re.findall(r"^  (/\S+):$", spec, re.MULTILINE)}
     live |= {shape(p) for p in re.findall(r'"(/api/v1/[^"]+)"', (root / "ergo-api/src/auth/scopes.rs").read_text(encoding="utf-8"))}
+    return live
+
+
+def removed_addresses(root: Path, live: set[str] | None = None) -> set[str]:
+    """`/api/v1` addresses of the migration table that no route answers now."""
+    table = (root / "docs/native-api.md").read_text(encoding="utf-8")
+    table = table.split("## Addresses that changed in 0.19.0", 1)[-1]
+    if live is None:
+        live = live_addresses(root)
     return {shape("/api/v1" + old) for old in REMOVED_ROW.findall(table)} - live
 
 
@@ -270,7 +276,15 @@ def check_removed_addresses(root: Path, files: list[str]) -> list[Problem]:
     """Name no removed address outside the migration table and the changelog."""
     if not all((root / name).is_file() for name in ("docs/native-api.md", "ergo-api/tests/fixtures/openapi_native.yaml", "ergo-api/src/auth/scopes.rs")):
         return []  # not this repository (a test fixture)
-    removed = removed_addresses(root)
+    live = live_addresses(root)
+    removed = removed_addresses(root, live)
+    # Each parameter stands for exactly one nonempty segment. A literal
+    # route such as /current/ can take precedence over an old parameter.
+    templates = [
+        re.compile("/".join("[^/]+" if part == "{}" else re.escape(part)
+                            for part in path.split("/")))
+        for path in removed if "{}" in path
+    ]
     problems = []
     for name in files:
         if name in REMOVED_ALLOWED or not name.endswith((".md", ".json", ".yml", ".yaml", ".conf", ".toml", ".html", ".js", ".mjs")):
@@ -279,7 +293,8 @@ def check_removed_addresses(root: Path, files: list[str]) -> list[Problem]:
             continue
         for number, line in enumerate((root / name).read_text(encoding="utf-8", errors="replace").splitlines(), 1):
             for token in PATH_TOKEN.findall(line):
-                if shape(token) in removed:
+                route = shape(token)
+                if route in removed or (route not in live and any(pattern.fullmatch(route) for pattern in templates)):
                     problems.append(Problem(name, number, f"{token} (removed in 0.19.0; see docs/native-api.md)"))
     return problems
 

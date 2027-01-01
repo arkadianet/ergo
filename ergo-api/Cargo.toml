@@ -65,7 +65,7 @@ tokio-tungstenite = { workspace = true }
 tokio             = { workspace = true, features = ["rt", "macros", "net", "sync", "rt-multi-thread", "test-util"] }
 # Tests need IndexerHandle to fixture the trait surface — kept dev-only
 # so the production build of ergo-api never pulls in redb or ergo-state.
-ergo-indexer    = { workspace = true }
+ergo-indexer    = { workspace = true, features = ["table-index-tests"] }
 # Differential parity tests need scratch DBs to backfill mainnet block
 # bytes through the indexer apply path before replaying captured Scala
 # responses through the router.

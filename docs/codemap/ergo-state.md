@@ -50,7 +50,7 @@ migration before the handoff, offline UTXO discovery).
   `tree.rs` (`AvlTree`), `arena.rs` (`NodeArena` trait + memory/cached-disk
   arenas), `digest.rs` (leaf/internal label + root-digest math),
   `changelog.rs` (`ChangeLog` before-image undo), `proof.rs` (a block's AD
-  proof from the walk that applies it), `serialization.rs` (node byte codec), `hydrate.rs` (rebuild tree from `AVL_NODES`), `snapshot_codec/`
+  proof from the walk that applies it), `serialization.rs` (node byte codec), `hydrate.rs` (rebuild tree from the stored nodes), `snapshot_codec/`
   (Scala-byte-exact `ProverNodeSerializer` codec for Mode 2 snapshot chunks).
 - `src/backend.rs` — `StateBackend`/`ChainStateRead`/`HeaderSectionStore`/
   `BlockApply` traits + `StateBackendKind` enum dispatch.
@@ -58,8 +58,12 @@ migration before the handoff, offline UTXO discovery).
   `HeaderAvailability`, `HeightLookup`: serialization-focused chain-index types.
 - `src/reader.rs` — `ChainStoreReader`: lock-free `Clone` read handle (own redb
   read txn per call) used by the API layer and indexer.
+- `src/tree_files/` — the nodes of the state tree in their own files: journal
+  (`journal.rs`), checkpoint (`base.rs`), views of one block (`reader.rs`),
+  conversion of the old `avl_nodes` table (`convert.rs`); see
+  [state tree files](../state-tree-files.md).
 - `src/persist.rs` — background persist pipeline (`PersistPipeline`,
-  `PersistResult`, `PersistProgress`) batching AVL writes into one redb commit
+  `PersistResult`, `PersistProgress`) batching AVL writes into one journal record and redb commit
   off the action loop, with a shared first-failure latch and commit barrier.
   Readers see a block before its durable commit; a store in another file waits
   for that with `FlushGate`.
@@ -68,8 +72,11 @@ migration before the handoff, offline UTXO discovery).
 - `src/active_params.rs` — `voted_params` redb table read/write helpers
   (`VOTED_PARAMS`); the `ActiveProtocolParameters` type itself lives in
   `ergo-validation`.
-- `src/header_store.rs` — `HeaderSectionTables`: the header/section tables +
-  buffered-write overlay shared by both backends.
+- `src/header_store.rs` — `HeaderSectionTables` manages the header tables
+  and buffers pending header writes for both backends.
+- `src/store/sections.rs` — reads and writes block sections and modifier
+  tags in the caller’s transaction. Height eviction keeps the height
+  tombstone so a late delivery still passes through the prune check.
 - `src/digest_store/mod.rs` — `DigestStateStore`: Mode 5 persistence sibling to
   `StateStore` (digest + chain-state history ledgers, no arena).
 - `src/digest_apply.rs` — `DigestProofVerifier`, `DigestApplyError`,

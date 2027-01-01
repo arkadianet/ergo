@@ -362,7 +362,38 @@ pub enum StateBackendKind {
     Digest(crate::digest_store::DigestStateStore),
 }
 
+/// A section verified against the header of a local submission.
+pub type SectionRef<'a> = (&'a [u8; 32], &'a [u8], u8);
+
 impl StateBackendKind {
+    fn block_files(&self) -> &crate::block_files::BlockFiles {
+        match self {
+            Self::Utxo(s) => &s.block_files,
+            Self::Digest(d) => &d.block_files,
+        }
+    }
+
+    /// Recheck the failed read, try parity, or return a bounded list
+    /// of missing sections to recover a still-referenced active frame.
+    pub fn repair_block_files(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Result<Vec<(u8, [u8; 32])>, StateError> {
+        self.block_files().repair_tick(&self.db_arc(), now)
+    }
+
+    /// Offer an admitted reply to an outstanding repair. The inbox
+    /// cannot add a reference or expose data below the pruning floor.
+    pub fn accept_block_repair(&self, kind: u8, id: [u8; 32], bytes: &[u8]) -> bool {
+        self.block_files().repair_delivery(kind, id, bytes)
+    }
+
+    /// Retire block files whose last reference has been removed. This
+    /// also runs during catch-up, when the optional expiry scans are off.
+    pub fn collect_block_files(&mut self, now: std::time::Instant) -> Result<usize, StateError> {
+        self.block_files().collect_due(&self.db_arc(), now)
+    }
+
     pub fn database_path(&self) -> &Path {
         match self {
             Self::Utxo(store) => store.database_path(),
@@ -388,6 +419,48 @@ impl StateBackendKind {
         }
     }
 
+    /// Publish a verified local header and its sections atomically. New
+    /// best-header pointers become visible only after the durable commit.
+    pub fn store_submitted_block(
+        &mut self,
+        header_id: &[u8; 32],
+        header_bytes: &[u8],
+        meta: &HeaderMeta,
+        new_best: Option<(u32, Vec<u8>)>,
+        sections: &[SectionRef<'_>],
+    ) -> Result<(), StateError> {
+        match self {
+            Self::Utxo(s) => {
+                s.store_submitted_block(header_id, header_bytes, meta, new_best, sections)
+            }
+            Self::Digest(d) => {
+                d.store_submitted_block(header_id, header_bytes, meta, new_best, sections)
+            }
+        }
+    }
+
+    /// Accept a verified network delivery. The caller must release each
+    /// returned section from both delivery tracking and block assembly.
+    pub fn receive_block_section(
+        &self,
+        id: [u8; 32],
+        bytes: Vec<u8>,
+        kind: u8,
+    ) -> Result<Vec<(u8, [u8; 32])>, StateError> {
+        match self {
+            Self::Utxo(s) => s.receive_block_section(id, bytes, kind),
+            Self::Digest(d) => d.receive_block_section(id, bytes, kind),
+        }
+    }
+
+    /// Keep an assembled losing candidate available for a later rollback.
+    pub fn preserve_side_block(&self, header: &[u8; 32]) -> Result<(), StateError> {
+        match self {
+            Self::Utxo(s) => s.preserve_side_block(header),
+            Self::Digest(d) => d.preserve_side_block(header),
+        }
+    }
+
     /// Remove one stored block section so it can be downloaded again.
     /// Returns whether a section was stored.
     pub fn delete_block_section(&self, id: &[u8; 32]) -> Result<bool, StateError> {
@@ -397,7 +470,7 @@ impl StateBackendKind {
         }
     }
 
-    /// Read independently committed section tables without consuming apply's
+    /// Serve queued or committed sections without consuming apply's
     /// persist-result channel. Availability is not a durability claim.
     pub fn read_section_for_serving(
         &self,
@@ -465,9 +538,8 @@ impl StateBackendKind {
     /// write. That finds a failure nobody reported, for a few microseconds of
     /// work; meant to be asked about once a second.
     pub fn probe_storage(&self) -> Option<String> {
-        self.storage_failure().or_else(|| {
-            crate::redb_util::write_refusal(&self.db_arc()).map(|error| error.to_string())
-        })
+        self.storage_failure()
+            .or_else(|| crate::redb_util::write_refusal(&self.db_arc()))
     }
 
     /// The 33-byte authenticated state-root digest at the node's CURRENT tip,

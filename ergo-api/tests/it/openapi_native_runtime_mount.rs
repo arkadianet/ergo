@@ -460,7 +460,7 @@ fn security() -> Arc<ApiSecurity> {
     Arc::new(ApiSecurity::new(hash).expect("valid 64-char hex hash"))
 }
 
-fn ctx(submit: Option<Arc<dyn NodeSubmit>>) -> ServerCtx {
+pub(crate) fn ctx(submit: Option<Arc<dyn NodeSubmit>>) -> ServerCtx {
     ServerCtx {
         read: read(),
         compat: None,
@@ -1405,19 +1405,18 @@ async fn authenticated_route_scope_inventory() {
             response.status(),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
         ) {
-            let scope = ergo_api::auth::required_scope(&op.method.to_uppercase(), &op.path)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "unclassified authenticated operation: {} {}",
-                        op.method, op.path
-                    )
-                });
-            rows.push(format!(
-                "{} {} {}",
-                op.method.to_uppercase(),
-                op.path,
-                format!("{scope:?}").to_lowercase()
-            ));
+            let method = op.method.to_uppercase();
+            let scope = if method == "GET" && op.path == "/api/v1/node/credentials/self" {
+                None
+            } else {
+                Some(
+                    ergo_api::auth::required_scope(&method, &op.path).unwrap_or_else(|| {
+                        panic!("unclassified authenticated operation: {method} {}", op.path)
+                    }),
+                )
+            };
+            let name = scope.map_or_else(|| "any".to_string(), |s| format!("{s:?}").to_lowercase());
+            rows.push(format!("{method} {} {name}", op.path));
             for key in keys {
                 let response = scoped_app
                     .clone()
@@ -1442,7 +1441,8 @@ async fn authenticated_route_scope_inventory() {
                     || body["error"]["reason"] == "unauthorized";
                 assert_eq!(
                     denied,
-                    key != scope && key != ergo_api::auth::CredentialScope::Admin,
+                    scope
+                        .is_some_and(|s| key != s && key != ergo_api::auth::CredentialScope::Admin),
                     "scope mismatch: {} {} with {key:?}: {}",
                     op.method,
                     op.path,

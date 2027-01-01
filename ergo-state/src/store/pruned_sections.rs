@@ -67,7 +67,14 @@ impl StateStore {
                 let saved = section_removal::saved_position(&read_txn, PRUNED_BELOW_KEY)?;
                 self.pruned_removal.saved = saved;
                 if saved == 1 {
-                    let first = section_removal::find(&read_txn, 1..2, &ALL_TYPES, limits, now)?;
+                    let first = section_removal::find(
+                        &self.block_files,
+                        &read_txn,
+                        1..2,
+                        &ALL_TYPES,
+                        limits,
+                        now,
+                    )?;
                     if first.is_some_and(|first| !first.ids.is_empty()) {
                         self.pruned_removal.keeps_history = floor > 1;
                         return Ok(0);
@@ -80,7 +87,14 @@ impl StateStore {
         if start >= floor {
             return Ok(0);
         }
-        let Some(found) = section_removal::find(&read_txn, start..floor, &ALL_TYPES, limits, now)?
+        let Some(found) = section_removal::find(
+            &self.block_files,
+            &read_txn,
+            start..floor,
+            &ALL_TYPES,
+            limits,
+            now,
+        )?
         else {
             return Ok(0);
         };
@@ -88,7 +102,13 @@ impl StateStore {
         if !found.ids.is_empty()
             || found.next.abs_diff(self.pruned_removal.saved) >= SAVE_POSITION_EVERY
         {
-            section_removal::remove(&self.db, &found.ids, PRUNED_BELOW_KEY, found.next)?;
+            section_removal::remove(
+                &self.db,
+                &found.ids,
+                PRUNED_BELOW_KEY,
+                start..found.next,
+                false,
+            )?;
             self.pruned_removal.saved = found.next;
         }
         self.pruned_removal.next = Some(found.next);

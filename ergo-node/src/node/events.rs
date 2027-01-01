@@ -661,8 +661,29 @@ fn inject_local_full_block(
         }
     }
 
+    // Include all available sections in the durable header commit.
+    let mut sections: Vec<(&[u8; 32], &[u8], u8)> = vec![
+        (
+            &expected.transactions_id,
+            bt_bytes.as_slice(),
+            ModifierTypeId::BlockTransactions.as_byte(),
+        ),
+        (
+            &expected.extension_id,
+            ext_bytes.as_slice(),
+            ModifierTypeId::Extension.as_byte(),
+        ),
+    ];
+    if let Some(ad) = &ad_proofs_bytes {
+        sections.push((
+            &expected.ad_proofs_id,
+            ad.as_slice(),
+            ModifierTypeId::ADProofs.as_byte(),
+        ));
+    }
+
     // ----- Header: PoW + chain linkage + persist -----
-    // `executor.process_local_header` is the same single-header
+    // `executor.process_local_block` is the same single-header
     // pipeline `Action::ValidateHeader` runs (pre_validate +
     // finalize + push_validated_header + drain_orphans), minus the
     // `coordinator.on_header_validated` hop that would emit
@@ -678,10 +699,11 @@ fn inject_local_full_block(
     // Incoming parse/validation failures are submitter rejections. Stored
     // parent integrity and local arithmetic/caller-contract failures are
     // separately typed and reported as internal errors.
-    match state.executor.process_local_header(
+    match state.executor.process_local_block(
         &mut state.store,
         &mut state.coordinator,
         &header_bytes,
+        &sections,
         now,
     ) {
         Ok((_processed, drain_actions)) => {
@@ -696,12 +718,30 @@ fn inject_local_full_block(
             flush_actions(state, drain_actions);
         }
         Err(HeaderProcessError::AlreadyKnown { .. }) => {
-            // Idempotent re-submission. Fall through to persist
-            // sections + AssembleBlock — the previous submission may
-            // have stored the header without finishing the apply
-            // (operator restart between phases, transient storage
-            // hiccup on a section write). All downstream calls are
-            // store-write-idempotent.
+            // A peer may already have supplied the header without a body.
+            // Retrying a local submission must still persist its sections.
+            if let Err(e) = state
+                .store
+                .store_block_sections_durable(&header_id_bytes, &sections)
+            {
+                let chain = state.store.chain_state_meta();
+                ergo_state::storage_observability::report_storage_failure(
+                    &ergo_state::storage_observability::StorageFailureContext {
+                        subsystem: "mining",
+                        component: "mined_block_persistence",
+                        database_path: Some(state.store.database_path()),
+                        operation: "mined_block_store_section",
+                        best_full_block_height: Some(chain.best_full_block_height),
+                        best_header_height: Some(chain.best_header_height),
+                        attempted_height: None,
+                    },
+                    &e,
+                );
+                return Err(SubmitError {
+                    reason: "internal_error".to_string(),
+                    detail: Some(format!("store_block_sections_durable: {e}")),
+                });
+            }
         }
         Err(e) => {
             if e.is_local_failure() {
@@ -728,53 +768,6 @@ fn inject_local_full_block(
                 detail: Some(format!("header rejected by validator: {e}")),
             });
         }
-    }
-
-    // ----- Sections: persist directly under canonical section ids -----
-    // One durable transaction for all of them, before apply: the submitter
-    // may hold the only other copy, and the header is already durable, so a
-    // node killed after a non-durable write would restart with that header,
-    // possibly as its best header, and no body for it.
-    let mut sections: Vec<(&[u8; 32], &[u8], u8)> = vec![
-        (
-            &expected.transactions_id,
-            bt_bytes.as_slice(),
-            ModifierTypeId::BlockTransactions.as_byte(),
-        ),
-        (
-            &expected.extension_id,
-            ext_bytes.as_slice(),
-            ModifierTypeId::Extension.as_byte(),
-        ),
-    ];
-    if let Some(ad) = &ad_proofs_bytes {
-        sections.push((
-            &expected.ad_proofs_id,
-            ad.as_slice(),
-            ModifierTypeId::ADProofs.as_byte(),
-        ));
-    }
-    if let Err(e) = state
-        .store
-        .store_block_sections_durable(&header_id_bytes, &sections)
-    {
-        let chain = state.store.chain_state_meta();
-        ergo_state::storage_observability::report_storage_failure(
-            &ergo_state::storage_observability::StorageFailureContext {
-                subsystem: "mining",
-                component: "mined_block_persistence",
-                database_path: Some(state.store.database_path()),
-                operation: "mined_block_store_section",
-                best_full_block_height: Some(chain.best_full_block_height),
-                best_header_height: Some(chain.best_header_height),
-                attempted_height: None,
-            },
-            &e,
-        );
-        return Err(SubmitError {
-            reason: "internal_error".to_string(),
-            detail: Some(format!("store_block_sections_durable: {e}")),
-        });
     }
 
     // ----- Apply: AssembleBlock kicks process_block if next in line -----

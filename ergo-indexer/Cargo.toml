@@ -1,6 +1,6 @@
 [package]
 name        = "ergo-indexer"
-description = "Opt-in extra-index parity for the Ergo Rust node: address / template / token / global-index segment apply, balance bookkeeping, polling task that follows the chain tip, and the redb-backed store. Read-side trait + DTOs live in ergo-indexer-types; this crate is the writer half."
+description = "Optional index of applied blocks, with file-backed queries and a reversible tail."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,21 +8,30 @@ license.workspace = true
 repository.workspace = true
 publish    = false
 
+[features]
+# The former table writer is a reference implementation for tests only.
+table-index-tests = ["dep:thiserror"]
+
 [dependencies]
 ergo-primitives    = { workspace = true }
 ergo-ser           = { workspace = true }
+ergo-storage       = { workspace = true }
+ergo-crypto        = { workspace = true }
 ergo-state         = { workspace = true }
 ergo-indexer-types = { workspace = true }
 hex                = { workspace = true }
 redb               = { workspace = true, features = ["logging", "cache_metrics"] }
 serde              = { workspace = true, features = ["derive"] }
-thiserror          = { workspace = true }
+thiserror          = { workspace = true, optional = true }
 tracing            = { workspace = true }
+tempfile           = { workspace = true }
 
 [dev-dependencies]
+# Integration tests compile the library as a normal dependency.
+ergo-indexer = { workspace = true, features = ["table-index-tests"] }
+ergo-storage = { workspace = true, features = ["power-cuts"] }
 tokio      = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 serde_json = { workspace = true }
-tempfile   = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["fmt"] }
 
 [[test]]

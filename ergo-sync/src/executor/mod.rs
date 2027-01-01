@@ -189,6 +189,8 @@ pub struct SyncExecutor {
     /// Last header reported as blocked on difficulty context, so retries of
     /// the same header do not repeat the warning.
     last_context_blocked: Option<[u8; 32]>,
+    last_repair: Option<Instant>,
+    next_repair_peer: usize,
     /// Total entries across all `orphan_headers` values — kept in
     /// sync on insert/remove so `cap_orphan_buffer` and the
     /// `mem_csv` reporter don't have to recount on every read.
@@ -264,6 +266,7 @@ pub struct SyncExecutor {
     /// Rollback is not an apply. Runtime callers drain after each batch.
     /// Non-draining embedders retain only the newest 4096 ids (oldest dropped).
     applied_blocks: VecDeque<[u8; 32]>,
+    index_feed: Option<Box<dyn Fn(block_proc::AppliedBlock) + Send + Sync>>,
     /// Set while the applied tip waits for the best-header chain.
     branch_wait: Option<other_branch::BranchWait>,
     /// When to stop applying blocks for now, so the caller can do its other
@@ -291,6 +294,8 @@ impl SyncExecutor {
             orphan_headers: HashMap::new(),
             context_retry_parents: HashMap::new(),
             last_context_blocked: None,
+            last_repair: None,
+            next_repair_peer: 0,
             orphan_headers_len: 0,
             header_index: BTreeMap::new(),
             recovery_done: false,
@@ -308,6 +313,7 @@ impl SyncExecutor {
             deep_fork_wedge_last_warn: None,
             orphan_root_walk_last: None,
             applied_blocks: VecDeque::new(),
+            index_feed: None,
             branch_wait: None,
             apply_until: None,
             apply_paused: false,
@@ -326,6 +332,15 @@ impl SyncExecutor {
     /// Whether applying stopped for the time given and should go on.
     pub fn apply_paused(&self) -> bool {
         self.apply_paused
+    }
+
+    /// Hand through bytes already used for validation. The receiver must
+    /// never wait for indexing or I/O on the sync thread.
+    pub fn set_index_feed(
+        &mut self,
+        feed: impl Fn(block_proc::AppliedBlock) + Send + Sync + 'static,
+    ) {
+        self.index_feed = Some(Box::new(feed));
     }
 
     /// Drain successful block applications after each execution/apply batch.
@@ -525,7 +540,13 @@ impl SyncExecutor {
                 modifier_id,
                 section_bytes,
                 section_type,
-            } => self.handle_persist_section(&modifier_id, &section_bytes, section_type, store),
+            } => self.handle_persist_section(
+                &modifier_id,
+                section_bytes,
+                section_type,
+                store,
+                coordinator,
+            ),
             Action::Penalize { .. } => {
                 // Pass through to the network loop as-is.
                 vec![action]

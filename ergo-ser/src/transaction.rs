@@ -154,7 +154,9 @@ fn write_transaction_tail(
 /// no place in the parsed `Transaction` / `UnsignedTransaction`.
 fn read_transaction_tail_after_inputs(
     r: &mut VlqReader,
+    trace: &mut impl FnMut(Part, std::ops::Range<usize>),
 ) -> Result<(Vec<DataInput>, Vec<ErgoBoxCandidate>), ReadError> {
+    let data_at = r.position();
     let di_count = r.get_u16()? as usize;
     let mut data_inputs = Vec::with_capacity(di_count);
     for _ in 0..di_count {
@@ -167,15 +169,20 @@ fn read_transaction_tail_after_inputs(
     // `remaining / 32` entries; cap the reservation there. Acceptance is
     // unchanged: the loop still reads `token_count` entries and returns
     // `UnexpectedEnd` if the payload is short.
+    trace(Part::Data, data_at..r.position());
     let token_count = r.get_u32_exact()? as usize;
+    let table_at = r.position();
     let mut token_table = Vec::with_capacity(token_count.min(r.remaining() / 32));
     for _ in 0..token_count {
         token_table.push(TokenId::from_bytes(r.get_array::<32>()?));
     }
+    trace(Part::Tokens, table_at..r.position());
     let output_count = r.get_u16()? as usize;
     let mut output_candidates = Vec::with_capacity(output_count);
     for _ in 0..output_count {
+        let at = r.position();
         output_candidates.push(read_ergo_box_candidate_indexed(r, &token_table)?);
+        trace(Part::Output, at..r.position());
     }
     Ok((data_inputs, output_candidates))
 }
@@ -259,6 +266,22 @@ pub const NEWEST_SCRIPT_VERSION: u8 = 3;
 
 /// Decode the wire form produced by [`write_transaction`].
 pub fn read_transaction(r: &mut VlqReader) -> Result<Transaction, ReadError> {
+    read_with_ranges(r, |_, _| {})
+}
+
+pub(crate) enum Part {
+    Input,
+    Data,
+    Tokens,
+    Output,
+}
+
+/// Capture original byte ranges inside the normal reader scope. The empty
+/// observer on the network path does not build a parallel representation.
+pub(crate) fn read_with_ranges(
+    r: &mut VlqReader,
+    mut trace: impl FnMut(Part, std::ops::Range<usize>),
+) -> Result<Transaction, ReadError> {
     // A transaction is always a top-level parse, so the nesting budget must
     // start unconsumed. The base is scoped state restored by the nested box
     // reader on both its paths; this catches a future path that sets it without
@@ -276,7 +299,7 @@ pub fn read_transaction(r: &mut VlqReader) -> Result<Transaction, ReadError> {
     // Likewise its constant store: a store a script kept unparsed left in an
     // earlier transaction is not on this one's reader.
     let saved_store = r.replace_constant_store(None);
-    let result = with_fresh_binding_store(r, read_transaction_parts);
+    let result = with_fresh_binding_store(r, |r| read_transaction_parts(r, &mut trace));
     r.replace_constant_store(saved_store);
     r.set_leaked_levels(saved_leaked);
     result
@@ -327,13 +350,18 @@ pub(crate) fn with_fresh_binding_store<T>(
     result
 }
 
-fn read_transaction_parts(r: &mut VlqReader) -> Result<Transaction, ReadError> {
+fn read_transaction_parts(
+    r: &mut VlqReader,
+    trace: &mut impl FnMut(Part, std::ops::Range<usize>),
+) -> Result<Transaction, ReadError> {
     let input_count = r.get_u16()? as usize;
     let mut inputs = Vec::with_capacity(input_count);
     for _ in 0..input_count {
+        let at = r.position();
         inputs.push(read_input(r)?);
+        trace(Part::Input, at..r.position());
     }
-    let (data_inputs, output_candidates) = read_transaction_tail_after_inputs(r)?;
+    let (data_inputs, output_candidates) = read_transaction_tail_after_inputs(r, trace)?;
     Ok(Transaction {
         inputs,
         data_inputs,
@@ -379,7 +407,7 @@ fn read_unsigned_transaction_parts(r: &mut VlqReader) -> Result<UnsignedTransact
     for _ in 0..input_count {
         inputs.push(read_unsigned_input(r)?);
     }
-    let (data_inputs, output_candidates) = read_transaction_tail_after_inputs(r)?;
+    let (data_inputs, output_candidates) = read_transaction_tail_after_inputs(r, &mut |_, _| {})?;
     Ok(UnsignedTransaction {
         inputs,
         data_inputs,

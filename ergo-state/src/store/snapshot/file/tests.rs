@@ -1,8 +1,11 @@
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::avl::snapshot_codec::{SnapshotServer, MAINNET_MANIFEST_DEPTH};
 use crate::avl::tree::AvlTree;
 use crate::store::meta::StateMeta;
 use crate::store::{node_to_bytes, StateStore, STATE_META};
+use crate::tree_files::{testing, BlockState};
 use redb::Durability;
 
 // ----- helpers -----
@@ -46,12 +49,19 @@ fn commit(
 ) {
     let mut write = crate::begin_write_qr(&store.db).unwrap();
     write.set_durability(durability).unwrap();
+    let mut nodes: BTreeMap<_, _> = testing::nodes(&store.db)
+        .into_iter()
+        .map(|(id, _)| (id, None))
+        .collect();
+    nodes.extend(tree.all_nodes().iter().map(|(id, n)| (*id, Some(bytes(n)))));
+    let block = BlockState {
+        height,
+        header_id: [0; 32],
+        root: *tree.root_digest().as_bytes(),
+    };
+    let changes = nodes.iter().map(|(id, node)| (*id, node.as_deref()));
+    let record = store.tree_files.append(block, &changes.collect()).unwrap();
     {
-        let mut nodes = write.open_table(AVL_NODES).unwrap();
-        nodes.retain(|_, _| false).unwrap();
-        for (id, node) in tree.all_nodes() {
-            nodes.insert(id, bytes(&node).as_slice()).unwrap();
-        }
         let meta = StateMeta {
             height,
             tree_height: tree.tree_height(),
@@ -61,7 +71,8 @@ fn commit(
         let mut metas = write.open_table(STATE_META).unwrap();
         metas.insert("root", meta.serialize().as_slice()).unwrap();
     }
-    write.commit().unwrap();
+    let durable = matches!(durability, Durability::Immediate);
+    record.commit(write, durable).unwrap();
 }
 
 fn store() -> (tempfile::TempDir, StateStore) {
@@ -188,16 +199,11 @@ fn a_snapshot_that_is_not_finished_leaves_no_file() {
     ));
     // A node is missing.
     let nodes = tree.all_nodes();
-    let write_txn = crate::begin_write_qr(&store.db).unwrap();
-    {
-        let mut table = write_txn.open_table(AVL_NODES).unwrap();
-        let (id, _) = nodes
-            .iter()
-            .find(|(_, node)| matches!(node, AvlNode::Leaf { .. }))
-            .unwrap();
-        table.remove(*id).unwrap();
-    }
-    write_txn.commit().unwrap();
+    let (id, _) = nodes
+        .iter()
+        .find(|(_, node)| matches!(node, AvlNode::Leaf { .. }))
+        .unwrap();
+    testing::change(&store.db, &[(*id, None)]);
     assert!(matches!(
         write(&mut go_on()),
         SnapshotFileError::State(StateError::DbCorruption { .. })

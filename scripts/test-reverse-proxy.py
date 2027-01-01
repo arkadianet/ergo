@@ -137,7 +137,7 @@ def check_example():
 
     for path in ("/metrics", "/mining/candidate", "/node/shutdown", "/wallet/status", "/scan/listAll",
                  "/peers/connect", "/api/v1/wallet/addresses", "/api/v1/webhooks", "/api/v1/node/config",
-                 "/api/v1/node/shutdown", "//metrics", "/x/../metrics", "/%6detrics"):
+                 "/api/v1/node/credentials/self", "/api/v1/node/shutdown", "//metrics", "/x/../metrics", "/%6detrics"):
         check(f"{path} is refused", request(path, "127.0.0.3")[0], 403)
     for path in ("/api/v1/node/host", "/api/v1/diagnostics", "/api/v1/diagnostics/reorgs", "/api/v1/wallet-sync/tip"):
         check(f"{path} is refused", request(path, "127.0.0.3")[0], 403)

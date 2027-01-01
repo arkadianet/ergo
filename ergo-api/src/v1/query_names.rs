@@ -62,8 +62,14 @@ impl QueryNames {
             &Method::HEAD => "get".to_owned(),
             method => method.as_str().to_ascii_lowercase(),
         };
-        let path = req.extensions().get::<MatchedPath>()?.as_str().to_owned();
-        let known = self.0.get(&(path, method))?;
+        let path = req.extensions().get::<MatchedPath>()?.as_str();
+        // The literal GET path also handles revocation of the id "self".
+        // That DELETE shares its documented parameters with every other id.
+        let path = match (req.method(), path) {
+            (&Method::DELETE, "/api/v1/node/credentials/self") => "/api/v1/node/credentials/{id}",
+            _ => path,
+        };
+        let known = self.0.get(&(path.to_owned(), method))?;
         let Query(sent) = Query::<Vec<(String, String)>>::try_from_uri(req.uri()).ok()?;
         let (name, _) = sent.into_iter().find(|(name, _)| !known.contains(name))?;
         Some((name, known))

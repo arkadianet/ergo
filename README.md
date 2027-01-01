@@ -124,14 +124,11 @@ secret. See [API authentication](docs/configuration.md#apisecurity).
   set `[peers] bind_addr` to accept inbound connections.
 - The API and dashboard bind to **127.0.0.1:9099** by default. Keep remote
   access behind an authenticated reverse proxy. See [API security](docs/configuration.md#security-notes-for-the-api).
-- The explorer index roughly doubles disk usage. For scale, one mainnet archival
-  node in December 2026 used about 45 GB for state and 50 GB for the index.
-- We recommend **4 GB of RAM**. With the indexer and mining on and default
-  settings, a full mainnet sync on x86_64 Linux took about 1.1 GB, briefly up to
-  1.5 GB. At the tip, a node with about 64 peers held about 340 MB after 15 hours.
-  No setting is needed: after a sync the node gives most of the memory back by
-  itself, and a restart frees the rest. See
-  [store caches](docs/configuration.md#store).
+- Allow extra disk space during the [storage upgrade](docs/storage-upgrade.md).
+  Old blocks remain available until the node has verified their replacements.
+  The optional explorer index rebuilds from the archive.
+- We recommend **4 GB of RAM**. See [store budgets](docs/configuration.md#store)
+  for tuning on machines with limited memory.
 
 ### Run as a service
 
@@ -141,6 +138,10 @@ Compose keeps data in a named volume and publishes the API on host loopback. Fol
 ### Upgrading
 
 Stop the old node cleanly and back up its data and config before upgrading.
+**0.20.0 changes the data directory.** Keep the old binary and backup for
+downgrades. Allow for downtime on `/blockchain/` during the index rebuild.
+Read the [storage upgrade guide](docs/storage-upgrade.md) before switching.
+
 **0.11 data upgrades automatically** when started with the new binary.
 Conversion needs extra free space, and the explorer index rebuilds in the background.
 Read the [0.11 upgrade guide](CHANGELOG.md#upgrading-from-011) and [operating instructions](docs/operating.md#upgrading-the-node) first.

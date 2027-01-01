@@ -199,14 +199,15 @@ the fast clean-database boot path.
 |---|---|---|---|
 | `cache_bytes` | usize | 16 MiB (`16777216`) | AVL arena clean-node LRU budget while the node syncs, in bytes. CLI flag `--cache-bytes` overrides this. Once the node is synced, the arena keeps at most 16 MiB of it, also when a larger value is set. Dirty/pinned nodes and redb's per-database caches are separate; this is not a process RSS limit. Raise it, with `state_redb_cache_bytes`, to sync faster (below). |
 | `state_redb_cache_bytes` | usize | 208 MiB, or 64 MiB for a node that starts at the tip | redb page-cache budget for `state.redb`, including digest mode. Independent of `cache_bytes`; zero disables this cache. |
-| `indexer_redb_cache_bytes` | usize | 256 MiB, or 64 MiB for a node that starts at the tip | redb page-cache budget for the optional indexer database. Used on creation, resume and schema rebuild. |
+| `indexer_redb_cache_bytes` | usize | 256 MiB, or 64 MiB for a node that starts at the tip | Memory budget for recent index layers. Extra layers use temporary files. The setting keeps its previous name for compatibility. |
 | `peers_redb_cache_bytes` | usize | 16 MiB | redb page-cache budget for `peers.redb`, including replacement after corruption. |
+| `auto_upgrade_legacy` | bool | `true` | Enables automatic conversion of legacy redb databases and permits reclaiming an eligible old index. Turning it off does not disable the 0.20 state and block format changes. |
+| `auto_upgrade_keep_stale_indexer` | bool | `false` | Preserve the previous table index on upgrade. A new file index still needs separate space. |
 
-A node starts at the tip when its last block is at most a day old and, for the
-indexer, the index at most 1,000 blocks behind. A value you set applies in both
-cases. Once a node that started with the larger caches has been at the tip for 10
-minutes, the indexer database is opened again with the smaller one. The cache for
-`state.redb` stays as it is until a restart.
+The node selects the smaller default budgets when its last block is at
+most one day old at startup. Explicit values apply in both cases. The
+state and index budgets stay in effect until restart. Startup logs report
+the index layer budget as `index_layer_bytes`.
 
 **To sync faster on a host with memory to spare, raise `cache_bytes` and
 `state_redb_cache_bytes`**, for example to 1 GiB (`1073741824`) each, and remove
@@ -221,19 +222,18 @@ cache. A UTXO node logs this
 suggestion at startup when its store is empty or more than 10,000 blocks behind
 its best header and neither cache is above its default.
 
-A larger indexer budget does not make indexing faster. Indexing 5,000 mainnet
-blocks from height 1,927,190 took no more time and CPU with 256 MiB than with
-1 GiB. It wrote 2.2 MB per block instead of 2.0 MB, and the node took 0.6 GB of
-memory instead of 1.7 GB.
+The index can make progress even with a zero layer budget. It keeps the
+reversible history on temporary storage when the layers do not fit in
+memory. The budget excludes the 32 MiB feed of recently applied block
+data, working buffers, private scratch storage and any pinned readers.
 
 A redb page takes about a quarter more memory than the budget counts for it. Up
-to half of a budget holds changed pages before a commit. A budget is neither a
-resident
-memory measurement nor a process-wide hard limit. Startup logs report the
+to half of a budget holds changed pages before a commit. The budgets cover only part of the
+memory the process uses. Startup logs report the
 requested budgets. `ERGO_MEM_CSV` samples append the effective per-database
 budgets, cumulative active eviction counters, and unpersisted pinned AVL bytes.
-An unavailable peer/indexer database reports zero budget; zero evictions can
-mean no pressure. Choose a new CSV path when upgrading its column schema.
+The legacy redb indexer columns now report zero. They do not measure
+index layers. Choose a new CSV path when upgrading the column schema.
 
 For a constrained comparison, an AVL/state/indexer/peer cache allocation of
 16/16/16/1 MiB is a starting experiment, not an optimal mainnet profile. Replay
@@ -272,6 +272,7 @@ beyond loopback.
 |---|---|---|---|
 | `bind` | string (socket addr) | `"127.0.0.1:9099"` | HTTP API bind address. Parsed at load; a malformed value is rejected. A non-loopback bind is rejected unless `public_bind = true`. |
 | `disabled` | bool | `false` | When `true`, the API server is not started. Both shipped templates use `false`. |
+| `public_url` | string | unset | Public HTTP or HTTPS address announced to peers and returned as `restApiUrl` in `GET /info`. |
 | `public_bind` | bool | `false` | Permits binding a non-loopback address. A non-loopback `bind` without `public_bind = true` is rejected at load. See the security note below. |
 | `local_reverse_proxy` | bool | `false` | Declares a reverse proxy terminating on loopback in front of the API. When `true`, loopback peers lose the rate-limit exemption, Admin requests use the remote warn-and-allow policy, and API transaction submissions use the public mempool budget. Proxied clients share limits by peer IP; see the security notes below. `X-Forwarded-For` is not trusted. |
 | `local_reverse_proxy_compat_budget` | bool | `false` | With `local_reverse_proxy = true`, also charge the proxy's clients, as one address, for the Scala-compatible routes. Off by default: the proxy can limit each client, the node cannot tell them apart. |
@@ -281,6 +282,25 @@ beyond loopback.
 | `max_index_scan_rows` | integer | `5000000` | Index entries one `/blockchain/box/unspent/*` page may examine. Finding the unspent boxes of an address, ErgoTree, template or token walks its history from the requested end until the page is full, spent boxes included. |
 | `max_storage_rent_rows` | integer | `1000000` | Unspent boxes the height range of one `/blockchain/storageRent/*` request may hold. The `total` counts all of them, so this applies whatever the `limit`. |
 | `max_index_response_bytes` | integer | `67108864` | Serialized response budget, in bytes, for one page of boxes or transactions from `/blockchain/*` (64 MiB). |
+
+To let wallets discover your REST service, set `public_url` under `[api]` to
+the address clients can actually reach. For example, if you run an HTTPS
+reverse proxy, use its public address, such as `https://node.example.org`,
+and keep `bind` on loopback. This setting leaves the listener, allowed hosts,
+TLS and access controls unchanged.
+
+Use a public IP or a fully qualified hostname, with an optional port.
+Omit credentials, paths (including a trailing slash), queries and fragments.
+The URL must fit in 255 bytes. With the API enabled the node checks every
+address returned by the system resolver at startup. A failed lookup or
+any local, private or otherwise unroutable address stops startup, even
+with `[peers] allow_local = true`. If DNS is temporarily unavailable,
+retry when it recovers or remove `public_url` to start without advertising
+a REST address.
+
+With no `public_url`, the handshake and `/info` both omit the address,
+including on a public bind. If the API is disabled or fails to bind, the
+node sends no REST address to peers.
 
 ### `[api.http]`
 
@@ -524,8 +544,10 @@ A request body may have 256 KiB. The routes that take transactions, blocks,
 scripts or lists of header ids take 2 MiB: `/transactions*` except the pool
 reads below `/transactions/unconfirmed`, `/blocks*`, `/blockchain/block/*`,
 `/mining/*`, and `transactions`, `chain`, `wallet-sync`, `mining`, `script`
-and `boxes/decode` below `/api/v1`. A larger body answers `413`. These are code
-defaults, not TOML keys.
+and `boxes/decode` below `/api/v1`. One route has a larger limit.
+`POST /api/v1/wallet-sync/spending-context` accepts up to 4 MiB. Allow that
+much at a reverse proxy too. A body over the route's limit gets `413`.
+The limits are fixed in code.
 
 #### Batch-by-id routes
 
@@ -547,7 +569,8 @@ are code defaults rather than TOML keys.
 
 Box proofs (`POST /utxo/getBoxesBinaryProof` and `POST /api/v1/boxes/proofs`)
 take 200 ids. Repeated ids count and stay in the proof, because a client checks
-it by looking up exactly the ids it asked for.
+it by looking up exactly the ids it asked for. A proof needing more than
+200,000 state node reads gets [HTTP 422](native-api.md#box-proofs).
 
 ### Security notes for the API
 
@@ -557,8 +580,8 @@ The API distinguishes public routes from privileged routes:
 |---|---|
 | `/wallet/*`, `/scan/*`, `/api/v1/wallet/*` (answer `410 wallet_moved` after the key check) | Dashboard `/`, swagger |
 | `POST /node/shutdown`, `POST /api/v1/node/shutdown`, `POST /peers/connect`, `POST /api/v1/voting/operator-votes`, `POST /blocks` | Read REST, including `GET /api/v1/voting/votes`, `/info`, `/blocks/*`, `/peers/*`, `/blockchain/*` |
-| `/mining/*` (including supplied-transaction candidates; the four legacy routes can be explicitly opened as above) | Transaction submission/checks: `POST /transactions`, `/transactions/bytes`, `/transactions/check`, `/transactions/checkBytes`, `/api/v1/transactions/{submit,check}` |
-| v1 Operator/Admin routes (node config, network controls, mining controls, operator votes, scans, account management/PSBT, watch reads and writes, private-key export, webhooks); script compute when configured to require a key | Public v1 queries, `/emission/*`, `/utils/*`, `/metrics` |
+| `/mining/*` (including supplied-transaction candidates; the four legacy routes can be explicitly opened as above) | Transaction submission and checks via `POST /transactions`, `/transactions/bytes`, `/transactions/check`, `/transactions/checkBytes` and `/api/v1/transactions/submit`. `POST /api/v1/transactions/check` is public unless `[api.script] require_api_key = true`, which requires an operator key. |
+| v1 Operator/Admin routes (node config, network controls, mining controls, operator votes, scans, account management/PSBT, watch reads and writes, private-key export, webhooks); script compute when configured to require a key | Public v1 queries, `/emission/*`, `/utils/*`, `/metrics`, and box proofs via `POST /utxo/getBoxesBinaryProof` and `POST /api/v1/boxes/proofs` |
 
 The whole wallet, scan and node prefixes are gated, including unknown subpaths;
 other unmatched paths return `404`. Public means no API-key authentication;
@@ -759,17 +782,19 @@ times it.
 
 ## `[indexer]`
 
-The opt-in `/blockchain/*` extra-index surface. When disabled (the
-default), `/blockchain/*` returns 404 (a deliberate divergence from the
-Scala reference, which returns 503). When enabled, the indexer opens its
-own database file under the data directory and runs a polling task that
-follows the chain tip.
+With indexing disabled (the default), `/blockchain/*` returns 404. When
+enabled, the indexer accepts blocks from the sync loop and reads any gaps
+from the committed chain. It rebuilds the index from the full archive on
+upgrade. **Allow for HTTP 503 on `/blockchain/*` during this rebuild.**
+Use `/blockchain/indexedHeight` to check progress once the API is online.
+See [upgrading block storage and the index](storage-upgrade.md) for the
+disk requirements and how to retain the previous database.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `enabled` | bool | `false` | Mounts `/blockchain/*` and spawns the polling task. Requires the full archive: incompatible with `blocks_to_keep >= 0`, with `utxo_bootstrap = true` (Scala rule R2), and with `state_type = "digest"`. |
-| `poll_idle_ms` | u64 | `1000` | Idle poll interval (ms) when the tip has not advanced. Must be at least 1. |
-| `db_filename` | string | `"indexer.redb"` | Indexer database filename under the data directory. Must be non-empty after trimming. |
+| `enabled` | bool | `false` | Mounts `/blockchain/*` and starts the index worker. Requires the full archive: incompatible with `blocks_to_keep >= 0`, with `utxo_bootstrap = true` (Scala rule R2), and with `state_type = "digest"`. |
+| `poll_idle_ms` | u64 | `1000` | Idle wait in milliseconds. Must be at least 1. The worker bounds each wait to 50–1,000 ms and can wake earlier for an applied block. |
+| `db_filename` | string | `"indexer.redb"` | Base name of the previous database. The index lives beside it with `.files` appended, by default `indexer.redb.files/`. Relative paths start at the data directory. |
 
 ## `[mining]`
 

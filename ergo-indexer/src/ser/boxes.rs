@@ -16,7 +16,6 @@ use ergo_primitives::reader::{ReadError, VlqReader};
 use ergo_primitives::writer::VlqWriter;
 use ergo_ser::ergo_box::{
     read_box_of_accepted_transaction, read_ergo_box, readings_of_box, write_ergo_box, ErgoBox,
-    ErgoBoxCandidate,
 };
 use ergo_ser::input::{read_spending_proof, write_spending_proof, ContextExtension, SpendingProof};
 use ergo_ser::transaction::{transaction_id, Transaction};
@@ -232,15 +231,7 @@ pub(crate) fn outputs_of(
         })
 }
 
-/// `candidate` with the script bytes its box is written with.
-pub(crate) fn as_written(candidate: ErgoBoxCandidate) -> ErgoBoxCandidate {
-    let written = candidate.serialized_ergo_tree_bytes();
-    if written == candidate.ergo_tree_bytes() {
-        return candidate;
-    }
-    let written = written.to_vec();
-    candidate.with_received_script_bytes(&written)
-}
+pub(crate) use crate::fields::as_written;
 
 /// The fields of a row around its box.
 struct RowParts<'a> {

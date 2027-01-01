@@ -216,8 +216,82 @@ fn diagnostics_nested_redb_io_retains_errno_kind_and_chain() {
     );
     assert_eq!(diagnostics.raw_os_error, Some(IO_ERRNO));
     assert!(diagnostics.chain.contains("state persistence incident"));
+    assert_eq!(diagnostics.chain.matches("io::Error(kind=").count(), 1);
     assert!(diagnostics.chain.contains("redb transaction error"));
     assert!(diagnostics.chain.contains(&io_errno_message()));
+}
+
+#[test]
+fn direct_tree_io_preserves_the_errno_and_counts_one_failure() {
+    let error = IncidentError {
+        source: StateError::TreeFilesIo {
+            path: "00000001.journal".into(),
+            what: "write",
+            error: io::Error::from_raw_os_error(IO_ERRNO),
+        },
+    };
+    let diagnostics = ErrorDiagnostics::from_error(&error);
+    assert_eq!(diagnostics.class, StorageErrorClass::Io);
+    assert_eq!(diagnostics.raw_os_error, Some(IO_ERRNO));
+    assert_eq!(diagnostics.io_kind, Some(io_errno_kind()));
+    assert!(diagnostics.chain.contains("00000001.journal"));
+    assert_eq!(diagnostics.chain.matches("io::Error(kind=").count(), 1);
+
+    let reporter = StorageFailureReporter::new(Duration::from_secs(30));
+    reporter.record_at(&context("write_journal"), &error, UNIX_EPOCH);
+    let health = reporter.health_snapshot();
+    assert_eq!(health.health, StorageHealth::IoFailed);
+    assert_eq!(health.io_failures_total, 1);
+    assert_eq!(health.previous_io_failures_total, 0);
+}
+
+#[test]
+fn tree_sync_errors_wrapped_for_redb_keep_the_cause_and_poisoned_state() {
+    let wrap = |error| redb::Error::Io(io::Error::other(error));
+    let first = wrap(StateError::TreeFilesIo {
+        path: "00000001.journal".into(),
+        what: "sync",
+        error: io::Error::from_raw_os_error(IO_ERRNO),
+    });
+    let stopped = wrap(StateError::TreeFilesStopped {
+        reason: "earlier sync failed".into(),
+    });
+
+    let failure = ErrorDiagnostics::from_error(&first);
+    assert_eq!(failure.raw_os_error, Some(IO_ERRNO));
+    assert_eq!(failure.io_kind, Some(io_errno_kind()));
+    assert_eq!(failure.chain.matches("io::Error(kind=").count(), 1);
+    assert!(failure.chain.contains("00000001.journal"));
+    let refusal = ErrorDiagnostics::from_error(&stopped);
+    assert!(refusal.is_poisoned());
+    assert_eq!(refusal.io_kind, None);
+    assert_eq!(refusal.raw_os_error, None);
+    assert!(refusal.display.contains("earlier sync failed"));
+
+    let reporter = StorageFailureReporter::new(Duration::from_secs(30));
+    reporter.record_at(&context("sync"), &first, UNIX_EPOCH);
+    reporter.record_at(&context("begin_write"), &stopped, UNIX_EPOCH);
+    let health = reporter.health_snapshot();
+    assert_eq!(health.io_failures_total, 1);
+    assert_eq!(health.previous_io_failures_total, 1);
+    assert_eq!(health.health, StorageHealth::Poisoned);
+}
+
+#[test]
+fn stopped_file_writers_are_previous_io_even_without_a_redb_wrapper() {
+    for stopped in [
+        StateError::TreeFilesStopped {
+            reason: "sync".into(),
+        },
+        StateError::BlockFilesStopped("sync".into()),
+    ] {
+        let reporter = StorageFailureReporter::new(Duration::from_secs(30));
+        reporter.record_at(&context("stopped"), &stopped, UNIX_EPOCH);
+        let health = reporter.health_snapshot();
+        assert_eq!(health.health, StorageHealth::Poisoned);
+        assert_eq!(health.previous_io_failures_total, 1);
+        assert_eq!(health.io_failures_total, 0);
+    }
 }
 
 #[test]

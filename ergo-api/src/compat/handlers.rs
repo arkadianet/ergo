@@ -1210,6 +1210,17 @@ pub async fn utxo_boxes_binary_proof_handler(
                 .into_response();
         }
         Ok(None) => "the node has no UTXO set yet",
+        Err(crate::compat::ChainReadError::BoxProofReadLimit) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "error": 422,
+                    "reason": "box-proof-read-limit",
+                    "detail": "This proof needs too many state reads. Request fewer boxes or use another node."
+                })),
+            )
+                .into_response();
+        }
         Err(error) => {
             tracing::warn!(%error, "box proof failed");
             "the state could not be read; retry shortly"

@@ -87,7 +87,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ApplyEntryProbe {
         });
         ARMED_CRASH_IMAGE.with(|armed| {
             if let Some((database, image)) = armed.borrow_mut().take() {
-                std::fs::copy(database, image).expect("copy the state database");
+                ergo_state::tree_files::testing::copy_store(&database, &image);
             }
         });
     }
@@ -191,7 +191,9 @@ fn crash_image_at_apply(
     submit: impl FnOnce(&mut NodeState),
 ) -> StateStore {
     install_apply_entry_probe();
-    let image = dir.join("crash-image.redb");
+    let copy = dir.join("crash-image");
+    std::fs::create_dir(&copy).unwrap();
+    let image = copy.join("state.redb");
     let database = state.store.database_path().to_path_buf();
     ARMED_CRASH_IMAGE.with(|armed| *armed.borrow_mut() = Some((database, image.clone())));
     submit(state);

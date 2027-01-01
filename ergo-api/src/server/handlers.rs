@@ -68,7 +68,7 @@ ergo_node_block_apply_errors_total {apply_errs}
 # HELP ergo_node_storage_errors_state_total Redb/persist failures surfaced from the state store since node start.
 # TYPE ergo_node_storage_errors_state_total counter
 ergo_node_storage_errors_state_total {storage_errors_state}
-# HELP ergo_node_storage_errors_indexer_total Redb/persist failures surfaced from the indexer store since node start.
+# HELP ergo_node_storage_errors_indexer_total File I/O failures opening or following the index since node start.
 # TYPE ergo_node_storage_errors_indexer_total counter
 ergo_node_storage_errors_indexer_total {storage_errors_indexer}
 # HELP ergo_node_storage_errors_peers_total Redb/persist failures surfaced from the peer address book since node start.
@@ -155,7 +155,7 @@ ergo_rss_kb {rss_kb}
 # HELP ergo_state_db_bytes On-disk size of state.redb (0 when absent).
 # TYPE ergo_state_db_bytes gauge
 ergo_state_db_bytes {state_db_bytes}
-# HELP ergo_index_db_bytes On-disk size of indexer.redb (0 when indexer disabled/absent).
+# HELP ergo_index_db_bytes Bytes in the published index files or previous table database (0 when unavailable).
 # TYPE ergo_index_db_bytes gauge
 ergo_index_db_bytes {index_db_bytes}
 # HELP ergo_disk_free_bytes Free bytes on the filesystem holding the data dir (0 when undetermined).

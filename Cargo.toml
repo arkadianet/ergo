@@ -13,6 +13,7 @@ members = [
     "ergo-wallet-service",
     "ergo-walletd",
     "ergo-wallet-protocol",
+    "ergo-storage",
     "ergo-state",
     "ergo-p2p",
     "ergo-sync",
@@ -62,6 +63,7 @@ ergo-wallet        = { path = "ergo-wallet" }
 ergo-wallet-service = { path = "ergo-wallet-service" }
 ergo-walletd         = { path = "ergo-walletd" }
 ergo-wallet-protocol = { path = "ergo-wallet-protocol" }
+ergo-storage       = { path = "ergo-storage" }
 ergo-state         = { path = "ergo-state" }
 ergo-p2p           = { path = "ergo-p2p" }
 ergo-sync          = { path = "ergo-sync" }
@@ -81,6 +83,7 @@ aes-gcm  = "0.11"
 # Memory-hard keystore key derivation (version-2 wallet files).
 argon2   = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 blake2   = "0.10"
+crc32fast = "1.5"
 # Blake2b with SIMD back ends chosen at run time, and several inputs hashed
 # side by side; used for every Blake2b-256 digest and the proof-of-work check.
 blake2b_simd = "1.0.5"
@@ -131,6 +134,7 @@ tikv-jemallocator = { version = "0.8.0", default-features = false }
 
 # Storage / data structures
 redb              = { version = "4.5", features = ["cache_metrics"] }
+zstd              = { version = "0.14", default-features = false }
 # Read-only source locking and copy-only v2-to-v3 migration.
 redb_legacy = { package = "redb", version = "=2.6.3" }
 lru               = "0.18"

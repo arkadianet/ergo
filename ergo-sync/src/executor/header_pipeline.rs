@@ -177,6 +177,30 @@ impl SyncExecutor {
         header_bytes: &[u8],
         now: Instant,
     ) -> Result<(ProcessedHeader, Vec<Action>), HeaderProcessError> {
+        self.process_local(store, coordinator, header_bytes, None, now)
+    }
+
+    /// Store the validated local header and all its sections together
+    /// before updating the header cache or waking dependent orphans.
+    pub fn process_local_block(
+        &mut self,
+        store: &mut ergo_state::StateBackendKind,
+        coordinator: &mut SyncCoordinator,
+        header_bytes: &[u8],
+        sections: &[ergo_state::SectionRef<'_>],
+        now: Instant,
+    ) -> Result<(ProcessedHeader, Vec<Action>), HeaderProcessError> {
+        self.process_local(store, coordinator, header_bytes, Some(sections), now)
+    }
+
+    fn process_local(
+        &mut self,
+        store: &mut ergo_state::StateBackendKind,
+        coordinator: &mut SyncCoordinator,
+        header_bytes: &[u8],
+        sections: Option<&[ergo_state::SectionRef<'_>]>,
+        now: Instant,
+    ) -> Result<(ProcessedHeader, Vec<Action>), HeaderProcessError> {
         // Header-pipeline telemetry — mirror the single-header path
         // at `handle_validate_header:769-804` so `/metrics`
         // `ergo_node_header_pow_*` / `_headers_total` /
@@ -193,14 +217,25 @@ impl SyncExecutor {
         // only then can pending entries fall off the best chain.
         let previous_best = store.chain_state_meta().best_header_id;
         let t_fin = Instant::now();
-        let finalize_result = header_proc::finalize_header(
+        let finalize_result = header_proc::prepare_header(
             store,
             pre,
             header_bytes,
             &self.chain_config,
             self.header_checkpoint,
             self.genesis_id,
-        );
+            None,
+        )
+        .and_then(|prepared| {
+            let id = &prepared.header.header_id;
+            let best = prepared.new_best();
+            if let Some(sections) = sections {
+                store.store_submitted_block(id, &prepared.bytes, &prepared.meta, best, sections)?;
+            } else {
+                store.store_validated_header(id, &prepared.bytes, &prepared.meta, best)?;
+            }
+            Ok(prepared.header)
+        });
         self.header_perf
             .add_finalize(t_fin.elapsed().as_nanos() as u64);
         let processed = finalize_result?;

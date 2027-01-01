@@ -28,6 +28,7 @@ macro_rules! shutdown_log {
 mod action_loop;
 mod admission;
 mod block_relay;
+mod block_upgrade;
 mod boot;
 mod event_feed;
 mod events;
@@ -35,6 +36,8 @@ mod first_deliverer;
 mod handle;
 mod heartbeat;
 pub mod identity;
+mod index_space;
+mod index_upgrade;
 pub(crate) mod legacy_wallet;
 mod memory_sampler;
 mod messaging;
@@ -60,6 +63,7 @@ pub mod wallet_bridge;
 
 pub(in crate::node) use self::admission::admit_delivered_transaction;
 pub use self::boot::{run, run_inner};
+pub(crate) use self::event_feed::recent_for_events;
 pub use self::handle::RunHandle;
 #[cfg(test)]
 pub(super) use self::identity::mode_label_for;

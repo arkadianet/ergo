@@ -565,6 +565,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/V1Error'
+        '422':
+          description: The proof exceeds the state read limit (box_proof_read_limit)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
         '503':
           description: 'No UTXO set on this node (state_unavailable), chain reader unavailable; overloaded (Retry-After: 1) or shutting_down'
           content:
@@ -2213,6 +2219,33 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Collection_CredentialInfo'
+      security:
+      - ApiKeyAuth: []
+  /api/v1/node/credentials/self:
+    get:
+      tags:
+      - node
+      summary: Check the supplied key without returning an id, scopes or key material.
+      operationId: credential_self
+      responses:
+        '200':
+          description: Active API key of any scope
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CredentialCheck'
+        '401':
+          description: Missing, invalid, revoked or unconfigured key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '429':
+          description: Too many wrong keys
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
       security:
       - ApiKeyAuth: []
   /api/v1/node/credentials/{id}:
@@ -4752,8 +4785,8 @@ components:
           - 'null'
           format: int64
           description: |-
-            Size of `indexer.redb`. `None` when the indexer is disabled or
-            the file is missing.
+            Bytes in the published directory and run files. Before migration this
+            reports the table database size. Unavailable before the first sample.
           minimum: 0
         load_1m:
           type:
@@ -5766,9 +5799,8 @@ components:
           - 'null'
           format: int64
           description: |-
-            On-disk size of the indexer redb in bytes, from the background
-            storage sampler. `None` before the first sample, when
-            `[indexer] enabled = false`, or when the file is absent. The `ergo_index_db_bytes` Prometheus gauge source.
+            Bytes in the published directory and run files. Before migration this
+            reports the table database size. Unavailable before the first sample.
           minimum: 0
         last_applied_height:
           type: integer
@@ -5915,10 +5947,9 @@ components:
           type: integer
           format: int64
           description: |-
-            Same as `storage_errors_state_total`, scoped to the indexer's own
-            redb (the `ergo_node_storage_errors_indexer_total` Prometheus
-            counter source). `0` when the indexer is disabled. Also LIVE-read,
-            same as `storage_errors_state_total` — see that field's doc.
+            File I/O failures while opening or following the index since startup.
+            The `ergo_node_storage_errors_indexer_total` counter excludes pauses
+            to preserve free space. Read live, zero when indexing is disabled.
           minimum: 0
         storage_errors_peers_total:
           type: integer
@@ -7274,6 +7305,13 @@ components:
           - $ref: '#/components/schemas/SelfBoxDto'
           - type: 'null'
       additionalProperties: false
+    CredentialCheck:
+      type: object
+      required:
+      - authenticated
+      properties:
+        authenticated:
+          type: boolean
     CredentialInfo:
       type: object
       required:
@@ -8648,6 +8686,7 @@ components:
       - bad_encoding
       - unsupported_hash_algo
       - unsupported_intent
+      - box_proof_read_limit
       - not_hot_reloadable
       - not_votable
       - out_of_range

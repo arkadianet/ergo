@@ -1,7 +1,7 @@
 //! redb write-transaction helper.
 //!
-//! Every production write transaction MUST go through [`begin_write_qr`]
-//! rather than calling `db.begin_write()` directly. The helper sets
+//! Every production write transaction goes through the helpers below
+//! rather than calling `db.begin_write()` directly. Each helper sets
 //! `quick_repair = true` on the transaction so that, after an unclean
 //! shutdown (`kill -9`, OS crash, power loss), the next `Database::open`
 //! finds the allocator state already serialized and skips the
@@ -11,8 +11,7 @@
 //! leaves the database needing full repair on the next dirty open,
 //! defeating the purpose for every preceding quick-repair commit. The
 //! audit rule is therefore mechanical — `grep "db.begin_write()"` over
-//! production code should return zero results; every site goes through
-//! this helper.
+//! production code should only find the common implementation here.
 //!
 //! Test code is held to the same rule for uniformity — the quick-repair
 //! flag is set on every redb commit, production and test alike. The
@@ -20,17 +19,57 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, Weak};
 use std::time::Instant;
 
 use redb::{Database, DatabaseError, WriteTransaction};
 use tracing::info;
+
+use crate::tree_files::TreeFiles;
 
 /// Open a redb write transaction with quick-repair enabled.
 ///
 /// See module docs for the non-monotonicity contract.
 #[allow(clippy::result_large_err)] // redb's error shape is fixed upstream
 pub fn begin_write_qr(db: &Database) -> Result<WriteTransaction, redb::Error> {
+    let txn = begin_write_deferred(db)?;
+    // The same transaction can make a previous light block commit durable.
+    if let Some(files) = crate::block_files::of(db) {
+        files
+            .sync()
+            .map_err(|error| redb::Error::Io(std::io::Error::other(error)))?;
+    }
+    if let Some(files) = tree_files_of(db) {
+        // No other commit can come in between: there is one writer at a time.
+        files
+            .sync()
+            .map_err(|error| redb::Error::Io(std::io::Error::other(error)))?;
+    }
+    Ok(txn)
+}
+
+/// A header or section that can be downloaded again. Its commit cannot
+/// publish a new root on disk. The next durable writer syncs the journal
+/// under the same redb writer lock before publishing this and earlier work.
+pub(crate) fn begin_write_light(
+    db: &Database,
+) -> Result<WriteTransaction, crate::store::StateError> {
+    let mut txn = begin_write_deferred(db)?;
+    txn.set_durability(redb::Durability::None)?;
+    if let Some(files) = crate::block_files::of(db) {
+        files.ensure_writable()?;
+    }
+    if let Some(files) = tree_files_of(db) {
+        files.ensure_writable()?;
+    }
+    Ok(txn)
+}
+
+/// Acquire the redb writer and set quick repair. The caller must sync the
+/// journal before a durable commit, either here in [`begin_write_qr`] or
+/// when appending a state change. Use [`begin_write_light`] for downloads.
+#[allow(clippy::result_large_err)] // redb's error shape is fixed upstream
+pub(crate) fn begin_write_deferred(db: &Database) -> Result<WriteTransaction, redb::Error> {
     let mut txn = db.begin_write()?;
     txn.set_quick_repair(true);
     #[cfg(any(test, feature = "test-utils"))]
@@ -38,18 +77,40 @@ pub fn begin_write_qr(db: &Database) -> Result<WriteTransaction, redb::Error> {
     Ok(txn)
 }
 
+/// The state tree files of each open `state.redb`. Everything that has the
+/// database finds them here, as long as its store, or a reader, holds them.
+static TREE_FILES: RwLock<Vec<(Weak<Database>, Weak<TreeFiles>)>> = RwLock::new(Vec::new());
+
+pub(crate) fn attach_tree_files(db: &Arc<Database>, files: &Arc<TreeFiles>) {
+    let mut all = TREE_FILES.write().unwrap_or_else(|e| e.into_inner());
+    all.retain(|(db, files)| db.strong_count() > 0 && files.strong_count() > 0);
+    all.push((Arc::downgrade(db), Arc::downgrade(files)));
+}
+
+/// The state tree files that belong to `db`, if it is a `state.redb` with them.
+pub(crate) fn tree_files_of(db: &Database) -> Option<Arc<TreeFiles>> {
+    let all = TREE_FILES.read().unwrap_or_else(|e| e.into_inner());
+    all.iter()
+        .find(|(attached, _)| std::ptr::eq(attached.as_ptr(), db))
+        .and_then(|(_, files)| files.upgrade())
+}
+
 /// Why `db` refuses every write, if it does. redb keeps refusing them after an
 /// I/O error until the database is opened again. Another transaction in
 /// progress is no failure and is not waited for. Nothing is written.
-pub(crate) fn write_refusal(db: &Database) -> Option<redb::TransactionError> {
+pub(crate) fn write_refusal(db: &Database) -> Option<String> {
     match db.try_begin_write() {
         Ok(txn) => {
-            // An error here is found by the next call.
+            // Keep the same writer order as a real commit. Even a light
+            // write would be refused after an earlier file sync failed.
+            let rejected = crate::block_files::of(db)
+                .and_then(|f| f.ensure_writable().err())
+                .or_else(|| tree_files_of(db).and_then(|f| f.ensure_writable().err()));
             let _ = txn.abort();
-            None
+            rejected.map(|e| e.to_string())
         }
         Err(redb::TransactionError::WouldBlock) => None,
-        Err(error) => Some(error),
+        Err(error) => Some(error.to_string()),
     }
 }
 
@@ -69,6 +130,9 @@ pub(crate) fn disable_test_durability(db: &Arc<Database>) {
         .any(|entry| std::ptr::eq(entry.as_ptr(), Arc::as_ptr(db)))
     {
         databases.push(Arc::downgrade(db));
+    }
+    if let Some(files) = tree_files_of(db) {
+        files.disable_sync_for_test();
     }
 }
 
@@ -186,7 +250,8 @@ pub fn open_with_repair_logging_and_cache(
 
     create_private(path).map_err(redb::StorageError::Io)?;
     let t0 = Instant::now();
-    let db = Database::builder()
+    let mut builder = Database::builder();
+    builder
         .set_cache_size(cache_bytes)
         .set_repair_callback(move |session| {
             let was_started = cb_started.swap(true, Ordering::SeqCst);
@@ -208,8 +273,14 @@ pub fn open_with_repair_logging_and_cache(
                     "redb repair progress",
                 );
             }
-        })
-        .create(path)?;
+        });
+    #[cfg(test)]
+    let db = match crate::tree_files::recording_backend(path) {
+        Some(backend) => builder.create_with_backend(backend)?,
+        None => builder.create(path)?,
+    };
+    #[cfg(not(test))]
+    let db = builder.create(path)?;
     crate::storage_observability::database_opened(path);
 
     if repair_started.load(Ordering::SeqCst) {

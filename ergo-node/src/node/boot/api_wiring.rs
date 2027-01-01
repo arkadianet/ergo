@@ -203,7 +203,7 @@ pub(super) async fn bind(
     snapshot_publisher: &SnapshotPublisher,
     read_state: Arc<dyn ergo_api::NodeReadState>,
     submit_bridge: Arc<dyn ergo_api::NodeSubmit>,
-    indexer_handle: Option<ergo_indexer::IndexerHandle>,
+    indexer_handle: Option<Arc<dyn ergo_indexer::IndexerQuery>>,
     indexer_event_observer: Option<Arc<crate::realtime_indexer_bridge::RealtimeIndexerObserver>>,
     mempool: &mut ergo_mempool::Mempool,
     mining_bridge: Option<Arc<dyn ergo_api::NodeMining>>,
@@ -234,7 +234,6 @@ pub(super) async fn bind(
 
     let indexer_probe = indexer_handle.clone();
     runtime_control.set_dependencies(Arc::new(move |require_indexer| {
-        use ergo_indexer::IndexerQuery;
         let indexer_height = require_indexer
             .then(|| indexer_probe.as_ref().map(|handle| handle.indexed_height()))
             .flatten();
@@ -290,9 +289,6 @@ pub(super) async fn bind(
 
     let (api_shutdown_tx, api_shutdown_rx) = oneshot::channel::<()>();
 
-    // Bind first so `rest_api_url` reflects the actual port (matters
-    // for `:0` ephemeral binds in tests and embedders).
-    //
     // Bind failure is logged-and-degraded, not fatal: REST is an
     // operator surface, not a prerequisite for sync / validation
     // availability. A test or embedder that needs strict bind
@@ -334,7 +330,10 @@ pub(super) async fn bind(
         state_type: config.state_type,
         voting_length: config.chain_spec.voting.voting_length,
         launch_time_unix_ms: api_info.started_at_unix_ms,
-        rest_api_url: Some(format!("http://{actual}")),
+        rest_api_url: config
+            .api_public_url
+            .as_ref()
+            .map(|url| url.as_str().to_owned()),
         min_relay_fee_nano_erg: config.mempool_config.min_relay_fee_nano_erg,
     };
     let scala_compat_bridge_arc = Arc::new(
@@ -354,9 +353,7 @@ pub(super) async fn bind(
     // Disabled) rather than from a route-level gate.
     info!("api submission enabled; POST /api/v1/mempool/{{submit,check}} and POST /transactions[/bytes][/check[Bytes]], POST /blocks are live");
     let mounted_submit = Some(submit_bridge.clone());
-    let indexer_for_api: Option<Arc<dyn ergo_indexer::IndexerQuery>> = indexer_handle
-        .clone()
-        .map(|h| Arc::new(h) as Arc<dyn ergo_indexer::IndexerQuery>);
+    let indexer_for_api = indexer_handle;
     // Restore admitted delivery obligations before node-owned realtime observers
     // and the API listener start. An unavailable store disables webhooks rather
     // than acknowledging registrations that would disappear at restart.

@@ -20,6 +20,10 @@ use redb::{ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
 // writer. This helper is fixture generation only; production migration never
 // reconstructs the source or opens it through either database version.
 fn legacy_fixture(current: &Path, legacy: &Path) {
+    if current.with_extension("tree").exists() {
+        // Versions with the old database format had the state tree in it.
+        ergo_state::tree_files::testing::to_old_format(current);
+    }
     let current = redb::Database::open(current).unwrap();
     let read = current.begin_read().unwrap();
     let legacy = redb_legacy::Database::builder()

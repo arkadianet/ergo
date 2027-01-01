@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 
 use ergo_primitives::digest::{ADDigest, Digest32};
-use redb::ReadOnlyTable;
 
-use super::{CommittedSnapshot, StateError, AVL_NODES};
+use super::{CommittedSnapshot, StateError};
 use crate::avl::digest::{internal_label, leaf_label};
 use crate::avl::node::{AvlNode, NodeId, NULL_NODE};
 use crate::store::dry_run::{DryRunInsertMap, DryRunRemoveMap};
+use crate::tree_files::NodeReader;
 
 pub(super) fn prove(
     snapshot: &CommittedSnapshot,
@@ -34,7 +34,7 @@ pub(super) fn prove_within(
         });
     }
     let mut nodes = SnapshotNodes {
-        table: snapshot.txn.open_table(AVL_NODES)?,
+        table: &snapshot.nodes,
         reads: 0,
         max_reads,
         labels: HashMap::new(),
@@ -53,8 +53,8 @@ pub(super) fn prove_within(
     Ok((root, proof, nodes.reads))
 }
 
-struct SnapshotNodes {
-    table: ReadOnlyTable<u64, &'static [u8]>,
+struct SnapshotNodes<'a> {
+    table: &'a NodeReader,
     reads: usize,
     max_reads: usize,
     /// Labels derived for legacy children during this proof. The held
@@ -62,12 +62,10 @@ struct SnapshotNodes {
     labels: HashMap<NodeId, Digest32>,
 }
 
-impl SnapshotNodes {
+impl SnapshotNodes<'_> {
     fn read(&mut self, id: NodeId) -> Result<AvlNode, StateError> {
         if self.reads == self.max_reads {
-            return Err(StateError::InternalInvariant {
-                what: "snapshot prover: too many nodes to read",
-            });
+            return Err(StateError::BoxProofReadLimit);
         }
         self.reads += 1;
         let bytes = self
@@ -78,7 +76,7 @@ impl SnapshotNodes {
                 key: hex::encode(id.to_be_bytes()),
                 reason: "missing node during snapshot proof".into(),
             })?;
-        crate::store::node_from_bytes(bytes.value())
+        crate::store::node_from_bytes(&bytes)
     }
 
     fn normalized(&mut self, id: NodeId, depth: u16) -> Result<AvlNode, StateError> {
@@ -145,8 +143,8 @@ mod tests {
     use super::*;
     use crate::store::dry_run::{apply_change_set_to_prover, self_check_candidate_proof};
     use crate::store::StateStore;
+    use crate::tree_files::testing;
     use ergo_primitives::digest::blake2b256;
-    use redb::ReadableTable;
 
     fn key(n: u32) -> [u8; 32] {
         *blake2b256(&n.to_be_bytes()).as_bytes()
@@ -182,14 +180,11 @@ mod tests {
 
     fn legacy_fixture(count: u32) -> (tempfile::TempDir, StateStore) {
         let (tmp, store) = fixture(count);
-        let write = crate::begin_write_qr(&store.db).unwrap();
-        {
-            let mut table = write.open_table(AVL_NODES).unwrap();
-            for (id, node) in store.tree.all_nodes() {
-                table.insert(id, legacy_bytes(&node).as_slice()).unwrap();
-            }
-        }
-        write.commit().unwrap();
+        let nodes = store.tree.all_nodes();
+        let nodes = nodes
+            .iter()
+            .map(|(id, node)| (*id, Some(legacy_bytes(node))));
+        testing::change(&store.db, &nodes.collect::<Vec<_>>());
         (tmp, store)
     }
 
@@ -247,7 +242,26 @@ mod tests {
         let (_, proof, reads) = prove(&snap, &ids, &none, &Default::default()).unwrap();
         let within = |max| prove_within(&snap, &ids, &none, &Default::default(), max);
         assert_eq!(within(reads).unwrap().1, proof);
-        assert!(within(reads - 1).is_err());
+        assert!(matches!(
+            within(reads - 1),
+            Err(StateError::BoxProofReadLimit)
+        ));
+    }
+
+    #[test]
+    fn legacy_sibling_reads_are_bounded_and_report_a_proof_limit() {
+        let (_tmp, store) = legacy_fixture(128);
+        let snap = store.committed_snapshot().unwrap().unwrap();
+        let ids = [key(42)];
+        let within = |max| prove_within(&snap, &ids, &Default::default(), &Default::default(), max);
+        // A single path fits. Recovering the missing labels of its siblings
+        // takes more reads, even if the exact same request is repeated.
+        for _ in 0..2 {
+            assert!(matches!(within(64), Err(StateError::BoxProofReadLimit)));
+        }
+        let (_, proof, reads) = within(512).unwrap();
+        assert!(reads > 64);
+        assert_eq!(proof, snap.prove_boxes(&ids).unwrap());
     }
 
     #[test]
@@ -277,19 +291,8 @@ mod tests {
         let remove = DryRunRemoveMap::from([(key(42), ())]);
         let insert = DryRunInsertMap::new();
         let expected = prove(&frozen, &[], &remove, &insert).unwrap();
-        let original = {
-            let write = crate::begin_write_qr(&store.db).unwrap();
-            let original = write
-                .open_table(AVL_NODES)
-                .unwrap()
-                .remove(root_id)
-                .unwrap()
-                .unwrap()
-                .value()
-                .to_vec();
-            write.commit().unwrap();
-            original
-        };
+        let original = frozen.nodes.get(root_id).unwrap();
+        testing::change(&store.db, &[(root_id, None)]);
         assert_eq!(prove(&frozen, &[], &remove, &insert).unwrap(), expected);
         let missing = store.committed_snapshot().unwrap().unwrap();
         assert!(matches!(
@@ -299,13 +302,7 @@ mod tests {
                 ..
             })
         ));
-        let write = crate::begin_write_qr(&store.db).unwrap();
-        write
-            .open_table(AVL_NODES)
-            .unwrap()
-            .insert(root_id, original.as_slice())
-            .unwrap();
-        write.commit().unwrap();
+        testing::change(&store.db, &[(root_id, original)]);
         let restored = store.committed_snapshot().unwrap().unwrap();
         assert_eq!(prove(&restored, &[], &remove, &insert).unwrap(), expected);
         assert!(
@@ -319,20 +316,15 @@ mod tests {
         let (_tmp, store) = fixture(64);
         let snap = store.committed_snapshot().unwrap().unwrap();
         let root_id = snap.state_meta.root_node_id;
-        let write = crate::begin_write_qr(&store.db).unwrap();
-        {
-            let mut table = write.open_table(AVL_NODES).unwrap();
-            let mut node =
-                crate::store::node_from_bytes(table.get(root_id).unwrap().unwrap().value())
-                    .unwrap();
-            if let AvlNode::Internal { left_label, .. } = &mut node {
-                *left_label = Some(Digest32::from_bytes([0xAA; 32]));
-            }
-            table
-                .insert(root_id, crate::store::node_to_bytes(&node).as_slice())
-                .unwrap();
+        let row = snap.nodes.get(root_id).unwrap().unwrap();
+        let mut node = crate::store::node_from_bytes(&row).unwrap();
+        if let AvlNode::Internal { left_label, .. } = &mut node {
+            *left_label = Some(Digest32::from_bytes([0xAA; 32]));
         }
-        write.commit().unwrap();
+        testing::change(
+            &store.db,
+            &[(root_id, Some(crate::store::node_to_bytes(&node)))],
+        );
         let mut corrupt = store.committed_snapshot().unwrap().unwrap();
         assert!(prove(
             &corrupt,
@@ -368,24 +360,16 @@ mod tests {
             &DryRunInsertMap::new(),
         );
         let root_id = snap.state_meta.root_node_id;
-        let write = crate::begin_write_qr(&store.db).unwrap();
+        let row = snap.nodes.get(root_id).unwrap().unwrap();
+        let mut node = crate::store::node_from_bytes(&row).unwrap();
+        if let AvlNode::Internal {
+            left, left_label, ..
+        } = &mut node
         {
-            let mut table = write.open_table(AVL_NODES).unwrap();
-            let mut node =
-                crate::store::node_from_bytes(table.get(root_id).unwrap().unwrap().value())
-                    .unwrap();
-            if let AvlNode::Internal {
-                left, left_label, ..
-            } = &mut node
-            {
-                *left = root_id;
-                *left_label = None;
-            }
-            table
-                .insert(root_id, legacy_bytes(&node).as_slice())
-                .unwrap();
+            *left = root_id;
+            *left_label = None;
         }
-        write.commit().unwrap();
+        testing::change(&store.db, &[(root_id, Some(legacy_bytes(&node)))]);
         let corrupt = store.committed_snapshot().unwrap().unwrap();
         assert!(matches!(
             prove(

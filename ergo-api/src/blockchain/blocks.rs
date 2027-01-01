@@ -21,14 +21,15 @@
 //! parity), as are header-misses and reassembly failures.
 
 use crate::compat::types::{ScalaAdProofs, ScalaExtension, ScalaFullBlock, ScalaHeader};
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::response::{IntoResponse, Response};
+use axum::Extension;
 use axum::Json;
 use ergo_indexer_types::TxId;
 use serde::Serialize;
 
 use super::{
-    build_indexed_tx_response, internal_error, not_found, parse_modifier_id, BlockchainState,
+    build_indexed_tx_responses, internal_error, not_found, parse_modifier_id, BlockchainState,
     IndexedErgoTransactionResponse,
 };
 
@@ -52,7 +53,7 @@ pub struct IndexedBlockTransactionsResponse {
 }
 
 pub async fn block_by_header_id_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Path(header_id_hex): Path<String>,
 ) -> Response {
     if parse_modifier_id(&header_id_hex).is_none() {
@@ -64,9 +65,14 @@ pub async fn block_by_header_id_handler(
             return internal_error("chain reader missing; block routes require chain plumbing");
         }
     };
-    let scala_block = match chain.full_block_by_id(&header_id_hex) {
-        Some(b) => b,
-        None => return not_found("block not found"),
+    let scala_block = match chain.try_full_block_by_id(&header_id_hex) {
+        Ok(Some(b)) => b,
+        Ok(None) => return not_found("block not found"),
+        Err(error) => {
+            return super::index_error(&ergo_indexer_types::IndexerReadError::temporary(
+                error.to_string(),
+            ))
+        }
     };
     let height = scala_block.header.height as i32;
     match build_indexed_full_block_response(&state, scala_block) {
@@ -78,7 +84,7 @@ pub async fn block_by_header_id_handler(
         // to the client as a clean miss — same observable shape as Scala
         // when `IndexedBlock.fromOption` returns None.
         Ok(None) => not_found("block not found"),
-        Err(error) => internal_error(&error),
+        Err(error) => super::index_error(&error),
     }
 }
 
@@ -88,7 +94,7 @@ pub async fn block_by_header_id_handler(
 /// Blocks are assembled and serialized one at a time, so an oversized
 /// request stops at the block that crosses the budget.
 pub async fn blocks_by_header_ids_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     limits: Option<axum::Extension<crate::batch_ids::BlockBatchLimits>>,
     Json(ids): Json<Vec<String>>,
 ) -> Response {
@@ -113,8 +119,14 @@ pub async fn blocks_by_header_ids_handler(
         if parse_modifier_id(id).is_none() {
             continue;
         }
-        let Some(scala_block) = chain.full_block_by_id(id) else {
-            continue;
+        let scala_block = match chain.try_full_block_by_id(id) {
+            Ok(Some(block)) => block,
+            Ok(None) => continue,
+            Err(error) => {
+                return super::index_error(&ergo_indexer_types::IndexerReadError::temporary(
+                    error.to_string(),
+                ))
+            }
         };
         match build_indexed_full_block_response(&state, scala_block) {
             Ok(Some(resp)) => {
@@ -123,7 +135,7 @@ pub async fn blocks_by_header_ids_handler(
                 }
             }
             Ok(None) => {}
-            Err(error) => return internal_error(&error),
+            Err(error) => return super::index_error(&error),
         }
     }
     if let Some(refusal) = super::replaced(&state, i32::MAX) {
@@ -138,7 +150,7 @@ pub async fn blocks_by_header_ids_handler(
 fn build_indexed_full_block_response(
     state: &BlockchainState,
     scala_block: ScalaFullBlock,
-) -> Result<Option<IndexedFullBlockResponse>, String> {
+) -> Result<Option<IndexedFullBlockResponse>, ergo_indexer_types::IndexerReadError> {
     let ScalaFullBlock {
         header,
         block_transactions,
@@ -149,30 +161,29 @@ fn build_indexed_full_block_response(
 
     let header_id_hex = block_transactions.header_id.clone();
     let bt_size = block_transactions.size;
+    if state
+        .indexer
+        .indexed_header(header.height)?
+        .is_some_and(|id| hex::encode(id.as_bytes()) != header_id_hex)
+    {
+        // The chain can retain a sibling whose transactions were included
+        // on the indexed branch as well. Do not assemble a mixed block.
+        return Ok(None);
+    }
 
-    let mut indexed_txs: Vec<IndexedErgoTransactionResponse> =
-        Vec::with_capacity(block_transactions.transactions.len());
+    let mut transactions = Vec::with_capacity(block_transactions.transactions.len());
     for stx in &block_transactions.transactions {
         let Some(tx_id_bytes) = parse_modifier_id(&stx.id) else {
             return Ok(None);
         };
         let tx_id = TxId::from_bytes(tx_id_bytes);
-        let Some(indexed_tx) = state
-            .indexer
-            .tx_by_id(&tx_id)
-            .map_err(|error| error.to_string())?
-        else {
+        let Some(indexed_tx) = state.indexer.tx_by_id(&tx_id)? else {
             return Ok(None);
         };
-        let resp = match build_indexed_tx_response(state, &indexed_tx) {
-            Ok(r) => r,
-            Err(detail) => {
-                tracing::warn!(%detail, "block reassembly: failed to build indexed tx response");
-                return Err(detail);
-            }
-        };
-        indexed_txs.push(resp);
+        transactions.push(indexed_tx);
     }
+    let indexed_txs =
+        build_indexed_tx_responses(state, &transactions).collect::<Result<Vec<_>, _>>()?;
 
     Ok(Some(IndexedFullBlockResponse {
         header,

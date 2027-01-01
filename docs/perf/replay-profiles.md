@@ -30,6 +30,8 @@ sha256sum /scratch/owned-smoke-seed/state.redb
 A representative later-chain comparison requires a separately owned, closed,
 consistent snapshot from the interval being investigated. Preserve its exact
 file hash; rebuilding logically equivalent state can change allocation/layout.
+Keep `state.tree/` next to `state.redb`: the runner copies both. The hash covers
+`state.redb`, which names the record of the tree it belongs to.
 Do not copy a running database. The runner takes an exclusive nonblocking
 `flock` compatible with redb's Unix file ownership before hashing or copying;
 a node-owned database or symlink is refused. It never opens the source through

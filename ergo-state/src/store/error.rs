@@ -305,6 +305,30 @@ pub enum StateError {
          (sections at the target have been evicted; reorg cannot proceed)"
     )]
     RollbackBelowPruningSentinel { target_height: u32, sentinel: u32 },
+    /// A file of the state tree could not be read or written.
+    #[error("cannot {what} the state tree file {path}: {error}")]
+    TreeFilesIo {
+        path: String,
+        what: &'static str,
+        #[source]
+        error: std::io::Error,
+    },
+    /// The state tree files are damaged, or belong to another `state.redb`.
+    /// The node must not go on with them.
+    #[error("the state tree files are damaged or do not belong here: {path}: {reason}")]
+    TreeFilesDamaged { path: String, reason: String },
+    /// An earlier failure, after which no block can be written any more.
+    #[error("the state tree cannot be written any more: {reason}")]
+    TreeFilesStopped { reason: String },
+    #[error("cannot {what} block files at {path}: {error}")]
+    BlockFilesIo {
+        path: String,
+        what: &'static str,
+        #[source]
+        error: std::io::Error,
+    },
+    #[error("block file publication stopped after an earlier failure: {0}")]
+    BlockFilesStopped(String),
     /// The `data_dir` was initialized for one `state_type` (utxo or
     /// digest) but the current config requests the other. The two
     /// modes are not interconvertible in-place; the operator must
@@ -329,6 +353,10 @@ pub enum StateError {
     /// triage.
     #[error("invalid precondition: {what}")]
     InvalidPrecondition { what: &'static str },
+    /// A public box proof reached its bounded read budget. Older nodes can
+    /// need extra reads to recover child labels missing from the stored tree.
+    #[error("box proof exceeded the node read limit")]
+    BoxProofReadLimit,
     /// Internal invariant we expected to hold has been observed to
     /// fail. Treat as a bug in this codebase, not as bad input or DB
     /// corruption. `what` is a static label so the operator-facing
@@ -597,7 +625,7 @@ impl From<crate::wallet::WalletStoreError> for StateError {
 }
 
 impl StateError {
-    /// Whether this says that the database file is damaged, so that only a
+    /// Whether this says that the database or its tree is damaged, so that only a
     /// backup or a new sync helps. Locks, permissions and a full disk do not.
     pub fn is_damage(&self) -> bool {
         use std::io::ErrorKind;
@@ -615,7 +643,10 @@ impl StateError {
             }
         }
         match self {
-            Self::DbCorruption { .. } | Self::VotedParamsRowCorrupt { .. } => true,
+            Self::DbCorruption { .. }
+            | Self::VotedParamsRowCorrupt { .. }
+            | Self::TreeFilesDamaged { .. } => true,
+            Self::BlockFilesIo { error, .. } => io(error),
             Self::Db(error) => match &**error {
                 redb::Error::Corrupted(_) => true,
                 redb::Error::Io(error) => io(error),

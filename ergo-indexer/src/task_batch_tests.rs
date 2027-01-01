@@ -168,6 +168,35 @@ fn commit_observer(handle: &IndexerHandle) -> Arc<CommitObserver> {
 }
 
 #[test]
+fn observer_boundary_in_one_commit_does_not_filter_index_rows() {
+    #[derive(Default)]
+    struct Tail(Mutex<Vec<u32>>);
+    impl IndexerObserver for Tail {
+        fn observes(&self, height: u32, tip: u32, _rollback: Option<&HeaderId>) -> bool {
+            tip.saturating_sub(height) < 2
+        }
+        fn on_committed(&self, changes: BlockChanges) {
+            assert!(!changes.boxes.is_empty());
+            self.0.lock().unwrap().push(changes.height);
+        }
+    }
+    let blocks = corpus();
+    let (_tmp, handle, _chain, task) = setup(&blocks[..4]);
+    let tail = Arc::new(Tail::default());
+    let mut task = task.with_observer(tail.clone());
+    assert!(matches!(
+        unlimited_time(&mut task, 16),
+        IndexerPoll::Applied(4)
+    ));
+    assert_eq!(*tail.0.lock().unwrap(), [3, 4]);
+    let store = handle.store().unwrap();
+    assert_eq!(store.read_meta().unwrap().indexed_height, 4);
+    for height in 1..=4 {
+        assert!(store.read_undo(height).unwrap().is_some());
+    }
+}
+
+#[test]
 fn observed_mainnet_batch_and_rollback_publish_only_committed_row_changes() {
     use crate::events::BoxChangeKind;
     let blocks = corpus();
@@ -286,6 +315,75 @@ fn observed_failed_batch_and_failed_rollback_emit_nothing() {
         observer.seen.lock().unwrap().len(),
         3,
         "rollback abort emits no partial inverses"
+    );
+}
+
+#[test]
+fn request_holds_one_commit_across_apply_and_rollback() {
+    use ergo_indexer_types::{Page, SortDir};
+
+    let blocks = corpus();
+    let (_tmp, handle, chain, mut task) = setup(&blocks[..4]);
+    let first = handle.request_view().unwrap();
+    assert!(matches!(task.step(), IndexerPoll::Applied(1)));
+    // The view is acquired by the first read, not when routing the request.
+    let tip = first.indexed_tip().unwrap();
+    assert_eq!(tip, Some((1, blocks[0].header_id)));
+    let next_tx = first.health().unwrap().global_txs;
+    let next_box = first.health().unwrap().global_boxes;
+    let old_rent = first.storage_rent_eligible_total(4).unwrap();
+    assert!(matches!(task.step(), IndexerPoll::Applied(2)));
+    let second = handle.request_view().unwrap();
+    let tx = second.tx_by_global_index(next_tx).unwrap().unwrap();
+    let output = second.box_by_global_index(next_box).unwrap().unwrap();
+    let owner =
+        crate::segment_id::tree_hash_from_bytes(output.box_data.candidate.ergo_tree_bytes());
+    let page = Page {
+        offset: 0,
+        limit: 100,
+    };
+    let rows = second
+        .address_boxes_paged(&owner, page, SortDir::Asc)
+        .unwrap();
+    assert!(rows.contains(&output));
+    let clone = first.clone();
+    assert_eq!(clone.indexed_height(), 1);
+    assert_eq!(clone.indexed_tip().unwrap(), tip);
+    assert_eq!(clone.health().unwrap().global_txs, next_tx);
+    assert_eq!(clone.tx_by_id(&tx.id).unwrap(), None);
+    assert_eq!(clone.box_by_global_index(next_box).unwrap(), None);
+    assert_eq!(clone.storage_rent_eligible_total(4).unwrap(), old_rent);
+    assert!(clone.address_total_boxes(&owner).unwrap() < rows.len() as u64);
+
+    chain.tip.store(1, Ordering::Relaxed);
+    chain.headers.lock().unwrap().truncate(1);
+    assert!(matches!(task.step_batch(), IndexerPoll::RolledBack(2)));
+    assert_eq!(handle.indexed_tip().unwrap(), tip);
+    assert_eq!(handle.tx_by_id(&tx.id).unwrap(), None);
+    assert_eq!(
+        second.indexed_tip().unwrap(),
+        Some((2, blocks[1].header_id))
+    );
+    assert_eq!(second.tx_by_id(&tx.id).unwrap(), Some(tx));
+    assert_eq!(
+        second.address_total_boxes(&owner).unwrap(),
+        rows.len() as u64
+    );
+    assert_eq!(
+        second
+            .address_boxes_paged(&owner, page, SortDir::Asc)
+            .unwrap(),
+        rows
+    );
+    let rent = second
+        .storage_rent_eligible_paged(4, page, SortDir::Asc)
+        .unwrap();
+    assert!(rent
+        .iter()
+        .any(|row| row.global_box_index == output.global_index));
+    assert_eq!(
+        second.storage_rent_eligible_total(4).unwrap(),
+        rent.len() as u64
     );
 }
 
@@ -1174,6 +1272,23 @@ fn the_cache_stays_while_a_query_reads() {
     drop(reader);
     task.shrink_cache_at_tip(Duration::ZERO).unwrap();
     assert_eq!(cache_of(&handle), TIP_CACHE);
+}
+
+#[test]
+fn the_cache_can_reopen_after_the_last_request_reader_drops() {
+    let (_tmp, handle, _chain, mut task) = synced_index(BUDGET);
+    let request = handle.request_view().unwrap();
+    let worker = request.clone();
+    let tip = worker.indexed_tip().unwrap();
+    drop(request);
+    task.shrink_cache_at_tip(Duration::ZERO).unwrap();
+    assert_eq!(cache_of(&handle), SYNC_CACHE);
+    assert_eq!(worker.indexed_tip().unwrap(), tip);
+    drop(worker);
+    let queued = handle.request_view().unwrap();
+    task.shrink_cache_at_tip(Duration::ZERO).unwrap();
+    assert_eq!(cache_of(&handle), TIP_CACHE);
+    assert_eq!(queued.indexed_tip().unwrap(), tip);
 }
 
 #[test]

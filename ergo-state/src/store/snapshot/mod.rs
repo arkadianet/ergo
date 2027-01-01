@@ -23,7 +23,6 @@ mod lazy;
 
 pub use file::{SnapshotFile, SnapshotFileError};
 
-use redb::ReadableDatabase;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -43,13 +42,14 @@ use redb::{Database, ReadTransaction, ReadableTable};
 
 use super::meta::StateMeta;
 use super::{
-    StateError, StateStore, AVL_NODES, BLOCK_SECTIONS, CHAIN_STATE_META, HEADERS,
-    HEADER_CHAIN_INDEX, MODE2_TRUST_FIRST_EPOCH_KEY, STATE_META,
+    sections, StateError, StateStore, CHAIN_STATE_META, HEADERS, HEADER_CHAIN_INDEX,
+    MODE2_TRUST_FIRST_EPOCH_KEY, STATE_META,
 };
 use crate::active_params;
 use crate::avl::hydrate::{batch_avl_prover_from_tree, hydrate_tree_from_fetch};
 use crate::avl::node::{AvlNode, NodeId, NULL_NODE};
 use crate::chain::ChainStateMeta;
+use crate::tree_files::NodeReader;
 
 /// Nodes [`CommittedSnapshot::prove_boxes`] reads at most. A path has about 30
 /// of them; more are read only below nodes that an old version stored without
@@ -71,6 +71,10 @@ pub struct CommittedSnapshot {
     #[allow(dead_code)]
     db: Arc<Database>,
     txn: ReadTransaction,
+    _pin: Option<crate::block_files::Pin>,
+    /// The state tree at the block of `txn`.
+    nodes: NodeReader,
+    block_files: Option<Arc<crate::block_files::BlockFiles>>,
     chain_state: ChainStateMeta,
     state_meta: StateMeta,
 }
@@ -96,7 +100,17 @@ impl CommittedSnapshot {
     /// commit-atomicity violation and returns `Err(DbCorruption)`, as does
     /// physical corruption of either row.
     pub(crate) fn open(db: &Arc<Database>) -> Result<Option<Self>, StateError> {
-        let txn = db.begin_read()?;
+        Self::open_with_blocks(db, crate::block_files::of(db), None)
+    }
+
+    pub(crate) fn open_with_blocks(
+        db: &Arc<Database>,
+        block_files: Option<Arc<crate::block_files::BlockFiles>>,
+        offline_path: Option<&std::path::Path>,
+    ) -> Result<Option<Self>, StateError> {
+        let pin = block_files.as_ref().map(|f| f.pin());
+        let files = crate::redb_util::tree_files_of(db);
+        let (txn, nodes) = NodeReader::begin_at(db, files.as_deref(), offline_path)?;
 
         // Read both committed-metadata rows up front so we can distinguish a
         // fresh, pre-genesis store (BOTH absent → `Ok(None)`) from corruption
@@ -128,7 +142,10 @@ impl CommittedSnapshot {
                 let state_meta = StateMeta::deserialize(&sm)?;
                 Ok(Some(Self {
                     db: db.clone(),
+                    block_files,
                     txn,
+                    _pin: pin,
+                    nodes,
                     chain_state,
                     state_meta,
                 }))
@@ -274,26 +291,27 @@ impl CommittedSnapshot {
     /// `StateStore::get_block_section`. Used by the candidate builder for
     /// the parent extension and the emission-box lookup.
     pub fn block_section(&self, modifier_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
-        let table = match self.txn.open_table(BLOCK_SECTIONS) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        match table.get(modifier_id.as_slice())? {
-            Some(g) => Ok(Some(g.value().to_vec())),
-            None => Ok(None),
-        }
+        sections::read_with(&self.txn, self.block_files.as_deref(), modifier_id)
+    }
+
+    /// Group transactions-section reads under this snapshot's file pin.
+    /// Results correspond to the input positions, including duplicates.
+    pub fn read_transactions(
+        &self,
+        requests: &[sections::TransactionRead],
+    ) -> Result<Vec<Option<Vec<u8>>>, StateError> {
+        sections::open_with(&self.txn, self.block_files.as_deref())?.transactions(requests)
     }
 
     /// Look up the serialized bytes of an unspent box by id within this
     /// snapshot's one held read transaction. Delegates to the shared
-    /// `crate::reader::lookup_box_in_txn` so the descent is **byte-identical**
+    /// `crate::reader::lookup_box_at` so the descent is **byte-identical**
     /// to `ChainStoreReader::lookup_box` (same `parse_walk_node`, which ignores
     /// balance/label bytes irrelevant to descent). `Ok(None)` for an empty tree
     /// or absent key; `Err(DbCorruption)` for a missing/malformed node or a
     /// null internal child.
     pub fn lookup_box(&self, box_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
-        crate::reader::lookup_box_in_txn(&self.txn, self.state_meta.root_node_id, box_id)
+        crate::reader::lookup_box_at(&self.nodes, self.state_meta.root_node_id, box_id)
     }
 
     /// The last 10 applied-chain headers, tip-first (index 0 = the
@@ -393,8 +411,6 @@ impl CommittedSnapshot {
             });
         }
         let height = self.state_meta.tree_height;
-        let nodes = self.txn.open_table(AVL_NODES)?;
-
         // Sequential preload, then build from RAM. The structural hydrate below
         // (`hydrate_tree_from_fetch`) is a root-to-leaf DFS keyed by child
         // NodeId, and NodeIds are NOT tree-local — so fetching each node
@@ -403,7 +419,7 @@ impl CommittedSnapshot {
         // pages are cold and each lookup faults one scattered 4 KiB read from
         // swap; a full hydrate then degrades from ~seconds to minutes (observed
         // ~500 major faults/s on the mainnet archival node). Instead we stream
-        // the whole `AVL_NODES` table once in key order — a single sequential,
+        // the whole tree once in the order of the ids — a single sequential,
         // readahead-friendly scan — into a map, then build the tree from RAM
         // with no further disk I/O.
         //
@@ -423,10 +439,10 @@ impl CommittedSnapshot {
         // lands here.
         let mut node_map: std::collections::BTreeMap<NodeId, AvlNode> =
             std::collections::BTreeMap::new();
-        for entry in nodes.iter()? {
-            let (k, v) = entry?;
-            node_map.insert(k.value(), super::node_from_bytes(v.value())?);
-        }
+        self.nodes.scan(|id, node| {
+            node_map.insert(id, super::node_from_bytes(node)?);
+            Ok(())
+        })?;
         let node_map = std::cell::RefCell::new(node_map);
         let fetch = |id: NodeId| -> Result<AvlNode, StateError> {
             node_map
@@ -481,8 +497,10 @@ impl CommittedSnapshot {
     /// what `UtxoStateReader.generateBatchProofForBoxes` of the Scala node
     /// returns, and it verifies against [`Self::state_root`].
     ///
-    /// Loads only the paths to the boxes. The ids of 32 zero bytes and of 32
-    /// `0xff` bytes are the ends of the key space; no proof exists for them.
+    /// Reads the paths to the boxes and any missing sibling labels. On old
+    /// stores rebuilding labels may exceed the work bound and return
+    /// [`StateError::BoxProofReadLimit`]. The ids of 32 zero bytes and of 32
+    /// `0xff` bytes are the ends of the key space and have no proof.
     pub fn prove_boxes(&self, box_ids: &[[u8; 32]]) -> Result<Vec<u8>, StateError> {
         let (_root, proof, nodes_read) = lazy::prove_within(
             self,

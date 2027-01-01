@@ -627,6 +627,9 @@ impl SyncExecutor {
                         .section_copies_mut()
                         .forget_header(&processed.header_id);
                     self.record_applied_block(processed.header_id);
+                    if let (Some(feed), Some(block)) = (&self.index_feed, processed.source) {
+                        feed(block);
+                    }
                     progressed = true;
                     if processed.height % 100 == 0 {
                         info!(height = processed.height, "block applied");
@@ -844,7 +847,7 @@ impl SyncExecutor {
         ];
         store
             .reader_handle()
-            .block_sections_exist(&ids[..if needs_proofs { 3 } else { 2 }])
+            .sections_available_for_apply(&ids[..if needs_proofs { 3 } else { 2 }])
     }
 
     /// The complete stored chain with the most total work, if it has more

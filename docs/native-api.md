@@ -61,31 +61,39 @@ Send `next_cursor` back as `cursor`, with the same other parameters, until it is
 `null`. A cursor has no meaning of its own and belongs to the list, order and
 filter it came from. A `limit` above the cap is lowered to it.
 
-The next page starts after the last row of this one, not at a count of rows, so
-a block that arrives between two pages neither repeats a row nor hides one. A
-page can hold fewer rows than `limit` and still have a next one: go by
-`next_cursor`.
+The next page starts after the last row of this one. With the default
+`order=desc`, new blocks arrive ahead of the cursor. Read the first page again
+to see them. With `order=asc`, new blocks can appear on later pages. Follow
+`next_cursor` even when a page has fewer rows than `limit`.
 
-Feeds with sequence numbers (`events`, `events/replay`, `diagnostics/activity`)
-are read differently, because they never end: send the last number you have as
-`since`. They answer `items` too.
+For `events` and `events/replay`, send the last sequence number you have as
+`since`. For `diagnostics/activity`, send the previous page's `session_id` as
+`session` and its `next_seq` as `since`. A nonzero `since` without a session
+gets `400 invalid_params`. These feeds return `items` too.
 
 ## Errors
 
-Every error has the same envelope:
+A request to an unknown native route usually gets HTTP 404 with a flat body
+such as `{"error":404,"reason":"not-found","detail":"…"}`. Protected prefixes
+can require a key before dispatch.
+
+A native route reports errors in this envelope.
 
 ```json
 { "error": { "reason": "indexer_disabled", "message": "…", "detail": "…" } }
 ```
 
-`reason` is stable: program against it, not against the text. The status follows
-from it: 400 for a wrong request, 401 without a valid `api_key`, 404 for an
-unknown thing (`box_not_found`), 409 for something switched off (`*_disabled`)
-or an extra index that is not ready (`indexer_syncing`),
-429 with `Retry-After` for too many requests, 503 for something not available at
-the moment, 504 for a timeout. After a reorganization the extra index stands at a
-replaced block for a moment; until it has followed, what it says of that block is
-`503 overloaded` with `Retry-After: 1`, not an answer that is no longer true.
+Use the stable `reason` field in client code. Status codes include 400 for a
+wrong request, 401 without a valid `api_key`, 404 for an unknown resource
+(`box_not_found`), 409 for something switched off (`*_disabled`) or an extra
+index that is catching up (`indexer_syncing`), 503 for a temporary outage and
+504 for a timeout.
+
+A rate limit returns 429 with `Retry-After`. Other 429 responses, such as
+`connection_limit` for too many WebSocket connections, may omit that header.
+After a reorganization the extra index may still point to a replaced block.
+Queries for it return `503 overloaded` with `Retry-After: 1` until the index
+catches up.
 
 ## Access
 
@@ -102,6 +110,11 @@ With `[api.script] require_api_key = true`, `script/*` and `transactions/check`
 need the key too, since both run scripts the caller sends. Operator and admin routes need the
 `api_key` header; a named key needs the scope of the route. Without a configured
 key they stay closed.
+
+To check a key of any scope, send it to `GET /api/v1/node/credentials/self`.
+A valid key gets `200` and only `{"authenticated":true}`. A missing, invalid
+or revoked key gets `401`. After too many wrong keys, wait for the number
+of seconds in the `Retry-After` header of the `429` response.
 
 ## Box proofs
 
@@ -120,6 +133,13 @@ that header. `present` and `state_root` only repeat what the proof and the
 header say. `POST /utxo/getBoxesBinaryProof` gives the same proof in the form of
 the Scala node: the request is the list of ids, the answer the proof as a hex
 string, and the response header `X-Ergo-Header-Id` names the block.
+
+Both routes limit a proof to 200,000 state node reads. An older database can
+need extra reads to recover missing child labels, even for a single box. When
+the limit is reached the native route returns HTTP 422 with
+`box_proof_read_limit`. The compatibility route returns HTTP 422 with
+`box-proof-read-limit`. Try fewer boxes or a different node. Repeating the
+same request against the same state can hit the limit again.
 
 ## Addresses that changed in 0.19.0
 

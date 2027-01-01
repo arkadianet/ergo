@@ -11,6 +11,7 @@ use redb::ReadableDatabase;
 
 use super::section_removal::{self, RETRY_AFTER, SAVE_POSITION_EVERY};
 use super::{AdProofsApplyPolicy, SectionRemovalLimits, StateError, StateStore};
+use crate::block_files::{AppliedProof, Downloads};
 use ergo_ser::modifier_id::TYPE_AD_PROOFS;
 
 /// Scala's default `adProofsSuffixLength`, measured from the best known header.
@@ -46,6 +47,13 @@ impl StateStore {
         self.ad_proof_removal.enabled = remove_expired;
     }
 
+    /// First height the background proof-removal pass has not checked yet.
+    /// Consumers of stored section sizes must account for the actual sweep,
+    /// which can take many ticks to reach the configured retention boundary.
+    pub fn ad_proof_scan_position(&self) -> u32 {
+        self.ad_proof_removal.next.unwrap_or(1)
+    }
+
     /// Lowest height whose AD proof is kept, `None` when none is.
     fn lowest_kept_ad_proof(&self) -> Option<u32> {
         let length = self.ad_proofs_suffix_length?;
@@ -63,6 +71,28 @@ impl StateStore {
             && self
                 .lowest_kept_ad_proof()
                 .is_some_and(|lowest| height >= lowest)
+    }
+
+    /// Header selection can advance between download and application.
+    /// Make the decision once at apply time for both persistence paths.
+    pub(super) fn proof_for_publication(
+        &self,
+        height: u32,
+        generated: Option<super::AdProofsRow>,
+        downloads: &Downloads,
+    ) -> AppliedProof {
+        if let Some(row) = generated {
+            // finish_checked_proof has already checked the encoded size and suffix.
+            return AppliedProof::Generated(row);
+        }
+        if downloads
+            .iter()
+            .any(|s| s.kind == TYPE_AD_PROOFS && self.keeps_ad_proofs(height, s.bytes.len()))
+        {
+            AppliedProof::Downloaded
+        } else {
+            AppliedProof::Omit
+        }
     }
 
     /// Whether to write a section: everything except an AD proof the store
@@ -111,29 +141,42 @@ impl StateStore {
         limits: SectionRemovalLimits,
         now: Instant,
     ) -> Result<usize, StateError> {
-        // Blocks above the applied tip are left alone.
-        let applied_end = self.chain_state.best_full_block_height.saturating_add(1);
+        // The foreground can be ahead of the worker. Only advance the
+        // cursor across heights whose sections this snapshot could see.
+        let read_txn = self.db.begin_read()?;
+        let committed = crate::reader::committed_tip_in(&read_txn)?.map_or(0, |(h, _)| h);
+        let applied_end = self
+            .chain_state
+            .best_full_block_height
+            .min(committed)
+            .saturating_add(1);
         let end = self
             .lowest_kept_ad_proof()
             .map_or(applied_end, |lowest| lowest.min(applied_end));
-        let read_txn = self.db.begin_read()?;
         let start = match self.ad_proof_removal.next {
-            // After a rollback, blocks are applied again at searched heights.
-            Some(next) => next.min(applied_end),
+            Some(next) => next,
             None => {
                 let saved =
                     section_removal::saved_position(&read_txn, AD_PROOFS_REMOVED_BELOW_KEY)?;
                 self.ad_proof_removal.saved = saved;
                 saved
             }
-        };
+        }
+        // After a rollback, blocks are applied again at searched heights.
+        .min(applied_end);
         if start >= end {
             self.ad_proof_removal.next = Some(start);
             return Ok(0);
         }
 
-        let Some(found) =
-            section_removal::find(&read_txn, start..end, &[TYPE_AD_PROOFS], limits, now)?
+        let Some(found) = section_removal::find(
+            &self.block_files,
+            &read_txn,
+            start..end,
+            &[TYPE_AD_PROOFS],
+            limits,
+            now,
+        )?
         else {
             return Ok(0);
         };
@@ -145,7 +188,8 @@ impl StateStore {
                 &self.db,
                 &found.ids,
                 AD_PROOFS_REMOVED_BELOW_KEY,
-                found.next,
+                start..found.next,
+                true,
             )?;
             self.ad_proof_removal.saved = found.next;
         }

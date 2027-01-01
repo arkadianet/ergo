@@ -84,3 +84,28 @@ test('a node without a search index is not asked about it on every tick', async 
   assert.deepEqual(asked, ['/api/v1/indexer/status']);
   assert.equal(requestsLimited(Date.now() + 60_000), false);
 });
+
+test('configured votes stay with the key used to read them while the public result is pending', async () => {
+  const configured = [{ parameter_id: 2, target: 5 }];
+  try {
+    for (const next of ['operator-key', null, 'new-key']) {
+      key = 'operator-key';
+      let finishPublic;
+      globalThis.fetch = async (path) => {
+        if (path === '/api/v1/voting/operator-votes') return Response.json({ items: configured });
+        assert.equal(path, '/api/v1/voting/votes');
+        return new Promise((resolve) => { finishPublic = resolve; });
+      };
+      const pending = api.votes();
+      await new Promise(setImmediate);
+      key = next;
+      finishPublic(Response.json({ height: 101 }));
+      assert.deepEqual(await pending, {
+        height: 101,
+        configured_votes: next === 'operator-key' ? configured : null,
+      });
+    }
+  } finally {
+    key = null;
+  }
+});

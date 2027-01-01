@@ -4,7 +4,7 @@
 //!
 //! Sibling of `mod.rs`.
 
-use super::{OwnedBlockOutput, OwnedBlockTxData, StateError, BLOCK_SECTIONS, CHAIN_INDEX, HEADERS};
+use super::{sections, OwnedBlockOutput, OwnedBlockTxData, StateError, CHAIN_INDEX, HEADERS};
 use crate::wallet::scan::RescanReadError;
 use crate::wallet::WalletStoreError;
 use redb::ReadableDatabase;
@@ -21,6 +21,7 @@ pub(crate) enum WalletBlockSections {
 /// transactions could otherwise pair a height with a different block's txs).
 pub(crate) fn build_wallet_block_txs_from_read_txn_classified(
     read_txn: &redb::ReadTransaction,
+    files: Option<&crate::block_files::BlockFiles>,
     header_id: &[u8; 32],
 ) -> Result<WalletBlockSections, StateError> {
     use ergo_primitives::reader::VlqReader;
@@ -53,15 +54,8 @@ pub(crate) fn build_wallet_block_txs_from_read_txn_classified(
     );
 
     // Read the block-transactions section bytes.
-    let bt_bytes = match read_txn.open_table(BLOCK_SECTIONS) {
-        Ok(t) => match t.get(bt_id.as_slice())? {
-            Some(g) => g.value().to_vec(),
-            None => return Ok(WalletBlockSections::MissingBlockTransactions),
-        },
-        Err(redb::TableError::TableDoesNotExist(_)) => {
-            return Ok(WalletBlockSections::MissingBlockTransactions);
-        }
-        Err(e) => return Err(e.into()),
+    let Some(bt_bytes) = sections::read_with(read_txn, files, &bt_id)? else {
+        return Ok(WalletBlockSections::MissingBlockTransactions);
     };
 
     // Parse the block transactions. Trusted: these are the node's own applied
@@ -173,15 +167,18 @@ pub fn block_txs_for_wallet_at_height(
     db: &redb::Database,
     height: u32,
 ) -> Result<Option<([u8; 32], Vec<OwnedBlockTxData>)>, RescanReadError> {
+    let files = crate::block_files::of(db);
+    let _pin = files.as_ref().map(|f| f.pin());
     let read_txn = db
         .begin_read()
         .map_err(|e| rescan_error(height, e.into()))?;
-    block_txs_for_wallet_at_height_in_read_txn(&read_txn, height)
+    block_txs_for_wallet_at_height_in_read_txn(&read_txn, files.as_deref(), height)
 }
 
 #[allow(clippy::type_complexity)]
 pub(crate) fn block_txs_for_wallet_at_height_in_read_txn(
     read_txn: &redb::ReadTransaction,
+    files: Option<&crate::block_files::BlockFiles>,
     height: u32,
 ) -> Result<Option<([u8; 32], Vec<OwnedBlockTxData>)>, RescanReadError> {
     // Read from CHAIN_INDEX (full-block applied chain).
@@ -211,7 +208,7 @@ pub(crate) fn block_txs_for_wallet_at_height_in_read_txn(
     // header_id and the block txs are read from one consistent snapshot — a
     // reorg between two separate transactions could pair the height with a
     // different block's transactions.
-    match build_wallet_block_txs_from_read_txn_classified(read_txn, &header_id) {
+    match build_wallet_block_txs_from_read_txn_classified(read_txn, files, &header_id) {
         Ok(WalletBlockSections::Found(txs)) => Ok(Some((header_id, txs))),
         Ok(WalletBlockSections::MissingBlockTransactions) => Ok(None),
         Ok(WalletBlockSections::MissingHeader) => Err(RescanReadError::Corrupt {

@@ -199,9 +199,105 @@ pub(crate) fn undo_log_key(height: u32, header_id: &[u8; 32]) -> [u8; 36] {
     key
 }
 
+/// Bytes of an undo entry in one row, so that a row fits a page of 4 KiB. A
+/// longer value gets pages of its own in redb, and as many as the next power of
+/// two: 256 KiB for the 164 KiB of a usual block.
+const PART: usize = 3_900;
+
+/// Keys of the parts of an entry: its own key and the number of the part.
+fn part_keys(key: &[u8]) -> std::ops::RangeInclusive<Vec<u8>> {
+    let last = [key, &u32::MAX.to_be_bytes()].concat();
+    [key, &[0; 4]].concat()..=last
+}
+
+pub(crate) fn insert_undo(
+    table: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
+    key: &[u8],
+    entry: &[u8],
+) -> Result<(), redb::StorageError> {
+    let mut key = part_keys(key).start().clone();
+    let number_at = key.len() - 4;
+    for (number, part) in entry.chunks(PART).enumerate() {
+        key[number_at..].copy_from_slice(&(number as u32).to_be_bytes());
+        table.insert(key.as_slice(), part)?;
+    }
+    Ok(())
+}
+
+/// The bytes of an undo entry. Versions before 0.20 stored it as one row.
+pub(crate) fn read_undo(
+    table: &impl redb::ReadableTable<&'static [u8], &'static [u8]>,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>, StateError> {
+    if let Some(whole) = table.get(key)? {
+        return Ok(Some(whole.value().to_vec()));
+    }
+    let mut entry = Vec::new();
+    let keys = part_keys(key);
+    for (number, row) in table
+        .range(keys.start().as_slice()..=keys.end().as_slice())?
+        .enumerate()
+    {
+        let (part, bytes) = row?;
+        if part.value()[key.len()..] != (number as u32).to_be_bytes() {
+            return Err(StateError::DbCorruption {
+                table: "undo_log",
+                key: hex::encode(key),
+                reason: format!("part {number} is missing"),
+            });
+        }
+        entry.extend_from_slice(bytes.value());
+    }
+    Ok((!entry.is_empty()).then_some(entry))
+}
+
+pub(crate) fn remove_undo(
+    table: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
+    key: &[u8],
+) -> Result<(), redb::StorageError> {
+    table.remove(key)?;
+    let keys = part_keys(key);
+    table.retain_in(keys.start().as_slice()..=keys.end().as_slice(), |_, _| {
+        false
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_entry_is_stored_in_parts_and_an_old_one_is_still_read() {
+        use crate::store::UNDO_LOG;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = redb::Database::create(dir.path().join("undo.redb")).unwrap();
+        let write = crate::begin_write_qr(&db).unwrap();
+        let mut table = write.open_table(UNDO_LOG).unwrap();
+        let keys: Vec<_> = (0..4u32)
+            .map(|n| undo_log_key(7 + n / 2, &[n as u8; 32]))
+            .collect();
+        let entry = |n: usize| vec![n as u8 + 1; [1, PART, PART + 1, 300 * PART + 5][n]];
+        for (n, key) in keys.iter().enumerate() {
+            assert!(read_undo(&table, key).unwrap().is_none());
+            insert_undo(&mut table, key, &entry(n)).unwrap();
+        }
+        table
+            .insert([5; 36].as_slice(), [9; 9000].as_slice())
+            .unwrap();
+        for (n, key) in keys.iter().enumerate() {
+            assert_eq!(read_undo(&table, key).unwrap().unwrap(), entry(n));
+        }
+        assert_eq!(read_undo(&table, &[5; 36]).unwrap().unwrap(), [9; 9000]);
+        remove_undo(&mut table, &keys[3]).unwrap();
+        remove_undo(&mut table, &[5; 36]).unwrap();
+        assert!(read_undo(&table, &keys[3]).unwrap().is_none());
+        assert!(read_undo(&table, &[5; 36]).unwrap().is_none());
+        assert_eq!(read_undo(&table, &keys[2]).unwrap().unwrap(), entry(2));
+        let missing = [&keys[2][..], &[0; 4]].concat();
+        table.remove(missing.as_slice()).unwrap();
+        assert!(read_undo(&table, &keys[2]).is_err());
+    }
 
     fn empty_undo_entry_bytes() -> Vec<u8> {
         UndoEntry {

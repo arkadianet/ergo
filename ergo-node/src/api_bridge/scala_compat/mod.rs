@@ -47,7 +47,7 @@ pub struct ScalaCompatBridge {
     difficulty_params: ergo_chain_spec::DifficultyParams,
     fee_ranking: std::sync::Mutex<Option<pool_fee_stats::PoolFeeRankingCache>>,
     /// The extra index, when it is enabled.
-    indexer: Option<ergo_indexer::IndexerHandle>,
+    indexer: Option<Arc<dyn ergo_indexer::IndexerQuery>>,
 }
 
 /// One state of the pool, with its ranking when there is a fee model.
@@ -77,7 +77,7 @@ impl ScalaCompatBridge {
     }
 
     /// Report the extra index in `/info` as `isExplorer`.
-    pub fn with_indexer(mut self, indexer: Option<ergo_indexer::IndexerHandle>) -> Self {
+    pub fn with_indexer(mut self, indexer: Option<Arc<dyn ergo_indexer::IndexerQuery>>) -> Self {
         self.indexer = indexer;
         self
     }
@@ -331,7 +331,6 @@ impl NodeChainQuery for ScalaCompatBridge {
             // Clients call `/blockchain/*` only when this is set. True while
             // the index syncs, when those routes say so; false once it halted.
             is_explorer: self.indexer.as_ref().is_some_and(|indexer| {
-                use ergo_indexer::IndexerQuery;
                 !matches!(indexer.status(), ergo_indexer::IndexerStatus::Halted(_))
             }),
             last_seen_message_time: snap.last_seen_message_unix_ms,
@@ -1400,7 +1399,10 @@ impl NodeChainQuery for ScalaCompatBridge {
         else {
             return Ok(None);
         };
-        let proof = state.prove_boxes(box_ids).map_err(unavailable)?;
+        let proof = state.prove_boxes(box_ids).map_err(|error| match error {
+            ergo_state::store::StateError::BoxProofReadLimit => ChainReadError::BoxProofReadLimit,
+            other => unavailable(other),
+        })?;
         let present = box_ids
             .iter()
             .map(|id| Ok(state.lookup_box(id)?.is_some()))
@@ -1764,7 +1766,13 @@ mod votes_history_tests {
             let info = bridge_value_for_network(
                 Network::Mainnet,
                 crate::config::StateType::Utxo,
-                |bridge| bridge.with_indexer(indexer).info(),
+                |bridge| {
+                    bridge
+                        .with_indexer(
+                            indexer.map(|i| Arc::new(i) as Arc<dyn ergo_indexer::IndexerQuery>),
+                        )
+                        .info()
+                },
             );
             assert_eq!(info.is_explorer, expected);
         }

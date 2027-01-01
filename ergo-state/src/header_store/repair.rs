@@ -56,10 +56,11 @@ fn entry(id: [u8; 32], height: u32, score: &[u8]) -> BestHeaderEntry {
 
 fn missing_sections(
     tx: &ReadTransaction,
+    files: Option<&crate::block_files::BlockFiles>,
     plan: &ClearInvalidPlan,
     digest: bool,
 ) -> Result<usize, StateError> {
-    let sections = match tx.open_table(BLOCK_SECTIONS) {
+    let sections = match sections::open_with(tx, files) {
         Ok(t) => Some(t),
         Err(redb::TableError::TableDoesNotExist(_)) => None,
         Err(e) => return Err(e.into()),
@@ -79,7 +80,7 @@ fn missing_sections(
             .take(if digest { 3 } else { 2 })
         {
             if let Some(table) = &sections {
-                if table.get(section.as_slice())?.is_some() {
+                if table.contains(section)? {
                     continue;
                 }
             }
@@ -92,7 +93,17 @@ fn missing_sections(
 /// Infer rejection roots even on old stores. Walk the height index only from
 /// each root, keeping orphan children and cutting off PoW-invalid subtrees.
 pub fn inspect_repair(
+    path: &std::path::Path,
     tx: &ReadTransaction,
+    keep_versions: Option<u32>,
+) -> Result<RepairReport, StateError> {
+    let files = crate::block_files::BlockFiles::offline(tx, path)?;
+    inspect_with(tx, files.as_deref(), keep_versions)
+}
+
+fn inspect_with(
+    tx: &ReadTransaction,
+    files: Option<&crate::block_files::BlockFiles>,
     keep_versions: Option<u32>,
 ) -> Result<RepairReport, StateError> {
     let tip = inspect_tip(tx)?;
@@ -169,7 +180,8 @@ pub fn inspect_repair(
             Err(StateError::ClearInvalidRefused { reason }) => Some(reason),
             Err(e) => return Err(e),
         };
-        let missing = match missing_sections(tx, &plan, report.backend == "digest-verifier") {
+        let missing = match missing_sections(tx, files, &plan, report.backend == "digest-verifier")
+        {
             Ok(n) => Some(n),
             Err(StateError::ClearInvalidRefused { .. }) if refusal.is_some() => None,
             Err(e) => return Err(e),
@@ -207,6 +219,7 @@ pub fn inspect_repair(
 /// Check uniqueness again with the writer lock held. A different root must
 /// never be substituted between the read-only open and the exclusive open.
 pub fn apply_repair(
+    path: &std::path::Path,
     db: &Database,
     header: Option<[u8; 32]>,
     expected: [u8; 32],
@@ -214,7 +227,11 @@ pub fn apply_repair(
 ) -> Result<RepairReport, StateError> {
     let write = crate::begin_write_qr(db)?;
     let tx = db.begin_read()?;
-    let mut report = inspect_repair(&tx, keep_versions)?;
+    let mut report = if let Some(files) = crate::block_files::of(db) {
+        inspect_with(&tx, Some(&files), keep_versions)?
+    } else {
+        inspect_repair(path, &tx, keep_versions)?
+    };
     if report.select(header) != Some(expected) {
         return Err(preflight::refused("eligible roots changed, inspect again"));
     }

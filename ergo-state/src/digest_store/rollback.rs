@@ -162,8 +162,10 @@ impl DigestStateStore {
                 }
             })?;
         }
+        self.block_files.rollback(&write_txn, target_height)?;
         write_txn.commit()?;
 
+        self.commits.rolled_back(self.height());
         self.root_digest = restored_root;
         self.chain_state = restored_chain_state;
         self.refresh_cached_params_post_commit();

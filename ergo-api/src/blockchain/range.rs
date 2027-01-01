@@ -14,8 +14,9 @@
 //! id field on `IndexedErgoBox`). A computation failure there surfaces
 //! as 500, consistent with the `box/byId` failure-mode shape.
 
-use axum::extract::{Query, State};
+use axum::extract::Query;
 use axum::response::{IntoResponse, Response};
+use axum::Extension;
 use axum::Json;
 
 use super::{internal_error, resolve_page, BlockchainState, PagedQuery};
@@ -29,23 +30,21 @@ fn render_transaction_range(state: &BlockchainState, q: PagedQuery) -> Response 
     };
     let txs = match state.indexer.txs_latest_paged(page) {
         Ok(value) => value,
-        Err(error) => {
-            return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
-        }
+        Err(error) => return super::index_error(&error),
     };
     let ids: Vec<String> = txs.iter().map(|tx| hex::encode(tx.id.as_bytes())).collect();
     Json(ids).into_response()
 }
 
 pub async fn transaction_range_get_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Query(q): Query<PagedQuery>,
 ) -> Response {
     render_transaction_range(&state, q)
 }
 
 pub async fn transaction_range_post_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Query(q): Query<PagedQuery>,
 ) -> Response {
     render_transaction_range(&state, q)
@@ -58,9 +57,7 @@ fn render_box_range(state: &BlockchainState, q: PagedQuery) -> Response {
     };
     let boxes = match state.indexer.boxes_latest_paged(page) {
         Ok(value) => value,
-        Err(error) => {
-            return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
-        }
+        Err(error) => return super::index_error(&error),
     };
     let ids: Result<Vec<String>, String> = boxes
         .iter()
@@ -78,14 +75,14 @@ fn render_box_range(state: &BlockchainState, q: PagedQuery) -> Response {
 }
 
 pub async fn box_range_get_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Query(q): Query<PagedQuery>,
 ) -> Response {
     render_box_range(&state, q)
 }
 
 pub async fn box_range_post_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Query(q): Query<PagedQuery>,
 ) -> Response {
     render_box_range(&state, q)

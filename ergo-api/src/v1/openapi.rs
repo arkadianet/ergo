@@ -49,6 +49,7 @@ Use BigInt with a lossless parser and send them in queries as decimal text."
         crate::v1::operator::node::liveness,
         crate::v1::operator::node::readiness,
         crate::v1::operator::node::credentials,
+        crate::v1::operator::node::credential_self,
         crate::v1::operator::node::revoke_credential,
         crate::v1::operator::node::config_get,
         crate::v1::operator::node::config_patch,

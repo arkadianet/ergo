@@ -6,10 +6,9 @@
 //! resolution from silently losing valid old txs when a later check
 //! (budget, capacity) rejects the new candidate.
 //!
-//! Validation is behind the [`Validator`] trait for clean test
-//! isolation. Production wires it to
-//! `ergo_validation::validate_transaction_parsed`; the
-//! [`MockValidator`] below is the unit-test counterpart.
+//! Production uses [`Validator`] to call
+//! `ergo_validation::validate_transaction_parsed`. Unit tests and builds
+//! with the `test-support` feature can use `MockValidator`.
 
 use std::sync::Arc;
 use std::time::Instant;

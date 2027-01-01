@@ -8,6 +8,8 @@
 //! one at a time as a synced node receives them. Each prints one JSON line
 //! with wall time, CPU seconds, bytes written, durable flushes and peak memory
 //! for the measured part. Only use databases made for this purpose.
+use sha2::{Digest, Sha256};
+
 use ergo_state::{chain::ChainStateMeta, store::StateStore, ChainStateRead, StateBackendKind};
 use ergo_sync::{coordinator::Action, coordinator::SyncCoordinator, executor::SyncExecutor};
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
@@ -93,6 +95,9 @@ enum Command {
     /// Compare the target with the source: every header, the applied chain and
     /// the state root of the applied tip.
     Check,
+    /// Hash the nodes of the target's state tree, in the order of their ids.
+    /// Reads the table of versions before 0.20 as well.
+    Tree,
     Tip {
         #[arg(long)]
         blocks: u32,
@@ -471,6 +476,29 @@ fn remove_above(path: &Path, height: u32, sections_to: Option<u32>) -> Result<()
     Ok(())
 }
 
+fn hash_tree(path: &Path) -> Result<serde_json::Value> {
+    let db = redb::Database::builder()
+        .set_cache_size(64 << 20)
+        .open_read_only(path)?;
+    let tx = db.begin_read()?;
+    let tip = ergo_state::maintenance::inspect_tip(&tx)?;
+    let nodes = ergo_state::maintenance::NodeReader::open_offline(path, &tx)?;
+    let mut hash = Sha256::new();
+    let (mut count, mut bytes) = (0u64, 0u64);
+    nodes.scan(|id, node| {
+        hash.update(id.to_be_bytes());
+        hash.update((node.len() as u64).to_be_bytes());
+        hash.update(node);
+        count += 1;
+        bytes += node.len() as u64;
+        Ok(())
+    })?;
+    Ok(
+        serde_json::json!({"mode": "tree", "height": tip.height, "root": tip.state_root,
+        "nodes": count, "bytes": bytes, "sha256": hex::encode(hash.finalize())}),
+    )
+}
+
 fn check(cli: &Cli, source: &Source) -> Result<serde_json::Value> {
     let (headers, blocks, root) = {
         let mut store = open(cli)?;
@@ -537,8 +565,14 @@ fn main() -> Result<()> {
             .init();
     }
     let cli = Cli::parse();
+    if matches!(cli.command, Command::Tree) {
+        let path = cli.target.as_ref().ok_or("--target")?.join("state.redb");
+        println!("{}", hash_tree(&path)?);
+        return Ok(());
+    }
     let source = Source::open(cli.source.as_deref().ok_or("--source")?)?;
     match cli.command {
+        Command::Tree => unreachable!("done above"),
         Command::Headers { count, batch } => {
             let mut node = Node::boot(&cli, &source, Some(500))?;
             let from = node.header_height();

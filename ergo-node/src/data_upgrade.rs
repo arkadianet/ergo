@@ -118,8 +118,10 @@ pub fn damage_advice(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let next = match name.as_ref() {
         "state.redb" => {
-            "restore a backup into a new directory with `ergo-node restore`, or move the file \
-             away and start the node, which then syncs the chain again from the network"
+            "keep the original directory intact, including `state.redb`, its matching \
+             `blocks-<store id>/`, any `old-blocks-<id>.redb` and `state.tree/` if present. \
+             Restore a verified backup with `ergo-node restore` into a new directory or \
+             sync the chain from the network in a fresh directory"
         }
         "peers.redb" => "move the file away; the node learns its peers again",
         "webhooks.redb" => {
@@ -497,7 +499,7 @@ fn discard_existing_backup(
         )?)?);
     } else if indexer {
         let (schema, lock) = legacy_indexer_schema(&backup, warning)?;
-        if schema >= ergo_indexer::store::INDEXER_SCHEMA_VERSION {
+        if schema >= ergo_indexer::files::upgrade::TABLE_SCHEMA {
             return Err(fail(format!(
                 "current-schema indexer is missing; retain its only copy at {}",
                 backup.display()
@@ -633,7 +635,7 @@ pub fn upgrade_data(
         let (stale, indexer_lock) = if position == 0 {
             let (schema, lock) = legacy_indexer_schema(path, options.warning)?;
             (
-                schema < ergo_indexer::store::INDEXER_SCHEMA_VERSION,
+                schema < ergo_indexer::files::upgrade::TABLE_SCHEMA,
                 Some(lock),
             )
         } else {
@@ -891,6 +893,7 @@ pub async fn prepare_startup(config: &crate::config::NodeConfig) -> Result<Arc<D
     let indexer_enabled = config.indexer_config.enabled;
     crate::maintenance::run_cancellable(move |cancelled| {
         let lock = Arc::new(DataDirectoryLock::acquire(&directory)?);
+        ergo_state::maintenance::upgrade::recover(&directory.join("state.redb"))?;
         warn_if_world_writable(&directory);
         // A cache the node can do without. An unfinished format upgrade owns
         // its files until it is done.

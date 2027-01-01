@@ -40,10 +40,10 @@ use redb::Database;
 use super::dry_run::{
     apply_change_set_to_prover, self_check_candidate_proof, DryRunInsertMap, DryRunRemoveMap,
 };
-use super::{node_to_bytes, AVL_NODES};
 use crate::avl::arena::CachedDiskArena;
 use crate::avl::hydrate::hydrate_batch_avl_prover;
 use crate::avl::tree::AvlTree;
+use crate::tree_files::testing;
 
 /// Serialized-box stand-in length. Mainnet boxes are mostly 80-120 bytes;
 /// the value only affects node byte-size (and therefore LRU occupancy),
@@ -105,22 +105,13 @@ impl Fixture {
         // writes is dirty (non-evictable) until the commit below, so the
         // budget only bounds the clean LRU. The measured runs get their
         // own cold, budgeted arena.
-        let arena = CachedDiskArena::new(Arc::clone(&db), DEFAULT_BUDGET);
+        let arena = CachedDiskArena::new(testing::files_of(&db), DEFAULT_BUDGET);
         let mut tree = AvlTree::new_disk_backed(Box::new(arena));
         for i in 0..n as u64 {
             tree.insert(key(i), vec![0xAB; VALUE_LEN]);
         }
 
-        let write_txn = crate::begin_write_qr(&db).expect("begin write");
-        {
-            let mut table = write_txn.open_table(AVL_NODES).expect("open avl_nodes");
-            for (node_id, node) in tree.all_nodes() {
-                table
-                    .insert(node_id, node_to_bytes(&node).as_slice())
-                    .expect("persist node");
-            }
-        }
-        write_txn.commit().expect("commit nodes");
+        testing::put(&db, tree.all_nodes());
 
         Fixture {
             root_id: tree.root_id(),
@@ -136,7 +127,7 @@ impl Fixture {
     /// A tree whose arena cache is empty — every node the hydration walk
     /// touches is a cold redb read.
     fn cold_tree(&self, budget: usize) -> AvlTree {
-        let arena = CachedDiskArena::new(Arc::clone(&self.db), budget);
+        let arena = CachedDiskArena::new(testing::files_of(&self.db), budget);
         AvlTree::new_with_arena(
             Box::new(arena),
             self.root_id,

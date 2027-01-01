@@ -4,29 +4,21 @@
 use ergo_state::avl::arena::{CachedDiskArena, CommitDurability, NodeArena};
 use ergo_state::avl::node::AvlNode;
 use ergo_state::store::{node_from_bytes, node_to_bytes};
-use redb::{Database, TableDefinition};
+use ergo_state::tree_files::testing;
+use redb::Database;
 use std::sync::Arc;
 use tempfile::tempdir;
-
-const AVL_NODES: TableDefinition<u64, &[u8]> = TableDefinition::new("avl_nodes");
 
 fn make_arena(cache_bytes: usize) -> (Arc<Database>, CachedDiskArena, tempfile::TempDir) {
     let dir = tempdir().unwrap();
     let path = dir.path().join("test.redb");
     let db = Arc::new(Database::create(path).unwrap());
-    let arena = CachedDiskArena::new(Arc::clone(&db), cache_bytes);
+    let arena = testing::arena(&db, cache_bytes);
     (db, arena, dir)
 }
 
-fn seed_redb(db: &Database, nodes: &[(u64, AvlNode)]) {
-    let txn = ergo_state::begin_write_qr(db).unwrap();
-    {
-        let mut table = txn.open_table(AVL_NODES).unwrap();
-        for (id, node) in nodes {
-            table.insert(*id, node_to_bytes(node).as_slice()).unwrap();
-        }
-    }
-    txn.commit().unwrap();
+fn seed_redb(db: &Arc<Database>, nodes: &[(u64, AvlNode)]) {
+    testing::put(db, nodes.iter().cloned());
 }
 
 fn make_leaf(key_byte: u8, value: &[u8]) -> AvlNode {
@@ -282,7 +274,7 @@ fn leaf_value(node: &AvlNode) -> Vec<u8> {
 
 /// Push `n` fresh durable nodes through the arena to create eviction
 /// pressure on everything already in the clean cache.
-fn pressure(arena: &mut CachedDiskArena, db: &Database, first_id: u64, n: u64) {
+fn pressure(arena: &mut CachedDiskArena, db: &Arc<Database>, first_id: u64, n: u64) {
     let nodes: Vec<(u64, AvlNode)> = (first_id..first_id + n)
         .map(|i| (i, make_leaf((i % 250) as u8, &[i as u8; 100])))
         .collect();
@@ -454,7 +446,7 @@ fn abort_drops_all_pins() {
 /// Cold-read `n` fresh nodes seeded straight into redb, so the clean
 /// cache takes budget pressure WITHOUT a commit (a commit closes any open
 /// read session by design, which is not the path under test here).
-fn cold_read_pressure(arena: &CachedDiskArena, db: &Database, first_id: u64, n: u64) {
+fn cold_read_pressure(arena: &CachedDiskArena, db: &Arc<Database>, first_id: u64, n: u64) {
     let nodes: Vec<(u64, AvlNode)> = (first_id..first_id + n)
         .map(|i| (i, make_leaf((i % 250) as u8, &[i as u8; 100])))
         .collect();

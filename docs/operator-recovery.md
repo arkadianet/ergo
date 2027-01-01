@@ -50,6 +50,23 @@ interruption preserves the previous visible wallet or the fully published result
 may leave an unpublished temporary file beside the destination. Confirm no
 migration is running before removing that file and retrying.
 
+For block files, `doctor`, backup, verification and restore check the
+dictionary in each file, every frame, the independent reference hashes,
+continuations, removal intervals and file counts. A failed read on a
+running node returns an error. The node tries local parity for sealed
+files. For a damaged frame in an unfinished file it asks peers for the
+sections needed to reproduce the exact bytes. A response that differs in
+a witness or encoding cannot overwrite the original.
+
+If a damaged file prevents startup, keep a copy of the directory and run
+`ergo-node repair-blocks /srv/ergo` with the node stopped. This command
+can replace a sealed file from its parity, or reconstruct an unfinished
+file's dictionary prefix and final padding when every frame is intact.
+It needs space for a temporary copy of one file. It verifies the copy
+before renaming it, then runs a full inspection. If an exact copy cannot
+be recovered, restore a verified backup. Keep the database and its
+matching block directory together.
+
 `doctor` traverses storage pages, checks committed metadata, and, on a UTXO
 backend, visits only leaves reachable from the committed AVL root. It recomputes
 labels/root, verifies child labels, leaf order and links, height/balance, and box
@@ -60,11 +77,32 @@ revalidation. `utxo-stats` reports live box count, serialized bytes, minimum and
 maximum box size, internal-node count/tree height, and total nanoERG as a decimal
 string. Dead arena nodes and redb page overhead are excluded.
 
+## Windows power loss
+
+When the node creates a new block file it flushes the file before committing
+a durable database reference. The Windows implementation cannot confirm
+that the parent directory entry has reached stable storage first. This
+matters during normal sync and rollover as well as an upgrade or repair.
+A sudden power loss could leave the database referring to a missing filename.
+
+* Stop the node regularly, back up the entire data directory to a separate
+  volume and run `ergo-node verify-backup`. Include any separately configured
+  paths in your backup plan. Retain a previous verified backup until the
+  new one passes verification.
+* If a referenced file is missing at startup, keep the original directory
+  intact. Never create an empty replacement or combine files from different
+  backups. Parity inside a missing file cannot recover the file itself.
+* Use `ergo-node restore` to restore a verified backup to a new directory.
+  Keep `state.redb`, its matching `blocks-<store id>/`, any unfinished
+  `old-blocks-<id>.redb` conversion and the UTXO `state.tree/` together.
+  Without a usable backup, resync in a fresh directory and preserve the
+  original wallet and configuration separately.
+
 ## Revalidating stored blocks
 
 ```sh
 ergo-node revalidate /srv/ergo [--network <name>] [--from <height>] [--to <height>] \
-    [--check-reemission-rules] [--script-sharing <on|off|verify>]
+    [--indexer-db <name>] [--check-reemission-rules] [--script-sharing <on|off|verify>]
 ```
 
 `revalidate` reads every applied block in the range back from the chain store
@@ -86,12 +124,14 @@ confirm that a new binary still accepts the chain the node already holds.
   one; the report then gains a `script_sharing` section, and any difference
   makes the command exit non-zero.
 
-- It needs the extra index (`indexer.redb`) built to the end of the range,
-  because spent boxes are read from it. Each block is checked on its own, on
-  every core.
-- Nothing is applied and no block is written. The stores are opened as the
-  node opens them, which can convert an older on-disk format, so run it on a
-  copy of the data directory when the binary is newer than the node.
+- It needs the file index. Finish the [upgrade](storage-upgrade.md) first.
+  Use `--indexer-db` with the same value as `[indexer] db_filename`
+  (default `indexer.redb`). The command appends `.files`. A retained
+  old table database cannot supply the index. The command reads the
+  sealed generation and replays any missing suffix through the requested
+  height in a private view.
+- Nothing is applied to the node and no index generation is published.
+  Stop the node first. Test a newer binary on a copy of the directory.
 - State roots are not recomputed. A block whose boxes the index cannot supply
   is listed under `unchecked`, not as a failure.
 - A stored block whose transactions this binary cannot read, for example one an

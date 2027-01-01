@@ -52,24 +52,34 @@ fn source_error(
 
 impl IndexerChainSource for ChainReaderAdapter {
     fn committed_tip(&self) -> Result<ChainTip, IndexerError> {
+        self.committed_tip_and_header_height().map(|(tip, _)| tip)
+    }
+
+    fn committed_tip_and_header_height(&self) -> Result<(ChainTip, u32), IndexerError> {
         // Only an actual absent committed tip represents pre-genesis.
         let tip = self
             .reader
-            .committed_tip()
+            .chain_state_meta()
             .map_err(|e| source_error("committed tip", e))?;
         // After the read: the wait covers every block it can have returned.
         if let Some(gate) = &self.gate {
             gate.wait().map_err(|e| source_error("committed tip", e))?;
         }
         Ok(match tip {
-            Some((height, header_id)) => ChainTip {
-                height,
-                header_id: Digest32::from_bytes(header_id),
-            },
-            None => ChainTip {
-                height: 0,
-                header_id: Digest32::ZERO,
-            },
+            Some(meta) => (
+                ChainTip {
+                    height: meta.best_full_block_height,
+                    header_id: Digest32::from_bytes(meta.best_full_block_id),
+                },
+                meta.best_header_height,
+            ),
+            None => (
+                ChainTip {
+                    height: 0,
+                    header_id: Digest32::ZERO,
+                },
+                0,
+            ),
         })
     }
 
@@ -178,6 +188,36 @@ mod tests {
             assert!(matches!(error, IndexerError::ChainRead { .. }));
             assert!(std::error::Error::source(&error).is_some());
         }
+    }
+
+    #[test]
+    fn observation_height_does_not_advance_the_applied_tip() {
+        use ergo_state::chain::{ChainStateMeta, HeaderAvailability};
+        let directory = tempfile::tempdir().unwrap();
+        let db = Arc::new(redb::Database::create(directory.path().join("chain.redb")).unwrap());
+        let meta = ChainStateMeta {
+            best_header_id: [1; 32],
+            best_header_height: 500,
+            best_header_score: vec![3],
+            best_full_block_id: [2; 32],
+            best_full_block_height: 25,
+            header_availability: HeaderAvailability::Dense,
+        };
+        let write = db.begin_write().unwrap();
+        write
+            .open_table(redb::TableDefinition::<&str, &[u8]>::new(
+                "chain_state_meta",
+            ))
+            .unwrap()
+            .insert("chain_state", meta.serialize().as_slice())
+            .unwrap();
+        write.commit().unwrap();
+        let adapter = ChainReaderAdapter::new(ChainStoreReader::new_from_db(db));
+        let (tip, height) = adapter.committed_tip_and_header_height().unwrap();
+        assert_eq!(height, 500);
+        assert_eq!(tip.height, 25);
+        assert_eq!(tip.header_id, Digest32::from_bytes([2; 32]));
+        assert_eq!(adapter.committed_tip().unwrap(), tip);
     }
 
     #[test]

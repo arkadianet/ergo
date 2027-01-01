@@ -128,6 +128,44 @@ async fn get_balance_for_address_indexed_yields_same_envelope_as_post() {
 
 // ---------------- success path: unindexed address ---------------------------
 
+// A table index can retain an empty parent with no history. Rebuilding from
+// applied blocks omits it. Both representations must give the same answers.
+#[tokio::test]
+async fn rebuilding_without_an_empty_address_keeps_all_balance_responses() {
+    async fn answers(stub: StubIndexer, address: &str) -> Vec<serde_json::Value> {
+        let app = build_app_with_indexer(Arc::new(stub));
+        let mut bodies = Vec::new();
+        for (status, body) in [
+            json_post(app.clone(), "/blockchain/balance", &json_str(address)).await,
+            json_get(
+                app.clone(),
+                &format!("/blockchain/balanceForAddress/{address}"),
+            )
+            .await,
+            json_get(app, &format!("/api/v1/addresses/{address}/balance")).await,
+        ] {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            bodies.push(body);
+        }
+        bodies
+    }
+
+    let (address, hash) = p2pk_address_and_hash([0x02; 33]);
+    let empty = StubIndexer::caught_up().with_balance(hash, BalanceDto::default());
+    let before = answers(empty, &address).await;
+    let after = answers(StubIndexer::caught_up(), &address).await;
+    assert_eq!(before, after);
+    for body in &after[..2] {
+        assert_eq!(body["confirmed"]["nanoErgs"], 0);
+        assert!(body["confirmed"]["tokens"].as_array().unwrap().is_empty());
+    }
+    assert_eq!(after[2]["confirmed"]["value"], "0");
+    assert!(after[2]["confirmed"]["assets"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
 #[tokio::test]
 async fn post_balance_unindexed_address_returns_zero_confirmed_no_warning() {
     let app = build_app_with_indexer(Arc::new(StubIndexer::caught_up()));

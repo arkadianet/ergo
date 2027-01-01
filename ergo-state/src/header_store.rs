@@ -1,19 +1,12 @@
-//! Header and block-section tables, factored out of `StateStore` so a
-//! second persistence backend can embed the same redb-backed header
-//! index without duplicating the batch overlay and the
-//! `HEADERS_BY_HEIGHT` / `HEADER_CHAIN_INDEX` rewrite logic.
+//! Shared header index and pending header writes for both state backends.
 //!
-//! Owns the four header tables (`HEADERS`, `HEADER_META`,
-//! `HEADERS_BY_HEIGHT`, `SECTION_HEIGHT_INDEX`), the block-section
-//! tables (`BLOCK_SECTIONS`, `MODIFIER_TYPE_INDEX`), and the in-memory
-//! batch overlay that buffers header writes for a single flushing
-//! commit. Reads consult the overlay before redb.
+//! The store manages the header tables and batches pending header writes
+//! into one commit. Reads consult the batch first. Block section bytes and
+//! modifier tags go through the section access module.
 //!
-//! Chain-state is NOT owned here. `store_validated_header` and
-//! `flush_header_batch` take the `ChainStateMeta` by reference so the
-//! embedding store stays the single source of truth for the
-//! best-header pointers; this component only persists the rows and the
-//! derived indexes.
+//! The embedding store supplies the chain state to `store_validated_header`
+//! and `flush_header_batch`. It owns the best-header pointers. This
+//! component persists the rows and the derived indexes.
 
 use num_bigint::BigUint;
 use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable};
@@ -29,9 +22,9 @@ use crate::chain::{ChainStateMeta, HeaderAvailability, HeaderMeta};
 use crate::store::{
     append_orphan_to_height_index, header_ids_best_first, parse_height_index_bytes,
     promote_to_height_index_slot_0, put_first_in_height_index, read_height_index_ids,
-    rewrite_best_chain_into_index, StateError, BLOCK_SECTIONS, CHAIN_STATE_META, HEADERS,
+    rewrite_best_chain_into_index, sections, StateError, CHAIN_STATE_META, HEADERS,
     HEADERS_BY_HEIGHT, HEADER_CHAIN_INDEX, HEADER_META, MINIMAL_FULL_BLOCK_HEIGHT_KEY,
-    MODIFIER_TYPE_INDEX, POPOW_CHAIN_KEY, SECTION_HEIGHT_INDEX, STATE_META,
+    POPOW_CHAIN_KEY, SECTION_HEIGHT_INDEX, STATE_META,
 };
 
 /// Header writers own only the header fields. The foreground full-block
@@ -81,8 +74,8 @@ pub(crate) struct HeaderSectionTables {
     /// How many buffered headers each height has.
     batch_heights: HashMap<u32, usize>,
     pub(crate) batching: bool,
-    /// Set once a background writer makes deferred commits durable. Until
-    /// then every header commit is durable by itself.
+    /// Set when the background writer or the digest sync loop bounds
+    /// the age of deferred commits. Otherwise each header is durable.
     pub(crate) deferred: Option<Arc<crate::persist::DeferredCommits>>,
 }
 
@@ -190,10 +183,7 @@ impl HeaderSectionTables {
             let mut table = write_txn.open_table(HEADERS)?;
             table.insert(header_id.as_slice(), header_bytes)?;
         }
-        {
-            let mut idx = write_txn.open_table(MODIFIER_TYPE_INDEX)?;
-            idx.insert(header_id.as_slice(), 101u8)?;
-        }
+        sections::tag_header(&write_txn, header_id)?;
         if let Some(header) = parsed.as_ref() {
             let height = header.height;
             let mut sh_idx = write_txn.open_table(SECTION_HEIGHT_INDEX)?;
@@ -275,12 +265,8 @@ impl HeaderSectionTables {
         modifier_id: &[u8; 32],
         section_bytes: &[u8],
     ) -> Result<(), StateError> {
-        let mut write_txn = crate::begin_write_qr(&self.db)?;
-        write_txn.set_durability(redb::Durability::None)?;
-        {
-            let mut table = write_txn.open_table(BLOCK_SECTIONS)?;
-            table.insert(modifier_id.as_slice(), section_bytes)?;
-        }
+        let write_txn = crate::redb_util::begin_write_light(&self.db)?;
+        sections::insert_untagged(&write_txn, modifier_id, section_bytes)?;
         write_txn.commit()?;
         Ok(())
     }
@@ -310,11 +296,12 @@ impl HeaderSectionTables {
         section_bytes: &[u8],
         section_type: u8,
     ) -> Result<(), StateError> {
-        let mut write_txn = crate::begin_write_qr(&self.db)?;
-        write_txn.set_durability(redb::Durability::None)?;
-        insert_block_section_in_txn(&write_txn, modifier_id, section_bytes, section_type)?;
-        write_txn.commit()?;
-        Ok(())
+        let write_txn = crate::redb_util::begin_write_light(&self.db)?;
+        self.publish_sections(
+            write_txn,
+            &[(modifier_id, section_bytes, section_type)],
+            false,
+        )
     }
 
     /// Store several typed block sections in one transaction that
@@ -334,10 +321,29 @@ impl HeaderSectionTables {
         sections: &[(&[u8; 32], &[u8], u8)],
     ) -> Result<(), StateError> {
         let write_txn = crate::begin_write_qr(&self.db)?;
-        for &(modifier_id, section_bytes, section_type) in sections {
-            insert_block_section_in_txn(&write_txn, modifier_id, section_bytes, section_type)?;
-        }
+        self.publish_sections(write_txn, sections, true)
+    }
+
+    fn publish_sections(
+        &self,
+        write_txn: redb::WriteTransaction,
+        sections: &[(&[u8; 32], &[u8], u8)],
+        durable: bool,
+    ) -> Result<(), StateError> {
+        let files = crate::block_files::of(&self.db);
+        let inputs = sections
+            .iter()
+            .map(|&(id, bytes, kind)| crate::block_files::Input {
+                id: *id,
+                bytes,
+                kind,
+                height: 0,
+            });
+        let batch = sections::publish(&write_txn, files.as_deref(), inputs, false, durable)?;
         write_txn.commit()?;
+        if let Some(batch) = batch {
+            batch.committed();
+        }
         Ok(())
     }
 
@@ -345,15 +351,11 @@ impl HeaderSectionTables {
     /// can be downloaded again. Returns whether a section was stored.
     pub(crate) fn delete_block_section(&self, modifier_id: &[u8; 32]) -> Result<bool, StateError> {
         let write_txn = crate::begin_write_qr(&self.db)?;
-        let removed = {
-            let mut table = write_txn.open_table(BLOCK_SECTIONS)?;
-            let removed = table.remove(modifier_id.as_slice())?.is_some();
-            removed
-        };
-        {
-            let mut idx = write_txn.open_table(MODIFIER_TYPE_INDEX)?;
-            idx.remove(modifier_id.as_slice())?;
-        }
+        let removed = sections::remove(
+            &write_txn,
+            crate::block_files::of(&self.db).as_deref(),
+            std::slice::from_ref(modifier_id),
+        )? != 0;
         write_txn.commit()?;
         Ok(removed)
     }
@@ -367,15 +369,10 @@ impl HeaderSectionTables {
         &self,
         modifier_id: &[u8; 32],
     ) -> Result<Option<Vec<u8>>, StateError> {
+        let files = crate::block_files::of(&self.db);
+        let _pin = files.as_ref().map(|f| f.pin());
         let read_txn = self.db.begin_read()?;
-        match read_txn.open_table(BLOCK_SECTIONS) {
-            Ok(table) => match table.get(modifier_id.as_slice())? {
-                Some(guard) => Ok(Some(guard.value().to_vec())),
-                None => Ok(None),
-            },
-            Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        sections::read_with(&read_txn, files.as_deref(), modifier_id)
     }
 
     /// Retrieve header metadata by header ID. Checks the batch buffer first.
@@ -856,11 +853,11 @@ impl HeaderSectionTables {
     /// headers and all that was committed after them, and they are downloaded
     /// again.
     fn begin_header_write(&self) -> Result<redb::WriteTransaction, StateError> {
-        let mut write_txn = crate::begin_write_qr(&self.db)?;
-        if let Some(deferred) = &self.deferred {
-            write_txn.set_durability(redb::Durability::None)?;
-            deferred.mark();
-        }
+        let Some(deferred) = &self.deferred else {
+            return Ok(crate::begin_write_qr(&self.db)?);
+        };
+        let write_txn = crate::redb_util::begin_write_light(&self.db)?;
+        deferred.mark();
         Ok(write_txn)
     }
 
@@ -1015,6 +1012,21 @@ impl HeaderSectionTables {
         new_best: Option<(u32, Vec<u8>)>, // (height, cumulative_score) if new best
         cs_meta: &mut ChainStateMeta,
     ) -> Result<(), StateError> {
+        self.store_header_and_sections(header_id, header_bytes, meta, new_best, cs_meta, None)
+    }
+
+    pub(crate) fn store_header_and_sections(
+        &mut self,
+        header_id: &[u8; 32],
+        header_bytes: &[u8],
+        meta: &HeaderMeta,
+        new_best: Option<(u32, Vec<u8>)>, // (height, cumulative_score) if new best
+        cs_meta: &mut ChainStateMeta,
+        submission: Option<&[crate::SectionRef<'_>]>,
+    ) -> Result<(), StateError> {
+        if submission.is_some() && self.batching {
+            self.flush_header_batch(cs_meta)?;
+        }
         if self.batching {
             // Track first-arrival order for the orphan slots inside
             // `HEADERS_BY_HEIGHT` at flush time. HashMap iteration is
@@ -1035,7 +1047,11 @@ impl HeaderSectionTables {
             return Ok(());
         }
 
-        let write_txn = self.begin_header_write()?;
+        let write_txn = match submission {
+            Some(_) => crate::begin_write_qr(&self.db)?,
+            None => self.begin_header_write()?,
+        };
+        sections::tag_header(&write_txn, header_id)?;
         {
             let mut headers = write_txn.open_table(HEADERS)?;
             headers.insert(header_id.as_slice(), header_bytes)?;
@@ -1114,7 +1130,11 @@ impl HeaderSectionTables {
                 put_first_in_height_index(&mut height_idx, &new_chain)?;
             }
         }
-        write_txn.commit()?;
+        if let Some(sections) = submission {
+            self.publish_sections(write_txn, sections, true)?;
+        } else {
+            write_txn.commit()?;
+        }
 
         if let Some((height, score)) = new_best {
             cs_meta.best_header_id = *header_id;
@@ -1122,116 +1142,6 @@ impl HeaderSectionTables {
             cs_meta.best_header_score = score;
         }
         Ok(())
-    }
-}
-
-/// The prune-guarded insert behind every typed section write: the section
-/// bytes into `BLOCK_SECTIONS` and its type into `MODIFIER_TYPE_INDEX`,
-/// unless the sentinel is above one and the section's
-/// `SECTION_HEIGHT_INDEX` height is missing or below it
-/// ([`StateError::PrunedSection`]).
-fn insert_block_section_in_txn(
-    write_txn: &redb::WriteTransaction,
-    modifier_id: &[u8; 32],
-    section_bytes: &[u8],
-    section_type: u8,
-) -> Result<(), StateError> {
-    // Sentinel guard — read sentinel + section-height INSIDE
-    // the write_txn so a concurrent persist worker that's
-    // advancing the sentinel can't race the check-then-write.
-    // Gate fires whenever `sentinel > 1` (sentinel-based, not
-    // `blocks_to_keep > 0`): the sentinel is also written by
-    // `install_snapshot_state` and `apply_popow_proof`, so a
-    // Mode 2 / NiPoPoW-bootstrapped archive node also needs
-    // the resurrection guard. A fresh archive-from-genesis
-    // store reads sentinel = 1 (default) and the gate is
-    // inert.
-    let sentinel: u32 = {
-        let meta = write_txn.open_table(STATE_META)?;
-        let bytes_opt = meta
-            .get(MINIMAL_FULL_BLOCK_HEIGHT_KEY)?
-            .map(|g| g.value().to_vec());
-        drop(meta);
-        match bytes_opt {
-            Some(bytes) => {
-                if bytes.len() != 4 {
-                    return Err(StateError::DbCorruption {
-                        table: "state_meta",
-                        key: hex::encode(MINIMAL_FULL_BLOCK_HEIGHT_KEY.as_bytes()),
-                        reason: format!(
-                            "minimal_full_block_height payload has unexpected length: {}",
-                            bytes.len()
-                        ),
-                    });
-                }
-                let mut buf = [0u8; 4];
-                buf.copy_from_slice(&bytes);
-                u32::from_le_bytes(buf)
-            }
-            None => 1,
-        }
-    };
-    if sentinel > 1 {
-        // Section height — tombstone-retained by eviction so
-        // sub-sentinel resurrection attempts are detected
-        // post-eviction (see delete_block_sections_at_height_in_txn).
-        // Fail-CLOSED on Ok(None): the boot backfill gate
-        // makes SECTION_HEIGHT_INDEX complete
-        // when sentinel > 1, so an unindexed section is
-        // either an orphan or an attacker direct-write
-        // attempt — either way, reject.
-        let section_height: Option<u32> = match write_txn.open_table(SECTION_HEIGHT_INDEX) {
-            Ok(t) => t.get(modifier_id.as_slice())?.map(|g| g.value()),
-            Err(redb::TableError::TableDoesNotExist(_)) => None,
-            Err(e) => return Err(e.into()),
-        };
-        match section_height {
-            Some(height) if height >= sentinel => {}
-            Some(height) => {
-                return Err(StateError::PrunedSection {
-                    section_id: hex::encode(modifier_id),
-                    section_height: height,
-                    sentinel,
-                });
-            }
-            None => {
-                return Err(StateError::PrunedSection {
-                    section_id: hex::encode(modifier_id),
-                    section_height: 0,
-                    sentinel,
-                });
-            }
-        }
-    }
-    {
-        let mut table = write_txn.open_table(BLOCK_SECTIONS)?;
-        table.insert(modifier_id.as_slice(), section_bytes)?;
-    }
-    {
-        let mut idx = write_txn.open_table(MODIFIER_TYPE_INDEX)?;
-        idx.insert(modifier_id.as_slice(), section_type)?;
-    }
-    Ok(())
-}
-
-/// Write the AD proof of a block in the transaction that applies the block.
-/// A proof the prune guard refuses is left out: the block does not need it.
-pub(crate) fn insert_ad_proofs_in_txn(
-    write_txn: &redb::WriteTransaction,
-    section_id: &[u8; 32],
-    section_bytes: &[u8],
-) -> Result<(), StateError> {
-    match insert_block_section_in_txn(
-        write_txn,
-        section_id,
-        section_bytes,
-        ergo_ser::modifier_id::TYPE_AD_PROOFS,
-    ) {
-        Err(error @ StateError::PrunedSection { .. }) => {
-            tracing::debug!(%error, "left out the AD proof of an applied block");
-            Ok(())
-        }
-        result => result,
     }
 }
 

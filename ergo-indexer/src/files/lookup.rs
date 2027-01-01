@@ -1,0 +1,266 @@
+//! Resolve global numbers within a pinned prefix and its unsealed suffix.
+//! Keep only the last directory and last decoded block during one lookup.
+//! Returned positions are absolute ranges in the original transactions
+//! section, never offsets in a reserialization.
+use super::{invalid, rows, Id, View};
+use ergo_storage::index::{
+    positions::{Block, Transaction},
+    Directory, Located,
+};
+use std::{io::Result, ops::Range};
+
+const RECORD_LIMIT: usize = 16 << 20;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct Body {
+    pub height: u32,
+    pub head: Id,
+    pub version: u8,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct TransactionLocation {
+    pub body: Body,
+    pub number: u64,
+    pub ordinal: u32,
+    pub first_box: u64,
+    pub bytes: Range<u32>,
+    pub transaction: Transaction,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct OutputLocation {
+    pub body: Body,
+    pub number: u64,
+    pub ordinal: u16,
+    pub transaction: u64,
+    pub id: Id,
+    /// None requires reading the entire transaction. Otherwise read the
+    /// token dictionary and the selected output candidate, in that order.
+    pub direct: Option<(Range<u32>, Range<u32>)>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct InputLocation {
+    pub body: Body,
+    pub ordinal: u16,
+    pub transaction: u64,
+    pub id: Id,
+    pub direct: Option<Range<u32>>,
+}
+
+pub struct Lookup<'a> {
+    view: &'a View,
+    directory: Option<Directory>,
+    block: Option<Located>,
+}
+
+struct At<'a> {
+    hint: Body,
+    first_tx: u64,
+    first_box: u64,
+    block: &'a Block,
+}
+
+impl View {
+    pub fn lookup(&self) -> Lookup<'_> {
+        Lookup {
+            view: self,
+            directory: None,
+            block: None,
+        }
+    }
+}
+
+impl Lookup<'_> {
+    fn numbered(&mut self, number: u64, boxes: bool) -> Result<Option<At<'_>>> {
+        let limit = |t: super::Tip| if boxes { t.next_box } else { t.next_tx };
+        if number >= limit(self.view.tip()) {
+            return Ok(None);
+        }
+        let prefix = self.view.prefix();
+        if number >= limit(prefix.tip()) {
+            if let Some(spill) = self.view.spill.as_ref().filter(|s| number < limit(s.tip())) {
+                let h = spill.numbered(number, limit)?;
+                if self.block.as_ref().is_none_or(|b| b.height != h) {
+                    self.block = Some(spill.located(h)?);
+                }
+                return Ok(Some(self.cached()));
+            }
+            let layers = self.view.layers();
+            let i = layers.partition_point(|l| limit(l.tip) <= number);
+            let layer = layers
+                .get(i)
+                .ok_or_else(|| invalid("unsealed number missing"))?;
+            return Ok(Some(At {
+                hint: Body {
+                    height: layer.tip.anchor.height,
+                    head: layer.block.head,
+                    version: layer.block.version,
+                },
+                first_tx: layer.previous.next_tx,
+                first_box: layer.previous.next_box,
+                block: &layer.block,
+            }));
+        }
+        let generation = prefix
+            .generation()
+            .ok_or_else(|| invalid("missing directory generation"))?;
+        let d = generation.by_number(number, boxes)?;
+        if self
+            .directory
+            .as_ref()
+            .is_none_or(|dir| dir.span().first != d.first)
+        {
+            self.directory = Some(Directory::open(generation.read(d)?)?);
+            self.block = None;
+        }
+        let dir = self.directory.as_ref().expect("directory opened");
+        let height = if boxes {
+            dir.height_by_box(number)?
+        } else {
+            dir.height_by_tx(number)?
+        };
+        if self.block.as_ref().is_none_or(|b| b.height != height) {
+            self.block = Some(dir.get(height, RECORD_LIMIT)?);
+        }
+        Ok(Some(self.cached()))
+    }
+
+    fn cached(&self) -> At<'_> {
+        let b = self.block.as_ref().expect("block loaded");
+        At {
+            hint: Body {
+                height: b.height,
+                head: b.block.head,
+                version: b.block.version,
+            },
+            first_tx: b.first_tx,
+            first_box: b.first_box,
+            block: &b.block,
+        }
+    }
+
+    pub fn transaction(&mut self, number: u64) -> Result<Option<TransactionLocation>> {
+        let Some(at) = self.numbered(number, false)? else {
+            return Ok(None);
+        };
+        let ordinal = relative(number, at.first_tx)?;
+        let (tx, bytes) = at.block.transaction(ordinal as usize)?;
+        let first_box = at.block.transactions[..ordinal as usize]
+            .iter()
+            .try_fold(at.first_box, |n, t| n.checked_add(t.outputs.len() as u64))
+            .ok_or_else(|| invalid("first box number overflow"))?;
+        Ok(Some(TransactionLocation {
+            body: at.hint,
+            number,
+            ordinal,
+            first_box,
+            bytes,
+            transaction: tx.clone(),
+        }))
+    }
+
+    pub fn transaction_by_id(&mut self, id: &Id) -> Result<Option<TransactionLocation>> {
+        self.view.candidate(rows::TX_ID, id, |number| {
+            let tx = self
+                .transaction(number)?
+                .ok_or_else(|| invalid("unknown transaction number"))?;
+            Ok((tx.transaction.id == *id).then_some(tx))
+        })
+    }
+
+    pub fn output(&mut self, number: u64) -> Result<Option<OutputLocation>> {
+        let Some(at) = self.numbered(number, true)? else {
+            return Ok(None);
+        };
+        let (i, ordinal) = at.block.output(relative(number, at.first_box)?)?;
+        let (tx, bytes) = at.block.transaction(i)?;
+        let direct = match tx.positions(bytes.start)? {
+            Some(p) => Some((p.token_table.clone(), p.output(ordinal)?)),
+            None => None,
+        };
+        Ok(Some(OutputLocation {
+            body: at.hint,
+            number,
+            ordinal: ordinal
+                .try_into()
+                .map_err(|_| invalid("output ordinal overflow"))?,
+            transaction: at
+                .first_tx
+                .checked_add(i as u64)
+                .ok_or_else(|| invalid("transaction number overflow"))?,
+            id: tx.id,
+            direct,
+        }))
+    }
+
+    /// Supply a checked, full box ID derived from the output bytes. An
+    /// index prefix collision is a candidate miss. A mismatching live
+    /// binding is a storage error.
+    pub fn output_by_id(
+        &mut self,
+        id: &Id,
+        mut identify: impl FnMut(&OutputLocation) -> Result<Id>,
+    ) -> Result<Option<OutputLocation>> {
+        if let Some(live) = self.view.live_box(id)? {
+            let output = self
+                .output(live.number)?
+                .ok_or_else(|| invalid("missing live output"))?;
+            if output.body.height != live.inclusion || identify(&output)? != *id {
+                return Err(invalid("live binding disagrees with output"));
+            }
+            return Ok(Some(output));
+        }
+        self.view.candidate(rows::BOX_ID, id, |number| {
+            let output = self
+                .output(number)?
+                .ok_or_else(|| invalid("unknown box number"))?;
+            if identify(&output)? != *id {
+                return Ok(None);
+            }
+            if self.view.spent(number)?.is_none() {
+                return Err(invalid("output is neither spent nor live"));
+            }
+            Ok(Some(output))
+        })
+    }
+
+    /// A spending row must point back to exactly this box number. The
+    /// caller also checks the full box ID in the input before using a proof.
+    pub fn spending_input(&mut self, number: u64) -> Result<Option<InputLocation>> {
+        let Some((transaction, ordinal)) = self.view.spent(number)? else {
+            return Ok(None);
+        };
+        let at = self
+            .numbered(transaction, false)?
+            .ok_or_else(|| invalid("unknown spending transaction"))?;
+        let i = relative(transaction, at.first_tx)? as usize;
+        let (tx, bytes) = at.block.transaction(i)?;
+        let input = tx
+            .inputs
+            .get(usize::from(ordinal))
+            .ok_or_else(|| invalid("missing spending input"))?;
+        if input.number != number {
+            return Err(invalid("spending input refers to another box"));
+        }
+        let direct = tx
+            .positions(bytes.start)?
+            .map(|p| p.input(usize::from(ordinal)))
+            .transpose()?;
+        Ok(Some(InputLocation {
+            body: at.hint,
+            ordinal,
+            transaction,
+            id: tx.id,
+            direct,
+        }))
+    }
+}
+
+fn relative(number: u64, first: u64) -> Result<u32> {
+    number
+        .checked_sub(first)
+        .and_then(|n| n.try_into().ok())
+        .ok_or_else(|| invalid("number outside block"))
+}

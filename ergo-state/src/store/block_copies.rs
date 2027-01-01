@@ -11,8 +11,8 @@ use ergo_ser::modifier_id::ExpectedSections;
 use redb::ReadableDatabase;
 
 use super::{
-    read_height_index_ids, StateError, StateStore, BLOCK_SECTIONS, CHAIN_INDEX, HEADERS,
-    HEADERS_BY_HEIGHT, MODIFIER_TYPE_INDEX,
+    read_height_index_ids, sections, StateError, StateStore, CHAIN_INDEX, HEADERS,
+    HEADERS_BY_HEIGHT,
 };
 
 /// Heights one call looks at.
@@ -74,7 +74,7 @@ impl StateStore {
             let index = read_txn.open_table(HEADERS_BY_HEIGHT)?;
             let applied = read_txn.open_table(CHAIN_INDEX)?;
             let headers = read_txn.open_table(HEADERS)?;
-            let sections = match read_txn.open_table(BLOCK_SECTIONS) {
+            let sections = match sections::open_with(&read_txn, Some(&self.block_files)) {
                 Ok(table) => table,
                 Err(redb::TableError::TableDoesNotExist(_)) => return Ok(0),
                 Err(e) => return Err(e.into()),
@@ -107,7 +107,7 @@ impl StateStore {
                         other.ad_proofs_root.as_bytes(),
                     );
                     for section in expected.all_section_ids() {
-                        if sections.get(section.as_slice())?.is_some() {
+                        if sections.contains(section)? {
                             found.push(*section);
                         }
                     }
@@ -118,14 +118,7 @@ impl StateStore {
             // Not durable by itself: the next durable commit takes it along.
             let mut write_txn = crate::begin_write_qr(&self.db)?;
             write_txn.set_durability(redb::Durability::None)?;
-            {
-                let mut sections = write_txn.open_table(BLOCK_SECTIONS)?;
-                let mut types = write_txn.open_table(MODIFIER_TYPE_INDEX)?;
-                for id in &found {
-                    sections.remove(id.as_slice())?;
-                    types.remove(id.as_slice())?;
-                }
-            }
+            sections::remove(&write_txn, Some(&self.block_files), &found)?;
             write_txn.commit()?;
             tracing::debug!(
                 removed = found.len(),

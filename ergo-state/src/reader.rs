@@ -1,4 +1,4 @@
-//! Lock-free read handle to chain state for concurrent readers.
+//! Shared read handle to chain state for concurrent readers.
 //!
 //! Cloning a `ChainStoreReader` is cheap — it shares the same redb
 //! `Database` via `Arc`. Each method opens a fresh read transaction, so
@@ -9,7 +9,8 @@
 //! not yet committed. Readers may briefly miss the very-tip header
 //! during the window between batch buffering and commit. For id-keyed
 //! lookups against historical heights this is irrelevant; for tip-only
-//! reads, prefer the snapshot path.
+//! reads, prefer the snapshot path. Only the explicit serving methods
+//! consult the bounded queue of verified downloads before reading redb.
 
 use redb::ReadableDatabase;
 use std::sync::Arc;
@@ -19,10 +20,11 @@ use redb::Database;
 use crate::avl::node::NULL_NODE;
 use crate::chain::{ChainStateMeta, HeaderMeta};
 use crate::store::{
-    difficulty_headers_needed, header_ids_best_first, CommittedSnapshot, PopowByIdLookup,
-    PopowMissingAt, StateError, AVL_NODES, BLOCK_SECTIONS, CHAIN_INDEX, CHAIN_STATE_META, HEADERS,
-    HEADER_CHAIN_INDEX, HEADER_META, MODIFIER_TYPE_INDEX, STATE_META,
+    difficulty_headers_needed, header_ids_best_first, sections, CommittedSnapshot, PopowByIdLookup,
+    PopowMissingAt, StateError, CHAIN_INDEX, CHAIN_STATE_META, HEADERS, HEADER_CHAIN_INDEX,
+    HEADER_META, STATE_META,
 };
+use crate::tree_files::{NodeReader, TreeFiles};
 
 pub(crate) fn applied_header_id_in_txn(
     txn: &redb::ReadTransaction,
@@ -47,13 +49,17 @@ pub(crate) fn applied_header_id_in_txn(
     }
 }
 
-/// Lock-free read handle over the chain state. Cloning is cheap — the
+/// Shared read handle over the chain state. Cloning is cheap — the
 /// underlying redb [`Database`] is shared via `Arc`, and every method
 /// opens its own read transaction so concurrent readers are
 /// independent.
 #[derive(Clone)]
 pub struct ChainStoreReader {
     db: Arc<Database>,
+    /// The state tree of `db`; not there if only the database was opened.
+    tree_files: Option<Arc<TreeFiles>>,
+    block_files: Option<Arc<crate::block_files::BlockFiles>>,
+    offline_path: Option<std::path::PathBuf>,
 }
 
 /// Committed best-full-block tip `(height, id)` decoded from `chain_state_meta`,
@@ -143,26 +149,37 @@ impl ChainStoreReader {
         }))
     }
 
-    /// Check full-block availability in one snapshot without copying payloads.
+    /// The sync executor can also use verified deliveries. Check them
+    /// first so that a concurrent publish cannot leave a gap between
+    /// retirement in memory and the read snapshot below.
+    pub fn sections_available_for_apply(&self, ids: &[[u8; 32]]) -> Result<bool, StateError> {
+        if let Some(files) = &self.block_files {
+            let missing = files.missing_downloads(ids);
+            return if missing.is_empty() {
+                Ok(true)
+            } else {
+                self.block_sections_exist(&missing)
+            };
+        }
+        self.block_sections_exist(ids)
+    }
+
+    /// Check full-block availability in one committed snapshot.
     pub fn block_sections_exist(&self, ids: &[[u8; 32]]) -> Result<bool, StateError> {
+        let _pin = self.block_files.as_ref().map(|f| f.pin());
         let txn = self.db.begin_read()?;
-        let table = match txn.open_table(BLOCK_SECTIONS) {
+        let table = match sections::open_with(&txn, self.block_files.as_deref()) {
             Ok(table) => table,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
             Err(error) => return Err(error.into()),
         };
-        for id in ids {
-            if table.get(id.as_slice())?.is_none() {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        table.contains_all(ids)
     }
     /// Construct from an `Arc<Database>` shared with the owning
     /// [`crate::store::StateStore`]. Crate-private so external callers
     /// always go through `StateStore::reader()`.
     pub(crate) fn new(db: Arc<Database>) -> Self {
-        Self { db }
+        Self::new_from_db(db)
     }
 
     /// Read the committed [`ChainStateMeta`] row — `None` before the
@@ -194,10 +211,38 @@ impl ChainStoreReader {
     /// (e.g. the wallet writer task's `ChainStateAccessorImpl`, which holds
     /// `Arc<redb::Database>` from `StateStore::db_arc()`).
     pub fn new_from_db(db: Arc<Database>) -> Self {
-        Self { db }
+        let tree_files = crate::redb_util::tree_files_of(&db);
+        let block_files = crate::block_files::of(&db);
+        Self {
+            db,
+            tree_files,
+            block_files,
+            offline_path: None,
+        }
     }
 
-    /// Open a [`CommittedSnapshot`] over the committed (durable) state — the
+    /// Open the section files of an exclusively locked offline database.
+    /// This path only inspects the published prefix. It does not run
+    /// block writer recovery.
+    pub fn offline(db: Arc<Database>, path: &std::path::Path) -> Result<Self, StateError> {
+        let mut reader = Self::new_from_db(db);
+        if reader.block_files.is_none() {
+            reader.block_files =
+                crate::block_files::BlockFiles::offline(&reader.db.begin_read()?, path)?;
+        }
+        reader.offline_path = Some(path.to_owned());
+        Ok(reader)
+    }
+
+    /// Conservative anchor for publishing derived files without forcing
+    /// a state flush. It can trail a visible light commit. Check the ID
+    /// against the same applied-chain snapshot used for publication.
+    pub fn durable_applied_tip(&self) -> Option<(u32, [u8; 32])> {
+        let block = self.tree_files.as_ref()?.durable_block()?;
+        Some((block.height, block.header_id))
+    }
+
+    /// Open a [`CommittedSnapshot`] over the committed state — the
     /// single-read-transaction view the off-loop mining-candidate engine
     /// builds from. Returns `Ok(None)` for a store with no committed state.
     ///
@@ -207,7 +252,11 @@ impl ChainStoreReader {
     /// the in-memory applied tip by the persist-pipeline depth; callers
     /// compare `best_full_block_id()` to their expected parent and retry.
     pub fn committed_snapshot(&self) -> Result<Option<CommittedSnapshot>, StateError> {
-        CommittedSnapshot::open(&self.db)
+        CommittedSnapshot::open_with_blocks(
+            &self.db,
+            self.block_files.clone(),
+            self.offline_path.as_deref(),
+        )
     }
 
     /// Committed best-full-block tip, read directly from `chain_state_meta`.
@@ -277,13 +326,18 @@ impl ChainStoreReader {
         Option<([u8; 32], Vec<crate::wallet::OwnedBlockTxData>)>,
         crate::wallet::scan::RescanReadError,
     > {
+        let _pin = self.block_files.as_ref().map(|f| f.pin());
         let read_txn = self.db.begin_read().map_err(|error| {
             crate::wallet::scan::RescanReadError::storage(
                 height,
                 crate::wallet::WalletStoreError::from(error),
             )
         })?;
-        crate::store::block_txs_for_wallet_at_height_in_read_txn(&read_txn, height)
+        crate::store::block_txs_for_wallet_at_height_in_read_txn(
+            &read_txn,
+            self.block_files.as_deref(),
+            height,
+        )
     }
 
     /// Every header id known at a given height — best chain plus any
@@ -405,30 +459,47 @@ impl ChainStoreReader {
     /// peers are not tagged either: look for one with [`Self::get_header`].
     pub fn get_modifier_type(&self, id: &[u8; 32]) -> Result<Option<u8>, StateError> {
         let read_txn = self.db.begin_read()?;
-        let table = match read_txn.open_table(MODIFIER_TYPE_INDEX) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        match table.get(id.as_slice())? {
-            Some(g) => Ok(Some(g.value())),
-            None => Ok(None),
-        }
+        sections::modifier_type(&read_txn, id)
     }
 
     /// Serialized block-section bytes by modifier_id (NOT header_id).
     /// Section IDs come from `ergo_ser::modifier_id::ExpectedSections`.
     pub fn get_block_section(&self, modifier_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
+        let _pin = self.block_files.as_ref().map(|f| f.pin());
         let read_txn = self.db.begin_read()?;
-        let table = match read_txn.open_table(BLOCK_SECTIONS) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        match table.get(modifier_id.as_slice())? {
-            Some(guard) => Ok(Some(guard.value().to_vec())),
-            None => Ok(None),
+        sections::read_with(&read_txn, self.block_files.as_deref(), modifier_id)
+    }
+
+    // Read the queue first. The writer releases its downloads after the
+    // commit, so a miss must open a fresh snapshot. Check the prune floor
+    // after copying a hit, outside the queue lock.
+    fn for_serving<T>(
+        &self,
+        id: &[u8; 32],
+        pending: impl FnOnce(&crate::block_files::Download) -> T,
+        committed: impl FnOnce(&Self, &[u8; 32]) -> Result<Option<T>, StateError>,
+    ) -> Result<Option<T>, StateError> {
+        if let Some((height, value)) = self
+            .block_files
+            .as_ref()
+            .and_then(|f| f.pending_value(id, pending))
+        {
+            let floor = self.minimal_full_block_height()?;
+            return Ok((floor <= 1 || height >= floor).then_some(value));
         }
+        committed(self, id)
+    }
+
+    /// Section bytes for public requests, including a tip that has been
+    /// applied while its transaction waits to commit. Use
+    /// [`Self::get_block_section`] for committed data only.
+    pub fn section_for_serving(&self, id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
+        self.for_serving(id, |d| d.bytes.to_vec(), Self::get_block_section)
+    }
+
+    /// Modifier type with the same visibility as [`Self::section_for_serving`].
+    pub fn modifier_type_for_serving(&self, id: &[u8; 32]) -> Result<Option<u8>, StateError> {
+        self.for_serving(id, |d| d.kind, Self::get_modifier_type)
     }
 
     /// Scan a contiguous slice of `(height, header_id)` from the canonical
@@ -899,11 +970,11 @@ impl ChainStoreReader {
     }
 
     /// Lookup a box by box_id from the committed UTXO set, walking the
-    /// AVL+ tree directly via redb. Returns the canonical serialized box
+    /// AVL+ tree directly. Returns the canonical serialized box
     /// bytes (no reserialization) or `None` if the box isn't committed.
     ///
-    /// Uses a single `ReadTransaction` for both `STATE_META` and
-    /// `AVL_NODES` so the walk is snapshot-consistent: mixing a newer
+    /// Reads `STATE_META` and the tree at the same block, so that the walk is
+    /// snapshot-consistent: mixing a newer
     /// tree's meta with an older snapshot's nodes (or vice versa) could
     /// otherwise produce false hits or false misses across a commit
     /// boundary.
@@ -911,14 +982,17 @@ impl ChainStoreReader {
     /// Returns `Ok(None)` when there is no committed state, the tree
     /// root is `NULL_NODE`, or the key is absent. Returns `Err` only on
     /// physical corruption: malformed `StateMeta` row, malformed AVL
-    /// node bytes, unknown node tag, an internal node referencing a
-    /// missing or null child, or a missing `AVL_NODES` table when
-    /// `STATE_META` advertises a non-zero root.
+    /// node bytes, unknown node tag, or an internal node referencing a
+    /// missing or null child.
     ///
     /// Does NOT consult the mempool — that overlay belongs to a
     /// higher-level seam.
     pub fn lookup_box(&self, box_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
-        let read_txn = self.db.begin_read()?;
+        let (read_txn, nodes) = NodeReader::begin_at(
+            &self.db,
+            self.tree_files.as_deref(),
+            self.offline_path.as_deref(),
+        )?;
 
         let meta_table = match read_txn.open_table(STATE_META) {
             Ok(t) => t,
@@ -937,11 +1011,11 @@ impl ChainStoreReader {
             });
         }
         let root_node_id = u64::from_be_bytes(meta_bytes[38..46].try_into().unwrap());
-        lookup_box_in_txn(&read_txn, root_node_id, box_id)
+        lookup_box_at(&nodes, root_node_id, box_id)
     }
 }
 
-/// Single-box descent over the committed AVL+ within ONE read transaction.
+/// Single-box descent over the committed AVL+ at ONE block.
 ///
 /// Shared by [`ChainStoreReader::lookup_box`] (fresh per-call txn) and
 /// `CommittedSnapshot::lookup_box` (the snapshot's one held txn) so both
@@ -952,38 +1026,22 @@ impl ChainStoreReader {
 /// path still walks). `root_node_id` is the committed AVL root for the view.
 /// `Ok(None)` for an empty tree or absent key; `Err(DbCorruption)` for a
 /// missing/malformed node or a null internal child.
-pub(crate) fn lookup_box_in_txn(
-    read_txn: &redb::ReadTransaction,
+pub(crate) fn lookup_box_at(
+    nodes: &NodeReader,
     root_node_id: u64,
     box_id: &[u8; 32],
 ) -> Result<Option<Vec<u8>>, StateError> {
     if root_node_id == NULL_NODE {
         return Ok(None);
     }
-    let nodes_table = match read_txn.open_table(AVL_NODES) {
-        Ok(t) => t,
-        Err(redb::TableError::TableDoesNotExist(_)) => {
-            return Err(StateError::DbCorruption {
-                table: "avl_nodes",
-                key: hex::encode(root_node_id.to_be_bytes()),
-                reason: format!(
-                    "table missing but state_meta advertises root_node_id={root_node_id}"
-                ),
-            });
-        }
-        Err(e) => return Err(e.into()),
-    };
     let mut id = root_node_id;
     loop {
-        let guard = nodes_table
-            .get(id)?
-            .ok_or_else(|| StateError::DbCorruption {
-                table: "avl_nodes",
-                key: hex::encode(id.to_be_bytes()),
-                reason: format!("missing node id {id} during walk"),
-            })?;
-        let node = parse_walk_node(guard.value())?;
-        drop(guard);
+        let node = nodes.get(id)?.ok_or_else(|| StateError::DbCorruption {
+            table: "avl_nodes",
+            key: hex::encode(id.to_be_bytes()),
+            reason: format!("missing node id {id} during walk"),
+        })?;
+        let node = parse_walk_node(&node)?;
         match node {
             WalkNode::Leaf {
                 key: leaf_key,
@@ -1106,6 +1164,7 @@ fn parse_walk_node(data: &[u8]) -> Result<WalkNode, StateError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tree_files::testing;
     use redb::Database;
     use tempfile::TempDir;
 
@@ -1157,12 +1216,7 @@ mod tests {
     }
 
     fn write_node(db: &Arc<Database>, id: u64, bytes: &[u8]) {
-        let txn = crate::begin_write_qr(db).unwrap();
-        {
-            let mut t = txn.open_table(AVL_NODES).unwrap();
-            t.insert(id, bytes).unwrap();
-        }
-        txn.commit().unwrap();
+        testing::change(db, &[(id, Some(bytes.to_vec()))]);
     }
 
     fn leaf_bytes(key: &[u8; 32], value: &[u8]) -> Vec<u8> {
@@ -1276,16 +1330,12 @@ mod tests {
         let v_hi = b"high".to_vec();
 
         write_state_meta(&db, 1);
-        // One write txn so all three nodes commit together.
-        let txn = crate::begin_write_qr(&db).unwrap();
-        {
-            let mut t = txn.open_table(AVL_NODES).unwrap();
-            t.insert(1u64, internal_v2_bytes(&k_hi, 2, 3).as_slice())
-                .unwrap();
-            t.insert(2u64, leaf_bytes(&k_lo, &v_lo).as_slice()).unwrap();
-            t.insert(3u64, leaf_bytes(&k_hi, &v_hi).as_slice()).unwrap();
-        }
-        txn.commit().unwrap();
+        let nodes = [
+            (1, Some(internal_v2_bytes(&k_hi, 2, 3))),
+            (2, Some(leaf_bytes(&k_lo, &v_lo))),
+            (3, Some(leaf_bytes(&k_hi, &v_hi))),
+        ];
+        testing::change(&db, &nodes);
 
         let reader = ChainStoreReader::new(db);
         assert_eq!(reader.lookup_box(&k_lo).unwrap(), Some(v_lo));
@@ -1386,7 +1436,7 @@ mod tests {
     }
 
     #[test]
-    fn avl_table_missing_with_root_returns_err() {
+    fn missing_tree_with_root_returns_err() {
         let (_dir, db) = fresh_db();
         write_state_meta(&db, 7);
         let reader = ChainStoreReader::new(db);
@@ -1394,7 +1444,7 @@ mod tests {
             reader.lookup_box(&[0xAA; 32]),
             "avl_nodes",
             hex::encode(7u64.to_be_bytes()),
-            "table missing",
+            "missing node id 7",
         );
     }
 
@@ -1402,12 +1452,8 @@ mod tests {
     fn missing_avl_node_returns_err() {
         let (_dir, db) = fresh_db();
         write_state_meta(&db, 42);
-        // Materialize the table but leave id=42 absent.
-        let txn = crate::begin_write_qr(&db).unwrap();
-        {
-            let _ = txn.open_table(AVL_NODES).unwrap();
-        }
-        txn.commit().unwrap();
+        // There is a tree, but id=42 is absent.
+        testing::change(&db, &[]);
         let reader = ChainStoreReader::new(db);
         assert_db_corruption(
             reader.lookup_box(&[0xAA; 32]),

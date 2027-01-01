@@ -1290,6 +1290,7 @@ async fn sensitive_control_responses_are_not_cacheable() {
         (Method::GET, "/api/v1/node/config"),
         (Method::PATCH, "/api/v1/node/config"),
         (Method::GET, "/api/v1/node/credentials"),
+        (Method::GET, "/api/v1/node/credentials/self"),
     ] {
         let response = app
             .clone()
@@ -1305,4 +1306,36 @@ async fn sensitive_control_responses_are_not_cacheable() {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["cache-control"], "no-store");
     }
+}
+
+#[tokio::test]
+async fn credential_self_uses_the_normal_key_gate() {
+    use tower::ServiceExt;
+    let path = "/api/v1/node/credentials/self";
+    let get = |key| req(Method::GET, path, key, Some(REMOTE), None);
+    let (status, body) = send(
+        app_full(V1AuthConfig::new(None).into_shared()),
+        get(Some("operator-secret")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["reason"], "unauthorized");
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("API key not configured"));
+    let app = app_full(default_auth());
+    assert_eq!(
+        send(app.clone(), get(None)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    for _ in 0..10 {
+        assert_eq!(
+            send(app.clone(), get(Some("wrong"))).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let limited = app.oneshot(get(Some("wrong"))).await.unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(limited.headers().contains_key("retry-after"));
 }

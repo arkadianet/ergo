@@ -10,9 +10,10 @@
 //!   #24 byErgoTree          → {items, total} envelope (mirrors #9/#10)
 //!   #25 unspent/byErgoTree  → bare [IndexedErgoBox] array (mirrors #11/#12)
 
-use axum::extract::{Query, State};
+use axum::extract::Query;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
+use axum::Extension;
 use ergo_indexer_types::{IndexerQuery, SortDir, TreeHash};
 use ergo_ser::ergo_tree::{tree_hash_from_bytes, TreeHashError};
 
@@ -25,7 +26,7 @@ use super::{
 /// hex-encoded ergotree. Dispatches into `address_boxes_paged` after
 /// hashing the validated received tree bytes.
 pub async fn boxes_by_ergo_tree_post_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Query(q): Query<PagedQuery>,
     JsonOrPlain(tree_hex): JsonOrPlain,
 ) -> Response {
@@ -42,15 +43,11 @@ pub async fn boxes_by_ergo_tree_post_handler(
         .address_boxes_paged(&tree_hash, page, SortDir::Desc)
     {
         Ok(value) => value,
-        Err(error) => {
-            return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
-        }
+        Err(error) => return super::index_error(&error),
     };
     let total = match state.indexer.address_total_boxes(&tree_hash) {
         Ok(value) => value,
-        Err(error) => {
-            return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
-        }
+        Err(error) => return super::index_error(&error),
     };
     // Scala parity: `BlockchainApiRoute::getBoxesByErgoTree` fetches
     // the page in DESC order then `.reverse`s the resulting Seq
@@ -68,7 +65,7 @@ pub async fn boxes_by_ergo_tree_post_handler(
 /// reads `address_unspent_paged`, supports `sortDirection` + the mempool
 /// overlay flags, and emits a bare array per the openapi schema.
 pub async fn boxes_unspent_by_ergo_tree_post_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Query(q): Query<UnspentByAddressQuery>,
     JsonOrPlain(tree_hex): JsonOrPlain,
 ) -> Response {

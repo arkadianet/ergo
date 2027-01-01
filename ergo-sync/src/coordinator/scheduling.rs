@@ -147,6 +147,7 @@ impl SyncCoordinator {
             return actions;
         }
         let blocks_to_download = self.sync_state.blocks_to_download();
+        let through = chain.section_download_limit();
 
         // Collect section IDs by type, then send batched RequestModifier messages.
         // Sending one message per type (up to 400 IDs) instead of one per section
@@ -159,6 +160,9 @@ impl SyncCoordinator {
         let mut ad_proofs_ids: Vec<[u8; 32]> = Vec::new();
 
         for pending in blocks_to_download {
+            if pending.height > through {
+                continue;
+            }
             if self.side_headers.contains(&pending.header_id) {
                 continue;
             }
@@ -263,6 +267,42 @@ impl SyncCoordinator {
         actions
     }
 
+    /// Register old sections again after a local read failed. Leave
+    /// outstanding requests alone and use the normal response checks.
+    pub(crate) fn request_repair(
+        &mut self,
+        peer: PeerId,
+        sections: &[(u8, [u8; 32])],
+        now: Instant,
+    ) -> Vec<Action> {
+        if self.should_skip_block_sections() {
+            return Vec::new();
+        }
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for &(kind, id) in sections.iter().take(32) {
+            if ModifierTypeId::is_block_body_section(kind) {
+                self.delivery.forget_received(kind, &id);
+                groups.entry(kind).or_default().push(id);
+            }
+        }
+        let mut actions = Vec::new();
+        for (type_id, wanted) in groups {
+            let ids = self
+                .delivery
+                .request_allow_failed(peer, type_id, &wanted, now);
+            if !ids.is_empty() {
+                if let Ok(payload) = message::serialize_inv(&InvData { type_id, ids }) {
+                    actions.push(Action::SendToPeer {
+                        peer,
+                        code: message::CODE_REQUEST_MODIFIER,
+                        payload,
+                    });
+                }
+            }
+        }
+        actions
+    }
+
     /// Request the missing sections of all pending blocks from `peers`.
     ///
     /// The blocks of the best-header chain come first and get every free
@@ -356,7 +396,8 @@ impl SyncCoordinator {
             .sync_state
             .blocks_to_download()
             .last()
-            .map_or(0, |b| b.height);
+            .map_or(0, |b| b.height)
+            .min(chain.section_download_limit());
         let headers: Vec<[u8; 32]> = self
             .sync_state
             .pending_blocks_iter()
@@ -518,11 +559,15 @@ impl SyncCoordinator {
             return actions;
         }
         let blocks_to_download = self.sync_state.blocks_to_download();
+        let through = chain.section_download_limit();
         let mut tx_ids: Vec<[u8; 32]> = Vec::new();
         let mut ext_ids: Vec<[u8; 32]> = Vec::new();
         // Digest-verifier (Mode 5) only; empty and unused for a UTXO node.
         let mut ad_proofs_ids: Vec<[u8; 32]> = Vec::new();
         for pending in blocks_to_download {
+            if pending.height > through {
+                continue;
+            }
             if tx_ids.len() >= tx_room
                 && ext_ids.len() >= ext_room
                 && ad_proofs_ids.len() >= ad_proofs_room

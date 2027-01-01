@@ -40,12 +40,9 @@
 //! `best_full_block_height`, `ergo-state/src/store/mod.rs`), so a leading header
 //! tip cannot make a candidate script-divergent.
 //!
-//! On `SubmitSolution`, walks the same header pipeline + persistence
-//! peer-received blocks go through (`process_header_cfg_with_genesis` → one
-//! durable BT/Extension/ADProofs write → executor `AssembleBlock`), announcing
-//! a new best header to peers before `AssembleBlock` (or, after a mined block
-//! on the same parent failed to apply, once it applies), then confirms the new
-//! tip matches the submitted header before replying `Ok`.
+//! On `SubmitSolution`, submit the validated header and selected sections
+//! in one durable transaction. Complete a known header if needed. Assemble
+//! and apply the block before announcing it or reporting success.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -526,6 +523,29 @@ pub(super) fn signal_mining_engine(
     now
 }
 
+fn mined_write_failure(
+    state: &NodeState,
+    mined: &ergo_mining::submit::MinedBlock,
+    operation: &'static str,
+    error: &(dyn std::error::Error + 'static),
+) -> ergo_api::MiningApiError {
+    let chain = state.store.chain_state_meta();
+    ergo_state::storage_observability::report_storage_failure(
+        &ergo_state::storage_observability::StorageFailureContext {
+            subsystem: "mining",
+            component: "mined_block_persistence",
+            database_path: Some(state.store.database_path()),
+            operation,
+            best_full_block_height: Some(chain.best_full_block_height),
+            best_header_height: Some(chain.best_header_height),
+            attempted_height: Some(mined.height),
+        },
+        error,
+    );
+    error!(id = %hex::encode(mined.header_id), %error, "mining: could not persist mined block");
+    ergo_api::MiningApiError::Internal(format!("persist: {error}"))
+}
+
 /// Skips everything (and replies `Unavailable`) when `mining_handle`
 /// is `None` — defensive guard for the case where the channel sender
 /// leaks past the configured-disabled gate (the bridge isn't built
@@ -929,48 +949,29 @@ pub(super) fn handle_mining_request(
                 }
             };
             let header_id = mined.header_id;
-            // 3. Run the same header pipeline peer-received headers
-            //    go through: PoW verify, chain linkage, difficulty
-            //    check, persist into HEADERS + HEADER_META +
-            //    SECTION_HEIGHT_INDEX + (if best) HEADER_CHAIN_INDEX.
-            //    Mining's PoW already passed the pre-check above, but
-            //    process_header re-verifies — same consensus path as
-            //    inbound blocks.
-            //
-            //    Uses `process_header_cfg_with_genesis` with the MiningHandle's
-            //    chain_config so testnet mining is validated under
-            //    testnet's difficulty schedule, not mainnet's, and the node's
-            //    configured genesis id is enforced. The convenience wrapper
-            //    `process_header` hardcodes `DifficultyParams::mainnet()` and
-            //    would misvalidate testnet.
-            //
-            //    The header-level checkpoint travels with it: Scala runs
-            //    `hdrCheckpoint` in `HeadersProcessor` regardless of where the
-            //    header came from, so a locally mined header that lands on the
-            //    checkpoint height with the wrong id is refused here too.
-            //
-            //    A resubmitted solution whose header is known goes on only
-            //    when some of its sections are missing, the state a failed
-            //    write in step 3a leaves: step 3a stores them, and a best
-            //    header is then announced and applied like a first
-            //    submission. With every section stored it stops here with the
-            //    known-header error. (`POST /blocks` re-runs apply for any
-            //    known header.) A resubmission of a best-header block that
-            //    failed to apply never reaches this check: step 4 withdrew
-            //    its template, so step 1 answers it stale_candidate before
-            //    anything is stored. Apply failures keep the sections, so
-            //    this check would stop it too.
-            let is_new_best = match ergo_sync::header_proc::process_header_cfg_with_genesis(
-                state
-                    .store
-                    .as_utxo_mut()
-                    .expect("utxo-only: mined-header processing is gated off in digest mode"),
+            // 3. Use the same network, genesis and checkpoint validation
+            // as POST /blocks. Persist the header, section heights and
+            // retained sections together before waking dependent orphans.
+            let is_new_best = match state.executor.process_local_block(
+                &mut state.store,
+                &mut state.coordinator,
                 &mined.header_bytes,
-                handle.chain_config(),
-                state.executor.header_checkpoint(),
-                state.executor.genesis_id(),
+                &mined.sections(),
+                Instant::now(),
             ) {
-                Ok(processed) => processed.is_new_best,
+                Ok((processed, actions)) => {
+                    super::flush_actions(state, actions);
+                    processed.is_new_best
+                }
+                Err(ergo_sync::header_proc::HeaderProcessError::Storage(e)) => {
+                    let _ = reply.send(Err(mined_write_failure(
+                        state,
+                        &mined,
+                        "mined_block_store",
+                        &e,
+                    )));
+                    return false;
+                }
                 Err(e @ ergo_sync::header_proc::HeaderProcessError::AlreadyKnown { .. }) => {
                     let store = state
                         .store
@@ -978,15 +979,20 @@ pub(super) fn handle_mining_request(
                         .expect("utxo-only: mined-block persist is gated off in digest mode");
                     match mined.sections_stored(store) {
                         Ok(false) => {
-                            let is_best =
-                                state.store.chain_state_meta().best_header_id == header_id;
-                            info!(
-                                id = %hex::encode(header_id),
-                                best_header = is_best,
-                                "mining: resubmitted block's header is stored without its \
-                                 sections; storing them",
-                            );
-                            is_best
+                            // The header may have arrived independently from
+                            // a peer. Only this case needs a sections-only write.
+                            if let Err(error) =
+                                ergo_mining::submit::store_mined_sections(store, &mined)
+                            {
+                                let _ = reply.send(Err(mined_write_failure(
+                                    state,
+                                    &mined,
+                                    "mined_block_store_section",
+                                    &error,
+                                )));
+                                return false;
+                            }
+                            state.store.chain_state_meta().best_header_id == header_id
                         }
                         Ok(true) => {
                             warn!(error = %e, "mining: header proc failed");
@@ -1012,87 +1018,6 @@ pub(super) fn handle_mining_request(
                     return false;
                 }
             };
-            // 3a. Persist BT/Extension/ADProofs now that the header is
-            //    stored: its SECTION_HEIGHT_INDEX rows place each section at
-            //    the block's height, which the store's prune guard requires
-            //    of every section on a node whose serving window starts
-            //    above height one (pruned, or bootstrapped from a UTXO
-            //    snapshot or NiPoPoW proof). The mined height is the applied
-            //    tip plus one, never below that window. Scala stores a
-            //    locally mined block in the same order: `sendToNodeView`
-            //    hands its view holder the header before the sections
-            //    (CandidateGenerator.scala:79-85 at v6.0.6 23aabead8), and a
-            //    section without a stored header, or below the minimal
-            //    full-block height, is refused
-            //    (FullBlockSectionProcessor.scala:47-53, :102-103,
-            //    FullBlockPruningProcessor.scala:47-49).
-            //
-            //    The three sections commit in one durable transaction before
-            //    the block is announced or applied. No peer holds them until
-            //    this node serves them, and the header is already durable, so
-            //    a node killed after a non-durable section write would restart
-            //    with that header, possibly as its best header, and no body
-            //    for it anywhere.
-            //
-            //    If the write fails, the header stays stored without a body
-            //    and nothing is announced. When that header became the best
-            //    header, it stalls block production on its parent:
-            //    - Any other block on the same parent ties its score, so it is
-            //      stored as a fork, and `AssembleBlock` applies only the best
-            //      header chain. That holds for this node's other solutions
-            //      and for peers' blocks alike.
-            //    - It reaches peers through SyncInfo, which carries the best
-            //      header chain's recent headers (V2) or ids (V1). A Rust peer
-            //      that adopts it as its best header stalls the same way, and
-            //      Rust miners build on the full tip, so they do not produce
-            //      the heavier chain that would replace it. Scala nodes take
-            //      any full block whose chain outscores their best full block
-            //      (FullBlockProcessor.scala:83-86, :123-128) and mine on it,
-            //      so a mixed network recovers once their chain outweighs
-            //      the header.
-            //    - Resubmitting this solution retries the write and, once it
-            //      succeeds, applies the block (step 3). The miner has no block
-            //      bytes to post to `POST /blocks` instead, and after a
-            //      restart the cached template it would resubmit against is
-            //      gone. A failed write is not a failed apply, so its
-            //      template is not withdrawn and no rebuild is requested
-            //      (step 4 does both only after apply), and step 1 still
-            //      accepts the resubmission for it. A tip build may publish
-            //      a newer template on the same parent; step 1 prefers the
-            //      stored incomplete header even when its nonce also solves
-            //      the newer template.
-            if let Err(e) = ergo_mining::submit::store_mined_sections(
-                state
-                    .store
-                    .as_utxo()
-                    .expect("utxo-only: mined-block persist is gated off in digest mode"),
-                &mined,
-            ) {
-                let chain = state.store.chain_state_meta();
-                ergo_state::storage_observability::report_storage_failure(
-                    &ergo_state::storage_observability::StorageFailureContext {
-                        subsystem: "mining",
-                        component: "mined_block_persistence",
-                        database_path: Some(state.store.database_path()),
-                        operation: "mined_block_store_section",
-                        best_full_block_height: Some(chain.best_full_block_height),
-                        best_header_height: Some(chain.best_header_height),
-                        attempted_height: Some(mined.height),
-                    },
-                    &e,
-                );
-                error!(
-                    id = %hex::encode(header_id),
-                    new_best_header = is_new_best,
-                    error = %e,
-                    "mining: header stored but its sections were not; the block is not \
-                     announced and does not apply until the solution is resubmitted",
-                );
-                let _ = reply.send(Err(ergo_api::MiningApiError::Internal(format!(
-                    "persist: {e}"
-                ))));
-                return false;
-            }
             // Our own block: a failure to apply is judged at once.
             state
                 .coordinator
@@ -1154,9 +1079,8 @@ pub(super) fn handle_mining_request(
                 // that fails (it is answered stale_candidate), and rebuild at
                 // once rather than on the next candidate request as Scala
                 // does. A fork block was never applied, so nothing failed and
-                // its template stays offered. A section write that failed in
-                // step 3a returned before apply and withdrew nothing: the
-                // resubmission that recovers it needs this template.
+                // its template stays offered. A write failure returned
+                // before apply and left the template available for retry.
                 let rebuild = is_new_best;
                 if rebuild {
                     let withdrawn = handle.withdraw_templates_for_parent(&parent_id);

@@ -24,17 +24,17 @@ plus kind-specific fields. Absent optionals are omitted, never null.
 
 | `kind` | Fields | Meaning |
 |---|---|---|
-| `block_applied` | `height`, `header_id`, `txs`, `size_bytes` | A full block reached the committed tip. |
+| `block_applied` | `height`, `header_id`, `txs`, `size_bytes` | A recent full block reached the committed tip. |
 | `reorg` | `height`, `header_id`, `depth`, `dropped_header_ids`, `returned_tx_ids` (≤128), `returned_txs_total`, `delivered_by?` | Tip replaced. Orphan ids are best-effort from the 32-block committed tail; returned txs and the winning-tip deliverer come from the tip-change diff. |
 | `peer_connected` / `peer_disconnected` | `addr` | Handshaked peer set changed. |
 | `indexer_status` | `detail` | Extra-index status transition (incl. halt reason). |
 | `sync_wedged` | `height`, `header_id` | Terminal deep-fork wedge — the network's chain forks below the rollback window. One event per distinct stuck tip. |
 | `shadow_divergence` | `height`, `detail` (`header_mismatch ours=… theirs=…` or `tip_stall`) | Shadow validation confirmed a divergence vs the configured reference node. One event per incident. |
 
-Ring caps: newest-4 block events and 16 peer events per tick; the ring is a
-glanceable, not an audit log — durable signals live on `/metrics` and
-`/api/v1/node/sync` (e.g. a `shadow_divergence` may age out of the ring
-under heavy block flow while `ergo_node_shadow_diverged` stays latched).
+The ring holds 512 events and admits up to 16 peer changes per tick.
+Heavy block flow can evict a `shadow_divergence` event while
+`ergo_node_shadow_diverged` stays latched. Check `/metrics` and
+`/api/v1/node/sync` for lasting signals.
 
 The dashboard's **Activity & logs** page also provides the separate operator-key
 protected structured log history at `GET /api/v1/diagnostics/activity`. Its
@@ -88,11 +88,27 @@ feed is active. Rollbacks during downtime do not generate inverses on restart,
 and `tx_confirmed` has no inverse event. Reconcile transaction and chain state
 from REST after downtime even if retained replay reports no cursor gap.
 
-These feeds follow successful indexer commits and may trail the consensus tip
-or replay an indexer catch-up interval. The payload height names the indexed
-change. They are bounded observations, not a chain audit log: boot catch-up
-before API activation and changes outside retained undo history are not
-fabricated. Reorg events include `previous_seq` only when this observer
+During catch-up, `block_applied` and the address, box and token events cover
+only the **last 200 heights**, including the tip. Each snapshot tick or indexer
+poll uses the higher of the best header and applied block heights. At height
+1,000, for example, blocks 801 through 1,000 qualify, even after a short
+outage. The first snapshot seeds the standing tip silently. On later ticks
+the REST feed emits each newly committed block in that window, oldest first,
+even when the advance exceeds the 32 rows in the dashboard. WebSocket clients
+and webhooks receive those events through the same bus. Older blocks still
+update the index without generating application events.
+
+A `reorg` retracts only headers announced in this session. Its `depth` counts
+those headers in the previous 32-block tail. A rollback with no announced
+orphans still appears in the node's diagnostic reorg history.
+
+Address, box and token events follow successful indexer commits after API
+activation. The observer remembers the last 1,024 announced block IDs for
+rollback. A retraction can outlive its `previous_seq` link when unrelated
+events fill the replay window. The payload height names the indexed change.
+
+Reconcile from REST after a long sync or downtime, including catch-up before
+API activation. Reorg events include `previous_seq` only when this observer
 published the original and retains it in its bounded recent-event ledger.
 The ledger holds at most 8192 entries and prunes against the bus cursor;
 otherwise `previous_seq` is null. Concurrent publishers can advance bus

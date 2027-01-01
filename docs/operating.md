@@ -280,10 +280,11 @@ often, in blocks, IBD forces a durable flush. A larger interval trades crash
 recovery work for IBD throughput. Exiting IBD forces a durable flush of any
 pending non-durable commits.
 
-At the tip the node and its extra index wait for the disk once in 8 blocks, or
+At the tip the node waits for the disk once in 8 blocks, or
 after 30 minutes. A crash, a `kill -9` or a power cut therefore takes the node
 up to 8 blocks back. It starts as fast as usual, fetches those blocks from its
-peers and applies them again; the extra index is never ahead of the state. A
+peers and applies them again. The index seals only history outside the
+rollback window of the durable chain. It rebuilds the recent part at startup. A
 clean shutdown, a reorganization, and a block mined by this node or handed to
 it with `POST /blocks` are on disk at once. With `--ibd-flush-interval 0` every
 block of the state is, also at the tip. Events for blocks that are applied again
@@ -296,12 +297,16 @@ or the top-level `data_dir` key. The node creates the following under it:
 
 | Path | Holds | When present |
 |---|---|---|
-| `state.redb` | Consensus state: AVL+ UTXO tree, undo log, chain index, state meta, headers, block sections, voted params (plus any wallet tables an earlier release left) — the load-bearing DB | Always |
+| `state.redb` | Headers, chain index, undo log, parameters, state metadata and references to block files. May include older wallet tables and sections awaiting conversion | Always |
+| `blocks-<store id>/` | Transactions and extensions in `b-*.blk`, AD proofs in `p-*.blk` | Once the node stores sections in files |
+| `old-blocks-<id>.redb` | Original database the node still reads during conversion | Until the node has checked the sections and retired the source |
+| `state.tree/` | The nodes of the UTXO state tree, about 1 GB on mainnet; of no use without `state.redb`, and `state.redb` of none without it ([state tree files](state-tree-files.md)) | UTXO mode only |
 | `state-snapshot/` | The state snapshot this node serves to nodes that bootstrap from one, about 1 GB on mainnet | From the first snapshot height (every 52,224 blocks) the node reaches at the tip; UTXO mode only |
 | `peers.redb` | Peer address book (known peers + bans); independent of the consensus DB. A damaged one is renamed and started anew | Always |
 | `wallet/` | Encrypted wallet secret storage an earlier release left; the node never opens it | Until `ergo-node wallet-legacy-purge --remove-keystore` |
 | `wallet-handoff/` | Verified copy of that legacy wallet for `ergo-walletd adopt` ([wallet setup](wallet-setup.md)) | From the first start with a legacy wallet until it is adopted |
-| `indexer.redb` | Extra-index (address / token / template) DB | Only when `[indexer] enabled = true` |
+| `indexer.redb.files/` | Extra index for boxes, addresses, transactions, templates and tokens | When the index has been started. The base name is configurable |
+| `indexer.redb` | Previous table index | Before the upgrade or when retained |
 | `webhooks.redb` | Private webhook registrations, signing secrets, delivery history, pending retries and bounded realtime replay | When the API listener is enabled |
 | `logs/` (or the configured `[logging.file].dir`) | Rotated log files | Only when `[logging.file]` is configured |
 | `ergo-node.toml` | Config file, when you keep it in the data dir | Operator-placed |
@@ -311,8 +316,9 @@ directory, writes no wallet tables, and returns `410 wallet_moved` with
 `[wallet] daemon_address` for wallet-owned routes.
 
 Each redb file is updated under its own transactions; the consensus state DB
-applies every block under a single atomic commit (undo log + AVL mutations +
-chain index + state meta land together or not at all).
+applies every block under a single atomic commit (undo log, chain index and
+state meta land together or not at all). That commit also names the block sections in the block
+files and, for UTXO nodes, the record of changes in `state.tree/`.
 
 **State snapshot.** At a snapshot height the node writes the file in the
 background while blocks go on, then removes the previous one, so for about a
@@ -321,11 +327,19 @@ after a write error, it logs that there is no snapshot and goes on without one.
 A restart finds a complete file again and removes an unfinished one. The folder
 can be deleted while the node is stopped, and a backup does not need it.
 
-**Backup.** Back up the redb files together so they stay mutually
-consistent. The `peers.redb` address book is not consensus-critical and is
-rebuilt if lost; `state.redb` is the one that matters. On a copy-on-write
-filesystem (ZFS, btrfs) you can snapshot the directory while the node runs.
-Otherwise, stop the node first:
+**Backup.** Keep the whole data directory together. In particular,
+`state.redb` needs its matching block files, any unfinished conversion
+and, in UTXO mode, `state.tree/`. Include the optional file index or
+allow time for a rebuild. Back up custom paths outside the directory
+separately. See [offline backup and restore](operator-recovery.md).
+A filesystem snapshot taken while the node runs must capture every volume
+in a single consistent snapshot. To copy ordinary files, stop the node first.
+
+**Windows.** Keep regular verified backups on another volume, including
+during normal operation after the upgrade. The node flushes new block files,
+but power loss could leave a filename missing even if the database recorded
+it. The node stops on restart if a referenced file is missing. Follow
+[Windows power-loss recovery](operator-recovery.md#windows-power-loss).
 
 ```bash
 # stop the node (see Graceful shutdown), then:
@@ -346,6 +360,10 @@ directory — restore a UTXO backup only into a UTXO-configured node, and a
 digest backup only into a digest-configured node.
 
 ## Upgrading the node
+
+For 0.20.0, read [upgrading block storage and the index](storage-upgrade.md)
+first. Plan for a state copy before startup and a longer period of HTTP 503
+on `/blockchain/` while the index rebuilds.
 
 1. Read the release notes / [`../CHANGELOG.md`](../CHANGELOG.md) for the
    version you are moving to.
@@ -713,17 +731,13 @@ Free disk space or check the disk, then start the node again; the systemd unit
 and a container restart policy do that on their own and keep trying while the
 cause remains.
 
-The index and the peer address book do not stop the node. After an I/O event on
-the disk that holds them, restart it: they work again only once they are opened
-again. `ergo_node_storage_errors_indexer_total` or `_peers_total` above zero is
-the signal. The counters start at zero with each start.
-
-`ergo_node_storage_errors_indexer_total` is effectively a 0→1 flag in
-practice, not a running tally: the indexer's polling task treats any
-genuine redb error as fatal and halts in-loop on the first one (see
-`IndexerStatus::Halted` / `/api/v1/indexer/status`), so this counter only
-ever climbs past 1 across a restart-into-another-failure sequence, never
-within one process's lifetime.
+The index and the peer address book can fail independently of the node.
+Use `ergo_node_storage_errors_indexer_total` and
+`ergo_node_storage_errors_peers_total` to distinguish them. Both counters
+start at zero. The index worker retries after file errors and can count
+more than one failed attempt. A planned pause to preserve free space
+does not increment the counter. Check the logs for the affected volume.
+After a persistent peer database error, fix the disk problem and restart.
 
 **Live vs. snapshot-sourced (why this survives the wedge that motivated
 it).** `storage_errors_state_total`, `storage_errors_indexer_total`, and
@@ -851,7 +865,7 @@ companion gauge explaining it.
 |---|---|---|
 | Height not moving | `ergo_node_apply_in_progress`, `ergo_node_last_apply_duration_ms`, `ergo_node_last_apply_age_ms` | `apply_in_progress 1` with a growing duration = a big block mid-apply, not a stall. Old `last_apply_age_ms` with `apply_in_progress 0` = genuinely not applying → next row. |
 | Not applying, headers advancing | `ergo_node_sync_gap`, `ergo_node_block_apply_errors_total`, `/api/v1/node/sync .last_block_apply_error` | Rising errors on one block = rejection loop (capture the block id + reason). Zero errors + growing gap = download starvation → peers row. |
-| Frozen, all apply/sync counters flat at zero | `ergo_node_storage_errors_state_total` / `_indexer_total` / `_peers_total`, `/api/v1/node/sync .last_storage_error` | Non-zero after an I/O event = a poisoned redb handle (persist-layer failure, not a validation rejection — `block_apply_errors_total` cannot see this). Restart the node. |
+| Frozen, all apply/sync counters flat at zero | `ergo_node_storage_errors_state_total` / `_indexer_total` / `_peers_total`, `/api/v1/node/sync .last_storage_error` | Check which store failed. A state database I/O failure requires a restart after fixing the disk. The file index retries in the background. |
 | Suspected network isolation | `ergo_node_peer_count`, peer events on `/api/v1/events` | Low/zero peers or churn = connectivity, not consensus. |
 | Chain disagreement suspected | `ergo_node_shadow_diverged`, `ergo_node_shadow_divergence_total`, `_reference_unreachable` | See the Shadow validation triage below — do NOT wipe the data dir first. |
 | Tip frozen forever, headers far ahead | `/api/v1/node/sync .sync_wedged` | Deep-fork wedge: below the rollback window only a resync recovers (see Troubleshooting). |
@@ -918,10 +932,9 @@ Compilation and reduction have bounded running/waiting pools and response
 deadlines; accepted blocking jobs retain their slots until completion even if
 the client disconnects. Queue pressure returns HTTP 503 and `Retry-After: 1`.
 Resource defaults and native script cost policy are documented under
-[`[api.script]`](configuration.md#apiscript). Indexer query and health failures
-surface as errors rather than zero balances, empty pages or a healthy caught-up
-status. A detected indexer read fault remains latched until reopening the handle;
-inspect the underlying error and repair/rebuild the database before restarting.
+[`[api.script]`](configuration.md#apiscript). A failed index read returns an error. If the worker
+cannot open or follow the index, it withholds the view and retries.
+Check `/blockchain/indexedHeight` and the logs before considering a rebuild.
 
 ## Graceful shutdown
 
@@ -978,8 +991,9 @@ list. Read the error string — it names the rule that failed.
 
 | File | What to do |
 |---|---|
-| `state.redb` | Restore a [backup](operator-recovery.md) into a new directory, or move the file away and start the node: it syncs the chain again from the network. If this directory held an embedded wallet that `ergo-walletd` has not adopted, keep the file and the `wallet/` directory; the wallet can also be restored from its seed. |
-| `indexer.redb` | Move it away. The node builds the index again from its blocks. |
+| `blocks-<store id>/` | With the node stopped, keep a copy and follow [block repair](operator-recovery.md). |
+| `state.redb` or a file in `state.tree/` | Restore a [backup](operator-recovery.md) into a new directory, or resync in a fresh directory. Keep the old directory intact. If this directory held an embedded wallet that `ergo-walletd` has not adopted, keep the file and the `wallet/` directory; the wallet can also be restored from its seed. |
+| `indexer.redb.files/` | After block conversion, with the node stopped and the archive intact, move the entire index directory aside. Restart with the index enabled and let it rebuild. To preserve any old table index, set `[store] auto_upgrade_keep_stale_indexer = true` first. |
 | `webhooks.redb` | Restore the file from a backup, or move it away and register the webhooks again. |
 | `peers.redb` | Nothing. The node renames it to `peers.redb.corrupt-<unix time>`, starts a new one and learns its peers again. Bans set by an operator have to be set again. |
 
@@ -1024,9 +1038,9 @@ admission until the node is close to the tip, so submissions may be deferred
 until sync catches up.
 
 **Disk usage growing faster than expected.** Enabling the extra-index
-(`[indexer] enabled = true`) adds an `indexer.redb` file and roughly doubles
-the on-disk footprint. Disable it if you are not querying the
-address/token/template indices. Pruned Mode 3 is partial, as described above.
+(`[indexer] enabled = true`) adds an `indexer.redb.files/` directory.
+Allow extra space for merges and for any retained old database. Disabling
+the index leaves existing data in place. Pruned Mode 3 is partial, as described above.
 A fresh pruned UTXO node downloads and validates the chain from genesis
 before discarding old block sections; pruning does not skip initial UTXO
 reconstruction or remove the current UTXO set. Its retained window must
@@ -1042,24 +1056,18 @@ followed by a climb on the new chain. A reorg approaching the ~200-block
 rollback window is unusual — investigate peer quality before assuming a
 node-side fault.
 
-**Memory.** The caches are small by default: while the node syncs, a 16 MiB AVL
-arena and page caches of 208 MiB for `state.redb` and 256 MiB for `indexer.redb`; at the
-tip a 16 MiB arena, and page caches of 64 MiB each if the node started there; the
-indexer also gets the smaller one 10 minutes after a sync. To
-sync faster on a host with memory to spare, raise `[store] cache_bytes` and
-`state_redb_cache_bytes` (for example to 1 GiB each); see
-[configuration.md](configuration.md#store) for the measurement.
-When budgeting memory, account for `state.redb` plus, when enabled,
-`indexer.redb` and `peers.redb`. `[store] cache_bytes` (or `--cache-bytes`)
-tunes the AVL arena cache. Set `[store] state_redb_cache_bytes`,
-`indexer_redb_cache_bytes` and `peers_redb_cache_bytes` independently to tune
-redb page caches. The private webhook snapshot
-database uses a fixed 2 MiB clean-page cache. These limits exclude dirty and
-pinned nodes, queues and mining graphs, so their sum does not bound process RSS.
-Startup logs and CSV samples expose budgets, and per-database eviction counters
-are enabled. For IBD memory profiling, setting
-`ERGO_MEM_CSV=<path>` makes the node append a per-tick memory sample to a
-CSV.
+**Memory.** The default AVL arena is 16 MiB. The state database cache
+defaults to 208 MiB and the budget for recent index layers to 256 MiB.
+Both default to 64 MiB when the last block is at most one day old at
+startup. `[store] indexer_redb_cache_bytes` sets the layer budget.
+Layers that exceed it use temporary files. The indexer can also retain
+32 MiB of recent block data from the sync loop. The peer database has its
+own cache. The webhook database uses a 2 MiB clean-page cache.
+
+These budgets exclude dirty and pinned nodes, query snapshots, temporary
+buffers, queues and mining graphs. Their sum does not bound process RSS.
+See the [store settings](configuration.md#store) for tuning and memory
+sampling with `ERGO_MEM_CSV`.
 
 Threads that decode or validate transactions (the Tokio workers and blocking
 pool, the Rayon pool, startup, mining and indexer threads) get a 32 MiB stack.

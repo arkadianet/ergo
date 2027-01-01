@@ -726,6 +726,13 @@ impl NodeConfig {
             Some(addr)
         };
 
+        // A disabled listener has no REST address to resolve or publish.
+        let api_public_url = api_bind
+            .and(toml_cfg.api.public_url.as_deref())
+            .map(str::parse)
+            .transpose()
+            .map_err(|reason: &str| format!("[api] public_url: {reason}"))?;
+
         // An absent hash keeps public routes available and privileged routes closed.
         // Validate every supplied hash before passing it to the API wiring.
         let api_key_hash = if let Some(raw) = toml_cfg
@@ -1330,6 +1337,7 @@ impl NodeConfig {
             header_checkpoint,
             genesis_id,
             api_bind,
+            api_public_url,
             peer_details: toml_cfg.api.peer_details,
             api_key_hash,
             allow_unauthenticated_legacy_mining,

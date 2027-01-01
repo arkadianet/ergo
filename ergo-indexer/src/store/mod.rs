@@ -492,13 +492,7 @@ impl IndexerStore {
     /// poll instead of four — and so the markers are mutually consistent
     /// (a commit can't land between the reads).
     pub fn health_snapshot(&self) -> Result<StoreHealthSnapshot, IndexerError> {
-        let read_txn = self.db.begin_read()?;
-        Ok(StoreHealthSnapshot {
-            meta: meta::read_meta(&read_txn)?,
-            repair_pending: meta::read_secondary_repair_pending(&read_txn)?,
-            repair_next_gi: meta::read_secondary_repair_next_gi_opt(&read_txn)?,
-            repair_skipped: meta::read_secondary_repair_skipped(&read_txn)?,
-        })
+        self.page_reader()?.health_snapshot()
     }
 
     /// Look up the undo entry recorded for `height`. `None` means "no
@@ -543,8 +537,7 @@ impl IndexerStore {
         &self,
         tree_hash: &Digest32,
     ) -> Result<Option<IndexedAddress>, IndexerError> {
-        let read_txn = self.db.begin_read()?;
-        address::read_address_in(&read_txn, tree_hash)
+        self.page_reader()?.read_address(tree_hash)
     }
 
     /// Concatenate all box-segment entries under `tree_hash` in
@@ -579,8 +572,7 @@ impl IndexerStore {
         &self,
         template_hash: &Digest32,
     ) -> Result<Option<IndexedTemplate>, IndexerError> {
-        let read_txn = self.db.begin_read()?;
-        template::read_template_in(&read_txn, template_hash)
+        self.page_reader()?.read_template(template_hash)
     }
 
     /// Concatenate all box-segment entries under `template_hash` in
@@ -600,8 +592,7 @@ impl IndexerStore {
     /// token id and the store derives the unique id internally. `None`
     /// means no EIP-4 mint has ever recorded this token on this chain.
     pub fn read_token(&self, token_id: &TokenId) -> Result<Option<IndexedToken>, IndexerError> {
-        let read_txn = self.db.begin_read()?;
-        token::read_token_in(&read_txn, token_id)
+        self.page_reader()?.read_token(token_id)
     }
 
     /// Concatenate all box-segment entries under `token_id` in
@@ -661,8 +652,101 @@ impl IndexerStore {
         after: Option<(u32, i64)>,
         limit: u32,
     ) -> Result<Vec<ergo_indexer_types::StorageRentEligibleDto>, IndexerError> {
+        self.page_reader()?
+            .read_storage_rent_eligible_after(height_cutoff, after, limit)
+    }
+
+    /// Paged scan of `unspent_by_creation_height` for boxes with
+    /// `creationHeight ≤ height_cutoff`. Sort direction picks the scan
+    /// side; both directions decode the same value bytes, just
+    /// traversed in opposite order.
+    pub fn read_storage_rent_eligible_paged(
+        &self,
+        height_cutoff: u32,
+        offset: u32,
+        limit: u32,
+        dir: ergo_indexer_types::SortDir,
+    ) -> Result<Vec<ergo_indexer_types::StorageRentEligibleDto>, IndexerError> {
+        self.read_storage_rent_in_creation_range_paged(0, height_cutoff, offset, limit, dir)
+    }
+
+    /// Total count of rows with `creationHeight ≤ height_cutoff`. Used
+    /// to populate the paged response envelope's `total` field. Walks
+    /// the keyspace without decoding values.
+    pub fn read_storage_rent_eligible_total(
+        &self,
+        height_cutoff: u32,
+    ) -> Result<u64, IndexerError> {
+        self.read_storage_rent_total_in_creation_range(0, height_cutoff)
+    }
+
+    /// Paged scan of `unspent_by_creation_height` over a closed
+    /// creation-height range `[height_lo, height_hi]`. Backs the
+    /// `maturesAt(H)` (single-height slice when `lo == hi`) and
+    /// `maturesInRange(lo, hi)` API endpoints.
+    pub fn read_storage_rent_in_creation_range_paged(
+        &self,
+        height_lo: u32,
+        height_hi: u32,
+        offset: u32,
+        limit: u32,
+        dir: ergo_indexer_types::SortDir,
+    ) -> Result<Vec<ergo_indexer_types::StorageRentEligibleDto>, IndexerError> {
+        self.page_reader()?
+            .read_storage_rent_in_creation_range_paged(height_lo, height_hi, offset, limit, dir)
+    }
+
+    /// One page of the rows with `creationHeight ∈ [height_lo, height_hi]` and
+    /// their total count, from a single walk over the range. A range with more
+    /// than `max_rows` rows is [`IndexerError::ScanLimitExceeded`]; an offset
+    /// past the end is an empty page.
+    pub fn read_storage_rent_page(
+        &self,
+        height_lo: u32,
+        height_hi: u32,
+        page: ergo_indexer_types::Page,
+        dir: ergo_indexer_types::SortDir,
+        max_rows: u32,
+    ) -> Result<(Vec<ergo_indexer_types::StorageRentEligibleDto>, u64), IndexerError> {
+        self.read_storage_rent_after(height_lo, height_hi, None, page, dir, max_rows)
+    }
+
+    /// As [`Self::read_storage_rent_page`], with the page counted from the row
+    /// `after` (creation height, global index). The total is that of the range.
+    pub fn read_storage_rent_after(
+        &self,
+        height_lo: u32,
+        height_hi: u32,
+        after: Option<(u32, i64)>,
+        page: ergo_indexer_types::Page,
+        dir: ergo_indexer_types::SortDir,
+        max_rows: u32,
+    ) -> Result<(Vec<ergo_indexer_types::StorageRentEligibleDto>, u64), IndexerError> {
+        self.page_reader()?
+            .read_storage_rent_after(height_lo, height_hi, after, page, dir, max_rows)
+    }
+
+    /// Total count of rows with `creationHeight ∈ [height_lo, height_hi]`.
+    /// Drives the `maturesAt` / `maturesInRange` page envelope `total`.
+    pub fn read_storage_rent_total_in_creation_range(
+        &self,
+        height_lo: u32,
+        height_hi: u32,
+    ) -> Result<u64, IndexerError> {
+        self.page_reader()?
+            .read_storage_rent_total_in_creation_range(height_lo, height_hi)
+    }
+}
+
+impl paging::PageReader {
+    pub(crate) fn read_storage_rent_eligible_after(
+        &self,
+        height_cutoff: u32,
+        after: Option<(u32, i64)>,
+        limit: u32,
+    ) -> Result<Vec<ergo_indexer_types::StorageRentEligibleDto>, IndexerError> {
         use std::ops::Bound;
-        let read_txn = self.db.begin_read()?;
+        let read_txn = &self.txn;
         let table = match read_txn.open_table(storage_rent::UNSPENT_BY_CREATION_HEIGHT) {
             Ok(t) => t,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
@@ -697,115 +781,41 @@ impl IndexerStore {
         Ok(out)
     }
 
-    /// Paged scan of `unspent_by_creation_height` for boxes with
-    /// `creationHeight ≤ height_cutoff`. Sort direction picks the scan
-    /// side; both directions decode the same value bytes, just
-    /// traversed in opposite order.
-    pub fn read_storage_rent_eligible_paged(
-        &self,
-        height_cutoff: u32,
-        offset: u32,
-        limit: u32,
-        dir: ergo_indexer_types::SortDir,
-    ) -> Result<Vec<ergo_indexer_types::StorageRentEligibleDto>, IndexerError> {
-        use ergo_indexer_types::{SortDir, StorageRentEligibleDto};
-        let read_txn = self.db.begin_read()?;
-        let table = match read_txn.open_table(storage_rent::UNSPENT_BY_CREATION_HEIGHT) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-        };
-
-        // Range: (0, MIN) ..= (height_cutoff, MAX). redb tuple keys
-        // sort lexicographically by component, so this captures every
-        // row with creation_height ≤ cutoff regardless of global_index.
-        let lo = (0u32, i64::MIN);
-        let hi = (height_cutoff, i64::MAX);
-        let range = table.range(lo..=hi)?;
-
-        let mut out = Vec::with_capacity(limit.min(1024) as usize);
-        let mut skipped = 0u32;
-        let need = limit as usize;
-
-        // `.rev()` flips the iteration without re-querying. redb's
-        // range iterator is double-ended.
-        let take_one = |entry: redb::Result<_>,
-                        out: &mut Vec<StorageRentEligibleDto>|
-         -> Result<(), IndexerError> {
-            let (k, v): (
-                redb::AccessGuard<'_, (u32, i64)>,
-                redb::AccessGuard<'_, &[u8]>,
-            ) = entry?;
-            let (creation_height, global_box_index) = k.value();
-            let (box_id, box_value, box_bytes_len) = storage_rent::decode_value(v.value())?;
-            out.push(StorageRentEligibleDto {
-                creation_height,
-                global_box_index,
-                box_id,
-                box_value,
-                box_bytes_len,
-            });
-            Ok(())
-        };
-
-        match dir {
-            SortDir::Asc => {
-                for entry in range {
-                    if skipped < offset {
-                        skipped += 1;
-                        continue;
-                    }
-                    if out.len() >= need {
-                        break;
-                    }
-                    take_one(entry, &mut out)?;
-                }
-            }
-            SortDir::Desc => {
-                for entry in range.rev() {
-                    if skipped < offset {
-                        skipped += 1;
-                        continue;
-                    }
-                    if out.len() >= need {
-                        break;
-                    }
-                    take_one(entry, &mut out)?;
-                }
-            }
-        }
-        Ok(out)
+    pub(crate) fn health_snapshot(&self) -> Result<StoreHealthSnapshot, IndexerError> {
+        let read_txn = &self.txn;
+        Ok(StoreHealthSnapshot {
+            meta: meta::read_meta(read_txn)?,
+            repair_pending: meta::read_secondary_repair_pending(read_txn)?,
+            repair_next_gi: meta::read_secondary_repair_next_gi_opt(read_txn)?,
+            repair_skipped: meta::read_secondary_repair_skipped(read_txn)?,
+        })
     }
 
-    /// Total count of rows with `creationHeight ≤ height_cutoff`. Used
-    /// to populate the paged response envelope's `total` field. Walks
-    /// the keyspace without decoding values.
-    pub fn read_storage_rent_eligible_total(
+    pub(crate) fn read_address(
         &self,
-        height_cutoff: u32,
-    ) -> Result<u64, IndexerError> {
-        let read_txn = self.db.begin_read()?;
-        let table = match read_txn.open_table(storage_rent::UNSPENT_BY_CREATION_HEIGHT) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(0),
-            Err(e) => return Err(e.into()),
-        };
-        let lo = (0u32, i64::MIN);
-        let hi = (height_cutoff, i64::MAX);
-        let range = table.range(lo..=hi)?;
-        let mut total = 0u64;
-        for entry in range {
-            entry?;
-            total += 1;
-        }
-        Ok(total)
+        tree_hash: &Digest32,
+    ) -> Result<Option<IndexedAddress>, IndexerError> {
+        let read_txn = &self.txn;
+        address::read_address_in(read_txn, tree_hash)
     }
 
-    /// Paged scan of `unspent_by_creation_height` over a closed
-    /// creation-height range `[height_lo, height_hi]`. Backs the
-    /// `maturesAt(H)` (single-height slice when `lo == hi`) and
-    /// `maturesInRange(lo, hi)` API endpoints.
-    pub fn read_storage_rent_in_creation_range_paged(
+    pub(crate) fn read_template(
+        &self,
+        template_hash: &Digest32,
+    ) -> Result<Option<IndexedTemplate>, IndexerError> {
+        let read_txn = &self.txn;
+        template::read_template_in(read_txn, template_hash)
+    }
+
+    pub(crate) fn read_token(
+        &self,
+        token_id: &TokenId,
+    ) -> Result<Option<IndexedToken>, IndexerError> {
+        let read_txn = &self.txn;
+        token::read_token_in(read_txn, token_id)
+    }
+
+    pub(crate) fn read_storage_rent_in_creation_range_paged(
         &self,
         height_lo: u32,
         height_hi: u32,
@@ -817,7 +827,7 @@ impl IndexerStore {
         if height_lo > height_hi {
             return Ok(Vec::new());
         }
-        let read_txn = self.db.begin_read()?;
+        let read_txn = &self.txn;
         let table = match read_txn.open_table(storage_rent::UNSPENT_BY_CREATION_HEIGHT) {
             Ok(t) => t,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
@@ -880,24 +890,7 @@ impl IndexerStore {
         Ok(out)
     }
 
-    /// One page of the rows with `creationHeight ∈ [height_lo, height_hi]` and
-    /// their total count, from a single walk over the range. A range with more
-    /// than `max_rows` rows is [`IndexerError::ScanLimitExceeded`]; an offset
-    /// past the end is an empty page.
-    pub fn read_storage_rent_page(
-        &self,
-        height_lo: u32,
-        height_hi: u32,
-        page: ergo_indexer_types::Page,
-        dir: ergo_indexer_types::SortDir,
-        max_rows: u32,
-    ) -> Result<(Vec<ergo_indexer_types::StorageRentEligibleDto>, u64), IndexerError> {
-        self.read_storage_rent_after(height_lo, height_hi, None, page, dir, max_rows)
-    }
-
-    /// As [`Self::read_storage_rent_page`], with the page counted from the row
-    /// `after` (creation height, global index). The total is that of the range.
-    pub fn read_storage_rent_after(
+    pub(crate) fn read_storage_rent_after(
         &self,
         height_lo: u32,
         height_hi: u32,
@@ -910,7 +903,7 @@ impl IndexerStore {
         if height_lo > height_hi {
             return Ok((Vec::new(), 0));
         }
-        let read_txn = self.db.begin_read()?;
+        let read_txn = &self.txn;
         let table = match read_txn.open_table(storage_rent::UNSPENT_BY_CREATION_HEIGHT) {
             Ok(t) => t,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok((Vec::new(), 0)),
@@ -950,9 +943,7 @@ impl IndexerStore {
         Ok((rows, total))
     }
 
-    /// Total count of rows with `creationHeight ∈ [height_lo, height_hi]`.
-    /// Drives the `maturesAt` / `maturesInRange` page envelope `total`.
-    pub fn read_storage_rent_total_in_creation_range(
+    pub(crate) fn read_storage_rent_total_in_creation_range(
         &self,
         height_lo: u32,
         height_hi: u32,
@@ -960,7 +951,7 @@ impl IndexerStore {
         if height_lo > height_hi {
             return Ok(0);
         }
-        let read_txn = self.db.begin_read()?;
+        let read_txn = &self.txn;
         let table = match read_txn.open_table(storage_rent::UNSPENT_BY_CREATION_HEIGHT) {
             Ok(t) => t,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(0),
@@ -976,7 +967,9 @@ impl IndexerStore {
         }
         Ok(total)
     }
+}
 
+impl IndexerStore {
     #[cfg(test)]
     pub(crate) fn db(&self) -> &Database {
         &self.db

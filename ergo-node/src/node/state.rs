@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use ergo_indexer::IndexerHandle;
+use ergo_indexer::IndexerQuery;
 use ergo_mempool::Mempool;
 use ergo_p2p::framing::MessageFrame;
 use ergo_p2p::handshake::Handshake;
@@ -223,7 +223,7 @@ pub(crate) struct NodeState {
     /// the indexer is disabled or boot was halted. The handle is `Clone`
     /// (Arc-wrapped), so this duplicate doesn't extend the redb file-lock
     /// lifetime past `shutdown_cleanly()`.
-    pub(super) indexer_handle: Option<IndexerHandle>,
+    pub(super) indexer_handle: Option<std::sync::Arc<dyn IndexerQuery>>,
     /// Header anchor map (Step B — observation only). Populated by a
     /// background task that polls REST URLs from connected peers and
     /// queries `/blocks/at/{h}`. Heartbeat reads `take_counters()`

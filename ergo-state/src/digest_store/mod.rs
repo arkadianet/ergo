@@ -131,6 +131,9 @@ pub(crate) const EMPTY_AVL_DIGEST: [u8; 33] = [0u8; 33];
 #[derive(Debug)]
 pub struct DigestStateStore {
     db: Arc<Database>,
+    pub(crate) block_files: Arc<crate::block_files::BlockFiles>,
+    commits: durability::Commits,
+    submitted_blocks: crate::store::Submitted,
     redb_cache_bytes: usize,
     db_path: PathBuf,
     root_digest: [u8; 33],
@@ -168,11 +171,22 @@ pub struct DigestStateStore {
 }
 
 mod apply;
+mod durability;
 mod open;
 mod rollback;
 mod voted_params;
 
 pub(crate) use voted_params::has_digest_verifier_markers;
+
+impl Drop for DigestStateStore {
+    fn drop(&mut self) {
+        if let Err(error) = self.block_files.sync() {
+            tracing::error!(%error, "digest block files are not on disk, skipping database close");
+            std::mem::forget(self.db.clone());
+            std::mem::forget(self.block_files.clone());
+        }
+    }
+}
 
 impl DigestStateStore {
     /// Configure header admission independently of digest history retention.
@@ -185,7 +199,8 @@ impl DigestStateStore {
     /// Remove one stored block section so it can be downloaded again.
     /// Returns whether a section was stored.
     pub fn delete_block_section(&self, modifier_id: &[u8; 32]) -> Result<bool, StateError> {
-        self.headers.delete_block_section(modifier_id)
+        let stored = self.headers.delete_block_section(modifier_id)?;
+        Ok(self.block_files.discard(modifier_id) || stored)
     }
 }
 use voted_params::{

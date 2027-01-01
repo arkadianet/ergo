@@ -18,8 +18,9 @@
 //! yields zero entries when the parent record is missing rather than
 //! 404'ing the request.
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query};
 use axum::response::{IntoResponse, Response};
+use axum::Extension;
 use axum::Json;
 use ergo_indexer_types::types::IndexedErgoBox;
 use ergo_indexer_types::{IndexedTokenDto, TokenId};
@@ -28,8 +29,8 @@ use serde::Serialize;
 use crate::traits::MempoolView;
 
 use super::{
-    build_indexed_box_response, internal_error, not_found, page_response, parse_modifier_id,
-    render_unspent, resolve_page, BlockchainState, PagedQuery, UnspentByAddressQuery, UnspentPage,
+    build_indexed_box_response, not_found, page_response, parse_modifier_id, render_unspent,
+    resolve_page, BlockchainState, PagedQuery, UnspentByAddressQuery, UnspentPage,
 };
 
 /// JSON wire shape for `GET /blockchain/token/byId/{tokenId}` and the
@@ -73,7 +74,7 @@ fn build_indexed_token_response(t: &IndexedTokenDto) -> IndexedTokenResponse {
 
 /// `GET /blockchain/token/byId/{tokenId}`. 404 on miss.
 pub async fn token_by_id_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Path(token_id_hex): Path<String>,
 ) -> Response {
     let token_id = match parse_modifier_id(&token_id_hex) {
@@ -83,7 +84,7 @@ pub async fn token_by_id_handler(
     match state.indexer.token_by_id(&token_id) {
         Ok(Some(t)) => Json(build_indexed_token_response(&t)).into_response(),
         Ok(None) => not_found("token not found"),
-        Err(error) => internal_error(&format!("indexer read failed: {error}")),
+        Err(error) => super::index_error(&error),
     }
 }
 
@@ -93,7 +94,7 @@ pub async fn token_by_id_handler(
 /// `flatMap` semantics. The empty-input case returns
 /// `200 []`.
 pub async fn tokens_by_ids_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Json(ids_hex): Json<Vec<String>>,
 ) -> Response {
     let ids_hex = match crate::batch_ids::dedupe_and_cap(ids_hex, crate::batch_ids::MAX_LOOKUP_IDS)
@@ -107,9 +108,7 @@ pub async fn tokens_by_ids_handler(
         .collect();
     let tokens = match state.indexer.tokens_by_ids(&ids) {
         Ok(value) => value,
-        Err(error) => {
-            return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
-        }
+        Err(error) => return super::index_error(&error),
     };
     let items: Vec<IndexedTokenResponse> =
         tokens.iter().map(build_indexed_token_response).collect();
@@ -121,7 +120,7 @@ pub async fn tokens_by_ids_handler(
 /// `path(modifierId)` parity). Unknown tokens return the empty envelope
 /// (Scala `IndexedToken.boxes` slicing fallback).
 pub async fn boxes_by_token_id_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Path(token_id_hex): Path<String>,
     Query(q): Query<PagedQuery>,
 ) -> Response {
@@ -135,15 +134,11 @@ pub async fn boxes_by_token_id_handler(
     };
     let boxes = match state.indexer.token_boxes_paged(&token_id, page) {
         Ok(value) => value,
-        Err(error) => {
-            return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
-        }
+        Err(error) => return super::index_error(&error),
     };
     let total = match state.indexer.token_total_boxes(&token_id) {
         Ok(value) => value,
-        Err(error) => {
-            return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
-        }
+        Err(error) => return super::index_error(&error),
     };
     let items = boxes
         .iter()
@@ -158,7 +153,7 @@ pub async fn boxes_by_token_id_handler(
 /// The overlay is strictly orthogonal — flags don't gate, they alter
 /// behavior.
 pub async fn boxes_unspent_by_token_id_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Path(token_id_hex): Path<String>,
     Query(q): Query<UnspentByAddressQuery>,
 ) -> Response {

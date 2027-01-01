@@ -14,6 +14,7 @@ use crate::chain::{ChainState, ChainStateMeta};
 
 use super::meta::StateMeta;
 use super::{StateError, StateStore, CHAIN_INDEX, CHAIN_STATE_META, STATE_META};
+use crate::tree_files::NodeReader;
 
 impl StateStore {
     /// Restore in-memory state from the committed on-disk state.
@@ -46,7 +47,11 @@ impl StateStore {
                         let meta = StateMeta::deserialize(guard.value())?;
                         let next_id = match table.get("allocator")? {
                             Some(ag) => AllocMeta::deserialize(ag.value())?.next_id,
-                            None => Self::derive_next_id_from_scan(&read_txn)?,
+                            None => {
+                                let (_, nodes) =
+                                    NodeReader::begin_read(&self.db, Some(&self.tree_files))?;
+                                Self::derive_next_id_from_scan(&nodes)?
+                            }
                         };
                         let root_label_bytes: [u8; 32] = meta.root_digest[..32]
                             .try_into()

@@ -231,6 +231,21 @@ pub fn verify_spending_proof_with_context_and_cost(
     ctx: &super::evaluator::ReductionContext<'_>,
     cost: &mut CostAccumulator,
 ) -> Result<bool, VerifySpendingError> {
+    verify_spending_proof_with_refusal(ergo_tree, proof_bytes, bytes_to_sign, ctx, cost, drop)
+}
+
+/// Verify as in [`verify_spending_proof_with_context_and_cost`]. If proof
+/// checking refuses the spend, pass the already reduced proposition to the
+/// caller. This includes a script that reduced to false. Neither an evaluator
+/// error nor a successful spend invokes the callback.
+pub fn verify_spending_proof_with_refusal(
+    ergo_tree: &ErgoTree,
+    proof_bytes: &[u8],
+    bytes_to_sign: &[u8],
+    ctx: &super::evaluator::ReductionContext<'_>,
+    cost: &mut CostAccumulator,
+    refused: impl FnOnce(SigmaBoolean),
+) -> Result<bool, VerifySpendingError> {
     // Scala `verify` runs `checkSoftForkCondition` first (`Interpreter.scala:362`):
     // the tree-version-vs-activated rule, and the "accept without verification"
     // arm for a soft fork this interpreter does not implement.
@@ -255,8 +270,11 @@ pub fn verify_spending_proof_with_context_and_cost(
     cost.add(crypto_cost_snapped)
         .map_err(|e| VerifySpendingError::Eval(e.into()))?;
 
-    super::verify::verify_sigma_proof(&proposition, proof_bytes, bytes_to_sign)
-        .map_err(VerifySpendingError::Verification)
+    let verified = super::verify::verify_sigma_proof(&proposition, proof_bytes, bytes_to_sign);
+    if !matches!(verified, Ok(true)) {
+        refused(proposition);
+    }
+    verified.map_err(VerifySpendingError::Verification)
 }
 
 /// Reduce a full ErgoTree using the same evaluator and metering as spending validation.

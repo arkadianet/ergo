@@ -95,9 +95,8 @@ fn header_meta_or_default(
 /// path for the heartbeat above), one `get_header_meta` lookup each for
 /// the best-header and best-full-block tips, a priority-ordered mempool
 /// walk capped by `MempoolConfig::max_pool_size`, and the recent-blocks
-/// tail — which is cached by the full-block tip id and rebuilt only when
-/// the tip advances (`recent_blocks::recent_blocks_for_tip`), so steady-state
-/// ticks pay a single id comparison rather than 32 header + section reads.
+/// tail. Its cache tracks the full-block tip and AD proof cleanup so
+/// steady-state ticks need no additional section reads.
 pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
     let now_unix_ms = unix_now_ms();
     let bootstrap = bootstrap_panel::build_bootstrap_status(state, now_unix_ms);
@@ -173,13 +172,11 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
     // id (rebuilt only when the tip advances — see
     // `recent_blocks::recent_blocks_for_tip`).
     //
-    // Anchored to the *committed* full-block tip, not the in-memory
-    // `cs_best_full_block_id`: section bytes are committed before the apply
-    // that advances `chain_state_meta`, so the committed tip's sections are
-    // always durably readable. Anchoring there keeps the list internally
-    // coherent — its newest entry is a block whose sections actually exist —
-    // rather than claiming a tip whose sections are still in flight on the
-    // async persist pipeline. Computed here, before `peers_vec` borrows
+    // Recent blocks use the committed tip so the list comes from one
+    // consistent snapshot. The applied tip in /info can lead it. Public
+    // block requests also check pending sections until the state and
+    // sections commit together.
+    // Computed here, before `peers_vec` borrows
     // `state.peer_manager`, so the `&mut state.recent_blocks_cache` borrow
     // has no live aliases; the two arguments touch disjoint `NodeState`
     // fields.
@@ -394,14 +391,17 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
 
     // Operator event feed: diff this tick's observations against the previous
     // tick's — the single derivation site (no subsystem instrumentation).
-    // Everything consumed here is already collected above on the hot path.
+    // Reuse the dashboard tail and fill in older eligible blocks only if
+    // a catch-up crossed more heights than the tail holds.
     let api_events = {
-        let recent_tuples: Vec<(u32, String, u32, u64)> = recent_blocks
-            .iter()
-            .map(|b| (b.height, b.header_id.clone(), b.txs, b.size_bytes))
-            .collect();
+        let recent_tuples = recent_blocks::event_blocks(
+            &state.store,
+            &recent_blocks,
+            &state.event_feed_prev,
+            cs_best_header_height,
+        );
         let indexer_status = state.indexer_handle.as_ref().map(|h| {
-            use ergo_indexer::{IndexerQuery, IndexerStatus};
+            use ergo_indexer::IndexerStatus;
             match h.status() {
                 IndexerStatus::Migrating => ("migrating".to_string(), None),
                 IndexerStatus::Syncing => ("syncing".to_string(), None),
@@ -416,6 +416,7 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
             &mut state.event_feed_prev,
             super::event_feed::FeedObservation {
                 unix_ms: now_unix_ms,
+                header_height: cs_best_header_height,
                 // COMMITTED tip — the newest entry of the committed tail
                 // itself, NOT the in-memory chain_state tip. During the
                 // async-persist window the in-memory tip runs ahead of the

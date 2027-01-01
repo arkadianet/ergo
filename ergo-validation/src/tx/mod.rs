@@ -326,6 +326,32 @@ pub(crate) fn validate_transaction_in_block(
     shared: &SharedBoxValues,
     cx: &mut TxValidationCtx<'_>,
 ) -> Result<CheckedTransaction, ValidationError> {
+    validate_parsed(
+        tx,
+        original_bytes,
+        group_elements,
+        resolved_inputs,
+        resolved_data_inputs,
+        skip_scripts,
+        shared,
+        cx,
+        None,
+    )
+}
+
+/// A report, when requested, only receives the reason for a refusal.
+#[allow(clippy::too_many_arguments)]
+fn validate_parsed(
+    tx: Transaction,
+    original_bytes: &[u8],
+    group_elements: Option<&[[u8; 33]]>,
+    resolved_inputs: Vec<ErgoBox>,
+    resolved_data_inputs: Vec<ErgoBox>,
+    skip_scripts: bool,
+    shared: &SharedBoxValues,
+    cx: &mut TxValidationCtx<'_>,
+    report: Option<&mut diagnosis::ScriptReport>,
+) -> Result<CheckedTransaction, ValidationError> {
     // Callers without pre-collected group elements (single-tx validation, the
     // sequential block path, tests): re-collect the points from `original_bytes`
     // here. The production block validator skips this re-parse — it already
@@ -429,13 +455,15 @@ pub(crate) fn validate_transaction_in_block(
             }
         })?;
 
-        script::validate_scripts(
+        script::validate_scripts_at_index(
             &tx,
             &resolved_inputs,
             &resolved_data_inputs,
             &message,
             shared,
             cx,
+            None,
+            report,
         )?;
     }
 

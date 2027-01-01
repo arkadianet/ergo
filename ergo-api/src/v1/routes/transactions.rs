@@ -302,11 +302,7 @@ fn indexed_tx(state: &V1State, tx_id: &TxId) -> Indexed {
                 let best = state.read.sync().best_full_block_height;
                 Json(confirmed_tx(resp, best)).into_response()
             }
-            Err(detail) => v1_error(
-                Reason::InternalError,
-                "failed to assemble the confirmed transaction",
-                detail,
-            ),
+            Err(error) => crate::v1::routes::indexer_read_failed(error),
         },
     )
 }

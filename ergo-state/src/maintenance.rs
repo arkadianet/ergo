@@ -1,5 +1,5 @@
-//! Operator reads over one committed database transaction. These functions do
-//! not repair metadata, select a chain, or alter block-validation rules.
+//! Operator tools over a committed database transaction. File repairs are
+//! explicit and preserve the catalog, chain selection and validation rules.
 
 use std::collections::BTreeMap;
 
@@ -18,9 +18,14 @@ use crate::avl::digest::{
 use crate::avl::node::{AvlNode, NULL_NODE};
 use crate::chain::ChainStateMeta;
 use crate::store::{
-    node_from_bytes, StateError, AVL_NODES, CHAIN_INDEX, CHAIN_STATE_META, DATA_DIR_STATE_TYPE_KEY,
-    HEADERS, NODE_FORMAT_VERSION_KEY, STATE_META,
+    node_from_bytes, StateError, CHAIN_INDEX, CHAIN_STATE_META, DATA_DIR_STATE_TYPE_KEY, HEADERS,
+    NODE_FORMAT_VERSION_KEY, STATE_META,
 };
+
+pub use crate::block_files::check::{inspect_block_files, BlockFilesReport};
+pub use crate::block_files::repair::repair_block_files;
+pub use crate::block_files::upgrade;
+pub use crate::tree_files::NodeReader;
 
 pub use crate::header_store::repair::{
     apply_repair, has_nearby_blocked_branch, inspect_repair, RepairFinding, RepairReport,
@@ -100,7 +105,7 @@ pub fn inspect_tip(txn: &ReadTransaction) -> Result<MaintenanceTip, StateError> 
         .get(DATA_DIR_STATE_TYPE_KEY)?
         .map(|row| {
             std::str::from_utf8(row.value())
-                .map(str::to_owned)
+                .map(|_| crate::store::state_type_name(row.value()))
                 .map_err(|e| corrupt(format!("state type: {e}")))
         })
         .transpose()?;
@@ -271,7 +276,13 @@ fn verify_tip_header(
 ///
 /// A box this version does not read is not an error: its bytes hash to its key.
 /// The visitor then gets the box with its registers unread, or no box.
-pub fn visit_utxos<F>(txn: &ReadTransaction, mut visitor: F) -> Result<UtxoStats, StateError>
+///
+/// `nodes` must be the tree at the block of `txn`.
+pub fn visit_utxos<F>(
+    txn: &ReadTransaction,
+    nodes: &NodeReader,
+    mut visitor: F,
+) -> Result<UtxoStats, StateError>
 where
     F: FnMut(&[u8; 32], &[u8], Option<&ErgoBox>) -> Result<(), StateError>,
 {
@@ -286,9 +297,8 @@ where
     if root_id == NULL_NODE {
         return Err(corrupt("committed UTXO root is null"));
     }
-    let nodes = txn.open_table(AVL_NODES)?;
     let mut walk = Walk {
-        nodes: &nodes,
+        nodes,
         visitor: &mut visitor,
         stats: UtxoStats::default(),
         previous_next: None,
@@ -322,7 +332,7 @@ struct Subtree {
 }
 
 struct Walk<'a, F> {
-    nodes: &'a redb::ReadOnlyTable<u64, &'static [u8]>,
+    nodes: &'a NodeReader,
     visitor: &'a mut F,
     stats: UtxoStats,
     previous_next: Option<[u8; 32]>,
@@ -337,12 +347,11 @@ where
         if id == NULL_NODE || depth > 255 {
             return Err(corrupt("AVL null child, cycle, or excessive depth"));
         }
-        let guard = self
+        let node = self
             .nodes
             .get(id)?
             .ok_or_else(|| corrupt(format!("missing AVL node {id}")))?;
-        let node = node_from_bytes(guard.value())?;
-        drop(guard);
+        let node = node_from_bytes(&node)?;
         match node {
             AvlNode::Leaf {
                 key,
@@ -445,6 +454,54 @@ where
     }
 }
 
+/// Catalog for the historical source while the node converts sections.
+pub(crate) const BLOCK_SOURCE: redb::TableDefinition<&str, &[u8]> =
+    redb::TableDefinition::new("block_source_v1");
+
+/// A deferred swap leaves rows in the original table. A swap in progress
+/// keeps a source catalog until the old file is durably retired. Keep the
+/// index waiting in both cases so its rebuild cannot consume that space.
+pub fn history_converted(db: &redb::Database) -> Result<bool, StateError> {
+    use crate::block_files::Tables;
+    use crate::store::sections::BLOCK_SECTIONS;
+    use redb::{ReadableDatabase, ReadableTableMetadata};
+    let tx = db.begin_read()?;
+    if let Some(catalog) = tx.table(BLOCK_SOURCE)? {
+        if !catalog.is_empty()? {
+            return Ok(false);
+        }
+    }
+    Ok(tx
+        .table(BLOCK_SECTIONS)?
+        .map(|t| t.is_empty())
+        .transpose()?
+        .unwrap_or(true))
+}
+
+#[test]
+fn wait_for_the_last_source_before_starting_the_file_index() -> Result<(), StateError> {
+    use crate::store::sections::BLOCK_SECTIONS;
+    let dir = tempfile::tempdir().unwrap();
+    let db = redb::Database::create(dir.path().join("state.redb"))?;
+    assert!(history_converted(&db)?);
+    let tx = crate::begin_write_qr(&db)?;
+    tx.open_table(BLOCK_SECTIONS)?
+        .insert(&[1; 32][..], &[2][..])?;
+    tx.commit()?;
+    assert!(!history_converted(&db)?);
+    let tx = crate::begin_write_qr(&db)?;
+    tx.delete_table(BLOCK_SECTIONS)?;
+    tx.open_table(BLOCK_SOURCE)?.insert("pending", &[1][..])?;
+    tx.commit()?;
+    assert!(!history_converted(&db)?);
+    let tx = crate::begin_write_qr(&db)?;
+    tx.delete_table(BLOCK_SOURCE)?;
+    assert!(!history_converted(&db)?);
+    tx.commit()?;
+    assert!(history_converted(&db)?);
+    Ok(())
+}
+
 /// Give a synthetic positive-height fixture a coherent committed header and
 /// applied-height anchor, using the UTXO root already stored in the database.
 #[cfg(test)]
@@ -494,6 +551,7 @@ pub(crate) fn test_set_tip(db: &redb::Database, height: u32) -> [u8; 32] {
         .insert("chain_state", chain.serialize().as_slice())
         .unwrap();
     txn.commit().unwrap();
+    crate::tree_files::testing::follow_tip(db);
     *id.as_bytes()
 }
 
@@ -539,7 +597,8 @@ mod tests {
     use ergo_ser::sigma_value::{SigmaBoolean, SigmaValue};
     use redb::{Database, ReadableDatabase, ReadableTable, WriteTransaction};
 
-    use crate::store::{node_to_bytes, StateStore};
+    use crate::store::StateStore;
+    use crate::tree_files::testing;
 
     use super::*;
 
@@ -607,8 +666,17 @@ mod tests {
             inspect_tip(&self.db.begin_read().unwrap())
         }
 
+        fn visit(
+            &self,
+            visitor: impl FnMut(&[u8; 32], &[u8], Option<&ErgoBox>) -> Result<(), StateError>,
+        ) -> Result<UtxoStats, StateError> {
+            let files = testing::files_of(&self.db);
+            let (txn, nodes) = NodeReader::begin_read(&self.db, Some(&files))?;
+            visit_utxos(&txn, &nodes, visitor)
+        }
+
         fn stats(&self) -> Result<UtxoStats, StateError> {
-            visit_utxos(&self.db.begin_read().unwrap(), |_, _, _| Ok(()))
+            self.visit(|_, _, _| Ok(()))
         }
 
         fn root(&self) -> Vec<u8> {
@@ -653,20 +721,13 @@ mod tests {
             choose: impl Fn(&AvlNode) -> bool,
             change: impl FnOnce(&mut AvlNode),
         ) {
-            self.mutate(|txn| {
-                let mut table = txn.open_table(AVL_NODES).unwrap();
-                let (id, mut node) = table
-                    .iter()
-                    .unwrap()
-                    .map(|entry| {
-                        let (id, bytes) = entry.unwrap();
-                        (id.value(), node_from_bytes(bytes.value()).unwrap())
-                    })
-                    .find(|(_, node)| choose(node))
-                    .unwrap();
-                change(&mut node);
-                table.insert(id, node_to_bytes(&node).as_slice()).unwrap();
-            });
+            let (id, mut node) = testing::nodes(&self.db)
+                .into_iter()
+                .map(|(id, bytes)| (id, node_from_bytes(&bytes).unwrap()))
+                .find(|(_, node)| choose(node))
+                .unwrap();
+            change(&mut node);
+            testing::put(&self.db, [(id, node)]);
         }
     }
 
@@ -684,19 +745,18 @@ mod tests {
         assert_eq!(fixture.tip().unwrap().height, 0);
         let id = test_set_tip(&fixture.db, 1_000);
         assert_eq!(fixture.tip().unwrap().header_id, hex::encode(id));
-        fixture.mutate(|txn| {
-            txn.open_table(AVL_NODES)
-                .unwrap()
-                .insert(u64::MAX, b"orphan, not a node".as_slice())
-                .unwrap();
-        });
+        testing::change(
+            &fixture.db,
+            &[(u64::MAX, Some(b"orphan, not a node".to_vec()))],
+        );
         let mut visited = Vec::new();
-        let stats = visit_utxos(&fixture.db.begin_read().unwrap(), |key, bytes, ergo_box| {
-            assert_eq!(ergo_box.unwrap().box_id().unwrap().as_bytes(), key);
-            visited.push((*key, bytes.to_vec()));
-            Ok(())
-        })
-        .unwrap();
+        let stats = fixture
+            .visit(|key, bytes, ergo_box| {
+                assert_eq!(ergo_box.unwrap().box_id().unwrap().as_bytes(), key);
+                visited.push((*key, bytes.to_vec()));
+                Ok(())
+            })
+            .unwrap();
         let mut expected = fixture.boxes.clone();
         expected.sort_unstable_by_key(|(key, _)| *key);
         assert_eq!(visited, expected);
@@ -960,9 +1020,7 @@ mod tests {
     fn missing_null_or_cyclic_reachable_nodes_are_rejected() {
         let fixture = Fixture::new(1);
         let root_id = u64::from_be_bytes(fixture.root()[38..46].try_into().unwrap());
-        fixture.mutate(|txn| {
-            txn.open_table(AVL_NODES).unwrap().remove(root_id).unwrap();
-        });
+        testing::change(&fixture.db, &[(root_id, None)]);
         rejected(fixture.stats(), "missing AVL node");
 
         let fixture = Fixture::new(1);

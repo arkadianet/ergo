@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use super::super::{BLOCK_SECTIONS, MINIMAL_FULL_BLOCK_HEIGHT_KEY, STATE_META};
+use super::super::{sections, MINIMAL_FULL_BLOCK_HEIGHT_KEY, STATE_META};
 use super::*;
 use ergo_primitives::digest::{ADDigest, Digest32, ModifierId};
 use ergo_primitives::group_element::GroupElement;
@@ -50,12 +50,9 @@ fn store_with_leftovers(
     }
     let txn = crate::begin_write_qr(&store.db).unwrap();
     {
-        let mut sections = txn.open_table(BLOCK_SECTIONS).unwrap();
         for height in stored {
             for id in header_at(height).0 {
-                sections
-                    .insert(id.as_slice(), [7u8; 50].as_slice())
-                    .unwrap();
+                sections::insert_untagged(&txn, &id, &[7u8; 50]).unwrap();
             }
         }
         let floor = 12u32.to_le_bytes();
@@ -89,6 +86,76 @@ const WIDE: SectionRemovalLimits = SectionRemovalLimits {
     heights: 100,
     ..ONE_HEIGHT
 };
+
+/// A peer supplied the proof while height one was the best header. The
+/// second header is available for selection before or after application.
+fn staged_proof(path: &std::path::Path) -> (StateStore, [u8; 32], [u8; 32]) {
+    use ergo_ser::modifier_id::{compute_section_id, TYPE_AD_PROOFS};
+    let mut store = StateStore::open(path).unwrap();
+    store.initialize_genesis(&[]).unwrap();
+    store.set_ad_proofs_suffix_length(Some(0), true);
+    for height in 1..=2 {
+        let (_, id, bytes) = header_at(height);
+        store.store_header(&id, &bytes).unwrap();
+        store
+            .promote_header_to_height_index_for_test(height, &id)
+            .unwrap();
+    }
+    let (_, first, _) = header_at(1);
+    store.chain_state.best_header_height = 1;
+    store.chain_state.best_header_id = first;
+    let proof = compute_section_id(TYPE_AD_PROOFS, &first, &[1; 32]);
+    let bytes = [first.as_slice(), &[7; 64]].concat();
+    store
+        .receive_block_section(proof, bytes.clone(), TYPE_AD_PROOFS)
+        .unwrap();
+    assert_eq!(store.block_files.pending(&proof), Some(bytes));
+    (store, first, proof)
+}
+
+#[test]
+fn an_expired_download_is_released_without_publishing_it() {
+    for pipeline in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, first, proof) = staged_proof(&dir.path().join("db"));
+        store.chain_state.best_header_height = 2;
+        store.chain_state.best_header_id = header_at(2).1;
+        if pipeline {
+            store.enable_persist_pipeline(4).unwrap();
+        }
+        let root = store.root_digest();
+        store.apply_block_unchecked(1, &first, &root, &[]).unwrap();
+        store.flush_persist_pipeline().unwrap();
+        assert!(store.block_files.pending(&proof).is_none());
+        assert!(store.get_block_section(&proof).unwrap().is_none());
+    }
+}
+
+#[test]
+fn a_proof_expiring_while_the_worker_is_delayed_is_swept_after_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, first, proof) = staged_proof(&dir.path().join("db"));
+    store.enable_persist_pipeline(4).unwrap();
+    let root = store.root_digest();
+    // Hold the writer to make the interleaving deterministic. The proof
+    // still qualifies at apply time but expires before publication.
+    let db = store.db_arc();
+    let guard = crate::begin_write_qr(&db).unwrap();
+    store.apply_block_unchecked(1, &first, &root, &[]).unwrap();
+    store.chain_state.best_header_height = 2;
+    store.chain_state.best_header_id = header_at(2).1;
+    assert_eq!(store.height(), 1);
+    assert_eq!(store.persistence_progress().unwrap().committed_jobs, 0);
+    assert_eq!(store.remove_expired_ad_proofs(WIDE).unwrap(), 0);
+    assert_eq!(store.ad_proof_scan_position(), 1);
+    guard.abort().unwrap();
+    store.flush_persist_pipeline().unwrap();
+    assert!(store.block_files.pending(&proof).is_none());
+    assert!(store.get_block_section(&proof).unwrap().is_some());
+    assert_eq!(store.remove_expired_ad_proofs(WIDE).unwrap(), 1);
+    assert_eq!(store.ad_proof_scan_position(), 2);
+    assert!(store.get_block_section(&proof).unwrap().is_none());
+}
 
 #[test]
 fn sections_below_the_floor_are_removed_in_steps() {
@@ -172,4 +239,45 @@ fn a_pruned_store_opens_again_without_the_first_blocks_of_past_epochs() {
     let store = open().unwrap();
     assert_eq!(store.chain_state().best_full_block_height, 14);
     assert_eq!(store.active_params().epoch_start_height, 12);
+}
+
+#[test]
+fn a_prune_between_delivery_and_side_assembly_retires_the_section() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_with_leftovers(&dir.path().join("state.redb"), []);
+    let (ids, header, _) = header_at(12);
+    let id = ids[0];
+    let tx = crate::begin_write_qr(&store.db).unwrap();
+    tx.open_table(crate::store::SECTION_HEIGHT_INDEX)
+        .unwrap()
+        .insert(id.as_slice(), 12)
+        .unwrap();
+    tx.commit().unwrap();
+    assert!(store
+        .receive_block_section(id, header.to_vec(), 102)
+        .unwrap()
+        .is_empty());
+    assert!(store.get_block_section(&id).unwrap().is_some());
+    let reader = store.reader_handle();
+    assert_eq!(reader.get_block_section(&id).unwrap(), None);
+    assert_eq!(reader.get_modifier_type(&id).unwrap(), None);
+    assert_eq!(
+        reader.section_for_serving(&id).unwrap(),
+        Some(header.to_vec())
+    );
+    assert_eq!(reader.modifier_type_for_serving(&id).unwrap(), Some(102));
+    let tx = crate::begin_write_qr(&store.db).unwrap();
+    tx.open_table(STATE_META)
+        .unwrap()
+        .insert(
+            MINIMAL_FULL_BLOCK_HEIGHT_KEY,
+            13u32.to_le_bytes().as_slice(),
+        )
+        .unwrap();
+    tx.commit().unwrap();
+    assert_eq!(reader.section_for_serving(&id).unwrap(), None);
+    assert_eq!(reader.modifier_type_for_serving(&id).unwrap(), None);
+    store.preserve_side_block(&header).unwrap();
+    assert_eq!(store.get_block_section(&id).unwrap(), None);
+    assert!(!store.reader_handle().block_sections_exist(&[id]).unwrap());
 }

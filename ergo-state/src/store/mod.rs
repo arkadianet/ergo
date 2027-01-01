@@ -78,6 +78,33 @@ pub(crate) const UNDO_LOG: TableDefinition<&[u8], &[u8]> = TableDefinition::new(
 /// Submitted blocks to remember until they are applied.
 const MAX_SUBMITTED_BLOCKS: usize = 16;
 
+#[derive(Debug, Default)]
+pub(crate) struct Submitted(Mutex<Vec<[u8; 32]>>);
+
+impl Submitted {
+    pub(crate) fn contains(&self, header_id: &[u8; 32]) -> bool {
+        self.0.lock().expect("no panic with it").contains(header_id)
+    }
+
+    pub(crate) fn note(&self, header_id: &[u8; 32]) {
+        let mut submitted = self.0.lock().expect("no panic with it");
+        if !submitted.contains(header_id) {
+            // Some are never applied; only the last few are of interest.
+            if submitted.len() == MAX_SUBMITTED_BLOCKS {
+                submitted.remove(0);
+            }
+            submitted.push(*header_id);
+        }
+    }
+
+    /// Whether the block was submitted here. Asked once, when it is applied.
+    pub(crate) fn take(&self, header_id: &[u8; 32]) -> bool {
+        let mut submitted = self.0.lock().expect("no panic with it");
+        let at = submitted.iter().position(|id| id == header_id);
+        at.map(|at| submitted.remove(at)).is_some()
+    }
+}
+
 pub(crate) const STATE_META: TableDefinition<&str, &[u8]> = TableDefinition::new("state_meta");
 
 /// Sentinel marking the *writer capability* of the last process to
@@ -187,30 +214,6 @@ pub(crate) const CHAIN_INDEX: TableDefinition<u64, &[u8]> = TableDefinition::new
 /// Headers: header_id (32 bytes) → serialized header bytes.
 /// Written after PoW validation. Never deleted.
 pub(crate) const HEADERS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("headers");
-
-/// Block sections: modifier_id (32 bytes) → section bytes.
-/// Keyed by the section's own computed ID (not header_id).
-/// Section ID = blake2b256_prefixed(type_id, header_id, section_digest).
-pub(crate) const BLOCK_SECTIONS: TableDefinition<&[u8], &[u8]> =
-    TableDefinition::new("block_sections");
-
-/// Modifier type index: modifier_id (32 bytes) → type_byte (1 byte).
-///
-/// Lets `/blocks/modifier/{id}` dispatch from id alone without re-parsing
-/// the value. Populated at section/header write time. Type bytes:
-///
-/// - 101 (`Header`)              → value lives in `HEADERS`
-/// - 102 (`BlockTransactions`)   → value lives in `BLOCK_SECTIONS`
-/// - 104 (`ADProofs`)            → value lives in `BLOCK_SECTIONS`
-/// - 108 (`Extension`)           → value lives in `BLOCK_SECTIONS`
-///
-/// Pre-existing data (from before this index) is back-filled
-/// deterministically by walking known headers and computing each header's
-/// expected three section ids; sections whose id matches one of those
-/// triples is tagged with the matching type byte. See
-/// `back_fill_modifier_type_index`.
-pub(crate) const MODIFIER_TYPE_INDEX: TableDefinition<&[u8], u8> =
-    TableDefinition::new("modifier_type_index");
 
 /// Section-height index: section modifier_id (32 bytes) → parent
 /// header height (u32). Powers Mode 3 serve gating: a peer
@@ -357,6 +360,22 @@ pub(crate) enum StateTypeResolution {
     NeedsStamp(String),
 }
 
+/// The recorded state type as this version calls it. Where the tree is stored
+/// is no other type; the longer text is only there for older versions.
+pub(crate) fn state_type_name(recorded: &[u8]) -> String {
+    if recorded == crate::tree_files::STATE_TYPE.as_bytes() {
+        return "utxo".into();
+    }
+    String::from_utf8_lossy(recorded).into_owned()
+}
+
+/// Node id of the root in `state.redb`.
+pub(crate) fn committed_root_id(txn: &redb::ReadTransaction) -> Result<u64, StateError> {
+    let table = txn.open_table(STATE_META)?;
+    let row = table.get("root")?.ok_or(StateError::NoCommittedState)?;
+    Ok(StateMeta::deserialize(row.value())?.root_node_id)
+}
+
 /// Read-only resolution of the `data_dir_state_type` sentinel. Never
 /// writes. Returns [`StateTypeResolution`] or a `StateTypeMismatch` /
 /// `DbCorruption` error. Splitting the read-only check from the write
@@ -380,12 +399,13 @@ pub(crate) fn check_state_type_inner(
                    \"utxo\", \"digest\", or \"digest-verifier\"",
         });
     }
+    let tree_in_files = TreeRow::read(&db.begin_read()?)?.is_some();
     let existing: Option<String> = {
         let read_txn = db.begin_read()?;
         match read_txn.open_table(CHAIN_STATE_META) {
             Ok(table) => table
                 .get(DATA_DIR_STATE_TYPE_KEY)?
-                .map(|g| String::from_utf8_lossy(g.value()).to_string()),
+                .map(|g| state_type_name(g.value())),
             Err(redb::TableError::TableDoesNotExist(_)) => None,
             Err(e) => return Err(e.into()),
         }
@@ -421,7 +441,7 @@ pub(crate) fn check_state_type_inner(
     // identical. The hard guarantee — incompatible schemas can never
     // be confused — rests on the AVL and digest-verifier checks plus
     // the caller's post-check shape validation.
-    let has_avl_rows = {
+    let has_avl_rows = tree_in_files || {
         let read_txn = db.begin_read()?;
         match read_txn.open_table(AVL_NODES) {
             Ok(table) => table.first()?.is_some(),
@@ -464,6 +484,11 @@ pub(crate) fn check_state_type_inner(
 /// `value` — stamping a dir that later fails shape validation would
 /// poison its on-disk classification.
 pub(crate) fn stamp_state_type_inner(db: &redb::Database, value: &str) -> Result<(), StateError> {
+    // A directory with the tree in files says so, for older versions.
+    let value = match value {
+        "utxo" => crate::tree_files::STATE_TYPE,
+        value => value,
+    };
     let write_txn = crate::begin_write_qr(db)?;
     {
         let mut table = write_txn.open_table(CHAIN_STATE_META)?;
@@ -489,8 +514,10 @@ pub(crate) fn verify_or_init_state_type_inner(
 pub mod ad_proofs;
 mod apply;
 mod block_copies;
+mod downloads;
 mod pruned_sections;
 mod section_removal;
+pub(crate) mod sections;
 pub use section_removal::SectionRemovalLimits;
 
 pub mod emission;
@@ -511,17 +538,19 @@ mod lazy_prover;
 pub(crate) use dry_run::apply_change_set_via_prover;
 mod error;
 mod height_index;
-mod meta;
+pub(crate) mod meta;
 mod open;
 mod popow_cache;
 mod rebuild;
 mod reorg;
+pub use sections::TransactionRead;
 mod snapshot;
 mod test_support;
-mod undo;
+pub(crate) mod undo;
 mod votes;
 mod wallet_tx_bridge;
 
+use crate::tree_files::{BlockState, Changes, NodeReader, TreeFiles, TreeRow};
 pub use backfill::ModifierIndexBackfillEvent;
 pub use ergo_wallet_service::wallet::{
     owned_to_block_txs, BoundBlockTxs, OwnedBlockOutput, OwnedBlockTxData,
@@ -532,7 +561,7 @@ pub(crate) use height_index::{
     promote_to_height_index_slot_0, put_first_in_height_index, read_height_index_ids,
     rewrite_best_chain_into_index,
 };
-use meta::StateMeta;
+pub(crate) use meta::StateMeta;
 pub use snapshot::{
     BaseDisposition, CommittedSnapshot, DryRunBase, SnapshotFile, SnapshotFileError,
 };
@@ -560,15 +589,21 @@ struct UtxoMutation<'a> {
     to_remove: &'a UtxoRemoveMap,
     to_insert: &'a UtxoInsertMap,
     voted_params_row: Option<ergo_validation::ActiveProtocolParameters>,
-    proof: Option<&'a ProofCheck>,
+    proof: Option<ProofCheck>,
 }
 
 /// The AD proof a block declares, checked while its changes are applied.
 pub(crate) struct ProofCheck {
-    /// Data-input box ids in transaction order, duplicates included.
-    lookups: Vec<[u8; 32]>,
+    source: ProofSource,
     declared_root: [u8; 32],
     section_id: [u8; 32],
+}
+
+enum ProofSource {
+    /// Data-input box IDs in transaction order, duplicates included.
+    Generate(Vec<[u8; 32]>),
+    /// A previous validation pass already generated the proof.
+    Generated(Vec<u8>),
 }
 
 // ---- Persistent state store ----
@@ -639,6 +674,10 @@ pub struct StateMetrics {
 
 pub struct StateStore {
     db: Arc<Database>,
+    /// The nodes of the state tree. Every commit of `db` that belongs to a
+    /// block names the record there that goes with it.
+    tree_files: Arc<TreeFiles>,
+    pub(crate) block_files: Arc<crate::block_files::BlockFiles>,
     db_path: PathBuf,
     redb_cache_bytes: usize,
     tree: AvlTree,
@@ -674,7 +713,7 @@ pub struct StateStore {
     ibd_flush_interval: u32,
     /// Blocks of this node, or handed to it whole, that are not applied yet.
     /// Their commit does not wait for later blocks.
-    submitted_blocks: Mutex<Vec<[u8; 32]>>,
+    submitted_blocks: Submitted,
     /// After a rollback, blocks up to this height replace others.
     durable_to: u32,
     /// Header commits that wait for a durable one.
@@ -755,6 +794,27 @@ pub enum AdProofsApplyPolicy {
     /// requires peers that retain the relevant proofs; production UTXO
     /// sync uses local generation instead, matching Scala UtxoState.
     VerifyShipped,
+}
+
+impl Drop for StateStore {
+    fn drop(&mut self) {
+        // The last database handle makes its commits durable when it closes,
+        // so the writer has to be done and the tree on disk before that.
+        drop(self.persist_pipeline.take());
+        let blocks = self.block_files.sync();
+        if let Err(error) = &blocks {
+            tracing::error!(%error, "block files are not on disk, skipping database close");
+        }
+        if !self.tree_files.close() || blocks.is_err() {
+            // Then its last commits would name records that may not be there.
+            // Without the close, as after a crash, it goes back to its last
+            // durable one. The lock of the file ends with the process.
+            tracing::error!("state files are not on disk, replaying the last blocks on restart");
+            std::mem::forget(Arc::clone(&self.db));
+            std::mem::forget(Arc::clone(&self.tree_files));
+            std::mem::forget(Arc::clone(&self.block_files));
+        }
+    }
 }
 
 impl StateStore {
@@ -935,6 +995,7 @@ impl StateStore {
                 blocks_to_keep: self.blocks_to_keep,
                 redb_cache_bytes: self.redb_cache_bytes,
                 deferred: Arc::clone(&self.deferred_commits),
+                files: Arc::clone(&self.tree_files),
             },
             // Hand the worker the arena's durable watermark. Without it the
             // arena could evict a clean node whose bytes are still sitting
@@ -1168,6 +1229,8 @@ impl StateStore {
         // Flush the last successfully committed state even on failure, while
         // preserving the original error rather than masking it with cleanup.
         let durable = self.force_durable_flush();
+        // Whether this works matters when the database is closed.
+        let _ = self.tree_files.close();
         persisted.and(durable)?;
         self.ibd_blocks_since_flush = 0;
         Ok(())
@@ -1189,12 +1252,20 @@ impl StateStore {
             self.tree.insert(*box_id, serialized.clone());
         }
         let digest = self.tree.root_digest();
+        let mut nodes = self.tree.all_nodes();
+        nodes.sort_unstable_by_key(|(id, _)| *id);
+        let block = BlockState {
+            height: 0,
+            header_id: [0; 32],
+            root: *digest.as_bytes(),
+        };
+        let new_tree = self.tree_files.create(block, |tree| {
+            nodes
+                .iter()
+                .try_for_each(|(id, node)| tree.push(*id, &node_to_bytes(node)))
+        })?;
         let write_txn = crate::begin_write_qr(&self.db)?;
         {
-            let mut avl_table = write_txn.open_table(AVL_NODES)?;
-            for (node_id, node) in self.tree.all_nodes() {
-                avl_table.insert(node_id, node_to_bytes(&node).as_slice())?;
-            }
             let meta = StateMeta {
                 height: 0,
                 tree_height: self.tree.tree_height(),
@@ -1223,9 +1294,9 @@ impl StateStore {
             )?;
         }
         emission::seed_genesis(&write_txn, boxes, self.network)?;
-        write_txn.commit()?;
+        self.tree_files.replace(write_txn, new_tree)?;
         self.tree.clear_dirty();
-        // Genesis writes synchronously above, so redb already holds these.
+        // Genesis writes synchronously above, so the disk holds these.
         self.tree
             .arena_commit(crate::avl::arena::CommitDurability::Durable);
         self.genesis_committed = true;
@@ -1414,18 +1485,25 @@ impl StateStore {
         // returns Err, redb rolls back the disk state and we leave
         // RAM untouched — `self.chain_state` continues to reflect
         // the on-disk truth.
+        //
+        // The nodes go to new tree files first; the commit switches to them.
+        let block = BlockState {
+            height: snapshot_height,
+            header_id: canonical_header_id,
+            root: *reconstructed_state_root.as_bytes(),
+        };
+        let new_tree = self.tree_files.create(block, |tree| {
+            for (idx, rec_node) in reconstructed.nodes.iter().enumerate() {
+                let avl_node = reconstructed_to_avl(rec_node);
+                tree.push(idx as u64 + 1, &node_to_bytes(&avl_node))?;
+            }
+            Ok(())
+        })?;
         let write_txn = crate::begin_write_qr(&self.db)?;
         let mut new_cs = self.chain_state.to_persisted();
         new_cs.best_full_block_id = canonical_header_id;
         new_cs.best_full_block_height = snapshot_height;
         {
-            let mut avl_table = write_txn.open_table(AVL_NODES)?;
-            avl_table.retain(|_, _| false)?;
-            for (idx, rec_node) in reconstructed.nodes.iter().enumerate() {
-                let avl_node = reconstructed_to_avl(rec_node);
-                avl_table.insert(idx as u64 + 1, node_to_bytes(&avl_node).as_slice())?;
-            }
-
             // StateMeta.root_digest is the 33-byte ADDigest:
             // 32-byte root label + 1-byte tree-height suffix.
             // Reproduce that layout from the reconstructed root.
@@ -1490,7 +1568,7 @@ impl StateStore {
             &write_txn,
             snapshot_height.saturating_add(1),
         )?;
-        write_txn.commit()?;
+        self.tree_files.replace(write_txn, new_tree)?;
         // Only after the atomic commit succeeds may we promote
         // the staged in-memory state. A failure above leaves the
         // store observably unchanged.
@@ -1504,7 +1582,7 @@ impl StateStore {
         // existing one — no reason to reset it.
         let cache_bytes = self.tree.arena_cache_capacity_bytes();
         let arena = Box::new(crate::avl::arena::CachedDiskArena::new(
-            Arc::clone(&self.db),
+            Arc::clone(&self.tree_files),
             cache_bytes,
         ));
         let new_tree = AvlTree::new_with_arena(
@@ -1626,7 +1704,7 @@ impl StateStore {
         Ok(StorePeek {
             state_type: table
                 .get(DATA_DIR_STATE_TYPE_KEY)?
-                .map(|g| String::from_utf8_lossy(g.value()).to_string()),
+                .map(|g| state_type_name(g.value())),
             last_block_unix_ms: last_block(),
         })
     }
@@ -2029,7 +2107,13 @@ impl StateStore {
         let txn = crate::begin_write_qr(&self.db)?;
         let cleared = emission::clear_if_other_network(&txn, network)?;
         if cleared {
-            emission::recover_identity(&txn, &self.chain_state.best_full_block_id, 4096, network)?;
+            emission::recover_identity(
+                &self.block_files,
+                &txn,
+                &self.chain_state.best_full_block_id,
+                4096,
+                network,
+            )?;
         }
         txn.commit()?;
         // Recovery is best effort: missing, pruned or too-distant history
@@ -2137,6 +2221,7 @@ impl StateStore {
     /// chain advance until the operator investigates.
     pub(crate) fn delete_block_sections_at_height_in_txn(
         write_txn: &redb::WriteTransaction,
+        files: Option<&crate::block_files::BlockFiles>,
         height: u32,
     ) -> Result<u32, StateError> {
         use ergo_ser::modifier_id::{
@@ -2207,16 +2292,10 @@ impl StateStore {
         // height" for the lifetime of the store. Count freed
         // bytes (BLOCK_SECTIONS removals) so eviction telemetry
         // tracks reclaimed storage, not stale index entries.
-        let mut deleted = 0u32;
-        {
-            let mut sections = write_txn.open_table(BLOCK_SECTIONS)?;
-            for id in &section_ids {
-                if sections.remove(id.as_slice())?.is_some() {
-                    deleted += 1;
-                }
-            }
+        match files {
+            Some(files) => files.remove_known(write_txn, height, &section_ids),
+            None => sections::prune(write_txn, None, &section_ids),
         }
-        Ok(deleted)
     }
 
     /// Mode 3 prune low-water-mark advance — in-txn variant for
@@ -2461,8 +2540,8 @@ impl StateStore {
     }
 
     /// Side-effect-free section eligibility read for network serving/relay.
-    /// Section tables commit independently of the AVL persist pipeline. Never
-    /// drain its results here: the next apply must still observe PersistFailed.
+    /// Downloads remain visible until the state writer commits them. Leave
+    /// its results for the next apply so it can observe PersistFailed.
     pub fn read_section_for_serving(
         &self,
         id: &[u8; 32],
@@ -2475,6 +2554,9 @@ impl StateStore {
                 .is_none_or(|h| h < sentinel)
         {
             return Ok(None);
+        }
+        if let Some(bytes) = self.block_files.pending(id) {
+            return Ok(Some(bytes));
         }
         self.headers.get_block_section(id)
     }
@@ -2575,22 +2657,11 @@ impl StateStore {
             }
         }
         self.headers.store_block_sections_durable(&kept)?;
-        let mut submitted = self.submitted_blocks.lock().expect("no panic with it");
-        if !submitted.contains(header_id) {
-            // Some are never applied; only the last few are of interest.
-            if submitted.len() == MAX_SUBMITTED_BLOCKS {
-                submitted.remove(0);
-            }
-            submitted.push(*header_id);
+        for (id, _, _) in kept {
+            self.block_files.discard(id);
         }
+        self.submitted_blocks.note(header_id);
         Ok(())
-    }
-
-    /// Whether the block was submitted here. Asked once, when it is applied.
-    fn take_submitted(&self, header_id: &[u8; 32]) -> bool {
-        let mut submitted = self.submitted_blocks.lock().expect("no panic with it");
-        let at = submitted.iter().position(|id| id == header_id);
-        at.map(|at| submitted.remove(at)).is_some()
     }
 
     /// Read the persistent UTXO-bootstrap provenance marker. Returns
@@ -2693,19 +2764,15 @@ impl StateStore {
     /// value pre-dates the type-index back-fill.
     pub fn get_modifier_type(&self, id: &[u8; 32]) -> Result<Option<u8>, StateError> {
         let read_txn = self.db.begin_read()?;
-        match read_txn.open_table(MODIFIER_TYPE_INDEX) {
-            Ok(table) => match table.get(id.as_slice())? {
-                Some(g) => Ok(Some(g.value())),
-                None => Ok(None),
-            },
-            Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        sections::modifier_type(&read_txn, id)
     }
 
     /// Retrieve a block section by its computed modifier ID.
     pub fn get_block_section(&self, modifier_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
         self.drain_persist_results()?;
+        if let Some(bytes) = self.block_files.pending(modifier_id) {
+            return Ok(Some(bytes));
+        }
         self.headers.get_block_section(modifier_id)
     }
 
@@ -2713,7 +2780,8 @@ impl StateStore {
     /// Returns whether a section was stored.
     pub fn delete_block_section(&self, modifier_id: &[u8; 32]) -> Result<bool, StateError> {
         self.drain_persist_results()?;
-        self.headers.delete_block_section(modifier_id)
+        let stored = self.headers.delete_block_section(modifier_id)?;
+        Ok(self.block_files.discard(modifier_id) || stored)
     }
 
     /// Store header metadata (parent, height, cumulative score, validity).
@@ -3048,6 +3116,7 @@ impl StateStore {
         self.chain_state.best_header_id = cs_after.best_header_id;
         self.chain_state.best_header_height = cs_after.best_header_height;
         self.chain_state.best_header_score = cs_after.best_header_score;
+        self.block_files.discard_headers(&invalidated);
         Ok(invalidated)
     }
 
@@ -3584,14 +3653,15 @@ impl StateStore {
             );
 
             let extension_bytes: Vec<u8> = {
-                let sec_table = write_txn.open_table(BLOCK_SECTIONS)?;
-                let guard = sec_table.get(section_id.as_slice())?.ok_or(
-                    StateError::VotedParamsMissingExtension {
-                        height: h,
-                        section_id: hex::encode(section_id),
-                    },
-                )?;
-                guard.value().to_vec()
+                let sec_table = sections::in_write_with(&write_txn, Some(&self.block_files))?;
+                let guard =
+                    sec_table
+                        .get(&section_id)?
+                        .ok_or(StateError::VotedParamsMissingExtension {
+                            height: h,
+                            section_id: hex::encode(section_id),
+                        })?;
+                guard.to_vec()
             };
             let extension = {
                 let mut r = VlqReader::new(&extension_bytes);
@@ -3745,14 +3815,14 @@ impl StateStore {
                     header.extension_root.as_bytes(),
                 );
                 let extension_bytes: Vec<u8> = {
-                    let sec_table = write_txn.open_table(BLOCK_SECTIONS)?;
-                    let guard = sec_table.get(section_id.as_slice())?.ok_or(
+                    let sec_table = sections::in_write_with(&write_txn, Some(&self.block_files))?;
+                    let guard = sec_table.get(&section_id)?.ok_or(
                         StateError::VotedParamsMissingExtension {
                             height: h,
                             section_id: hex::encode(section_id),
                         },
                     )?;
-                    guard.value().to_vec()
+                    guard.to_vec()
                 };
                 let extension = {
                     let mut r = VlqReader::new(&extension_bytes);
@@ -4103,6 +4173,7 @@ impl StateStore {
         let undo_bytes = undo.serialize();
         let undo_size = undo_bytes.len();
 
+        let state_root = *new_digest.as_bytes();
         let state_meta_bytes = StateMeta {
             height,
             tree_height: self.tree.tree_height(),
@@ -4142,7 +4213,7 @@ impl StateStore {
         }
         let chain_state_bytes = cs.serialize();
 
-        let durable_this_block = if self.take_submitted(header_id) {
+        let durable_this_block = if self.submitted_blocks.take(header_id) {
             true
         } else if self.ibd_mode && self.ibd_flush_interval > 0 {
             self.ibd_blocks_since_flush.saturating_add(1) >= self.ibd_flush_interval
@@ -4158,6 +4229,8 @@ impl StateStore {
             None
         };
         let undo_kb = undo_size as f64 / 1024.0;
+        let downloads = self.block_files.downloads(header_id);
+        let proof = self.proof_for_publication(height, ad_proofs_section, &downloads);
 
         // --- Pipeline path: send to background thread ---
         if let Some(ref pipeline) = self.persist_pipeline {
@@ -4171,6 +4244,7 @@ impl StateStore {
                 undo_key,
                 undo_bytes,
                 emission: emission.clone(),
+                state_root,
                 state_meta_bytes,
                 alloc_meta_bytes,
                 chain_state_bytes,
@@ -4181,7 +4255,8 @@ impl StateStore {
                 prune_below,
                 parent_header_id,
                 voted_params_row,
-                ad_proofs_section,
+                proof,
+                downloads,
             };
 
             if height.is_multiple_of(1000) || height <= 5 {
@@ -4214,29 +4289,32 @@ impl StateStore {
 
         // --- Synchronous fallback ---
         let t0 = std::time::Instant::now();
-        let mut write_txn = crate::begin_write_qr(&self.db)?;
-
-        if !durable_this_block {
+        self.tree_files.make_room()?;
+        let write_txn = if durable_this_block {
+            crate::begin_write_qr(&self.db)?
+        } else {
+            let mut write_txn = crate::redb_util::begin_write_deferred(&self.db)?;
             write_txn.set_durability(redb::Durability::None)?;
-        }
+            write_txn
+        };
         let t_begin = t0.elapsed();
 
         let t0 = std::time::Instant::now();
-        {
-            let mut avl_table = write_txn.open_table(AVL_NODES)?;
-            for (id, bytes) in &avl_writes {
-                avl_table.insert(*id, bytes.as_slice())?;
-            }
-            for id in &avl_deletes {
-                avl_table.remove(*id)?;
-            }
-        }
+        let mut nodes = Changes::new();
+        nodes.extend(avl_writes.iter().map(|(id, node)| (*id, Some(&**node))));
+        nodes.extend(avl_deletes.iter().map(|id| (*id, None)));
+        let block = BlockState {
+            height,
+            header_id: *header_id,
+            root: state_root,
+        };
+        let tree_record = self.tree_files.append(block, &nodes)?;
         let t_avl = t0.elapsed();
 
         let t0 = std::time::Instant::now();
         {
             let mut undo_table = write_txn.open_table(UNDO_LOG)?;
-            undo_table.insert(undo_key.as_slice(), undo_bytes.as_slice())?;
+            undo::insert_undo(&mut undo_table, &undo_key, &undo_bytes)?;
             emission::persist_transition(&write_txn, header_id, emission)?;
         }
         let t_undo = t0.elapsed();
@@ -4371,11 +4449,16 @@ impl StateStore {
             );
             if new_min > current_min {
                 let advance = height.saturating_sub(old_best_full_block_height);
-                for h in pruned_heights(stored_min, new_min, advance, voting_length) {
+                let removed = pruned_heights(stored_min, new_min, advance, voting_length);
+                for h in removed.clone() {
                     prune_range_len += 1;
-                    sections_evicted +=
-                        Self::delete_block_sections_at_height_in_txn(&write_txn, h)?;
+                    sections_evicted += Self::delete_block_sections_at_height_in_txn(
+                        &write_txn,
+                        Some(&self.block_files),
+                        h,
+                    )?;
                 }
+                crate::block_files::BlockFiles::trim(&write_txn, removed, false)?;
                 Self::advance_minimal_full_block_height_in_txn(&write_txn, new_min)?;
             }
         }
@@ -4394,12 +4477,21 @@ impl StateStore {
             })?;
         }
 
-        if let Some((id, bytes)) = &ad_proofs_section {
-            crate::header_store::insert_ad_proofs_in_txn(&write_txn, id, bytes)?;
-        }
+        let inputs = crate::block_files::applied_inputs(&downloads, &proof, height);
+        let appended = sections::publish(
+            &write_txn,
+            Some(&self.block_files),
+            inputs,
+            true,
+            durable_this_block,
+        )?;
 
         let t0 = std::time::Instant::now();
-        write_txn.commit()?;
+        tree_record.commit(write_txn, durable_this_block)?;
+        if let Some(appended) = appended {
+            appended.committed();
+        }
+        self.block_files.published(&downloads);
         let t_commit = t0.elapsed();
 
         // Update IBD flush counter after successful commit
@@ -4447,6 +4539,10 @@ impl StateStore {
 
     /// Whether `AVL_NODES` holds a row at the null node ID. One point lookup.
     fn has_null_node_row(read_txn: &redb::ReadTransaction) -> Result<bool, StateError> {
+        if TreeRow::read(read_txn)?.is_some() {
+            // The conversion and every new tree start behind this check.
+            return Ok(false);
+        }
         match read_txn.open_table(AVL_NODES) {
             Ok(table) => Ok(table.get(crate::avl::node::NULL_NODE)?.is_some()),
             Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
@@ -4454,19 +4550,15 @@ impl StateStore {
         }
     }
 
-    /// Derive next_id by scanning the AVL_NODES table for the max key.
-    /// One-time migration cost when AllocMeta is absent (pre-upgrade DB).
-    fn derive_next_id_from_scan(read_txn: &redb::ReadTransaction) -> Result<u64, StateError> {
-        let table = read_txn.open_table(AVL_NODES)?;
-        let mut max_id = 0u64;
-        for entry in table.iter()? {
-            let (key, _) = entry?;
-            let id = key.value();
-            if id > max_id {
-                max_id = id;
-            }
-        }
-        Ok(max_id + 1)
+    /// Derive next_id from the last node. AllocMeta is absent before the first
+    /// block, and in databases from before it was introduced.
+    fn derive_next_id_from_scan(nodes: &NodeReader) -> Result<u64, StateError> {
+        let mut last = 0;
+        nodes.scan(|id, _| {
+            last = id;
+            Ok(())
+        })?;
+        Ok(last + 1)
     }
 }
 
@@ -4540,6 +4632,7 @@ mod tests {
             .install_snapshot_state(reconstructed, height, header_id, &root)
             .unwrap();
         drop(store);
+        crate::tree_files::testing::to_old_format(&path);
 
         let db = Arc::new(Database::create(&path).unwrap());
         let txn = crate::begin_write_qr(&db).unwrap();

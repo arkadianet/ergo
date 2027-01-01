@@ -49,6 +49,7 @@ delete /api/v1/network/peers/{addr}
 get /api/v1/node/config
 patch /api/v1/node/config
 get /api/v1/node/credentials
+get /api/v1/node/credentials/self
 delete /api/v1/node/credentials/{id}
 get /api/v1/node/host
 get /api/v1/node/info

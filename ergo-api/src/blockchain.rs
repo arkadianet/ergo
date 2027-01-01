@@ -89,7 +89,7 @@ pub use tokens::{
     boxes_by_token_id_handler, boxes_unspent_by_token_id_handler, token_by_id_handler,
     tokens_by_ids_handler, IndexedTokenResponse,
 };
-pub(crate) use transactions::build_indexed_tx_response;
+pub(crate) use transactions::{build_indexed_tx_response, build_indexed_tx_responses};
 pub use transactions::{
     tx_by_id_handler, tx_by_index_handler, DataInputEntry, IndexedErgoTransactionResponse,
 };
@@ -227,17 +227,28 @@ pub(super) struct ErrorEnvelope {
 /// `/blockchain/indexedHeight` is mounted on a separate router that
 /// does not carry this layer — see [`crate::server::router`] in `server.rs`.
 pub async fn enforce_status_gate(
-    State(state): State<BlockchainState>,
-    req: Request,
+    State(mut state): State<BlockchainState>,
+    mut req: Request,
     next: Next,
 ) -> Response {
+    // The gate can be the first reader (repair status near the tip).
+    // Give the handler the same view, even if a block arrives in between.
+    if let Some(view) = state.indexer.request_view() {
+        state.indexer = view;
+    }
     if let Some(refusal) = not_caught_up(&state) {
         return refusal;
     }
     let behind = !state.indexer.is_caught_up();
+    req.extensions_mut().insert(state.clone());
     let response = next.run(req).await;
-    if behind && response.status() == StatusCode::NOT_FOUND {
-        return syncing_envelope(&state);
+    if response.status() == StatusCode::NOT_FOUND {
+        // A health check or the handler itself may have pinned an older
+        // height just before the live index reported that it caught up.
+        let applied = u64::from(state.read.status().best_full_block_height);
+        if behind || state.indexer.indexed_height() < applied {
+            return syncing_envelope(&state);
+        }
     }
     response
 }
@@ -273,6 +284,12 @@ pub(crate) fn indexing_the_tip(
     let tip = u64::from(read.status().best_full_block_height);
     indexer.indexed_height().abs_diff(tip) <= MAX_SERVED_LAG
         && indexer.health().is_ok_and(|health| !health.repair_pending)
+        // A file index that cannot pin this exact branch can have a
+        // current height during a swap, restart or same-height fork.
+        && indexer.indexed_tip().is_ok()
+        // Reading health may have pinned a different tip than the cached
+        // height, for example if the index just rolled back.
+        && indexer.indexed_height().abs_diff(tip) <= MAX_SERVED_LAG
 }
 
 /// Longest way back to the block a replaced branch started from. The node
@@ -454,6 +471,18 @@ pub(super) fn page_response<T: Serialize>(
     items: impl Iterator<Item = Result<T, String>>,
     total: Option<u64>,
 ) -> Response {
+    indexed_page_response(
+        state,
+        items.map(|item| item.map_err(IndexerReadError::new)),
+        total,
+    )
+}
+
+fn indexed_page_response<T: Serialize>(
+    state: &BlockchainState,
+    items: impl Iterator<Item = Result<T, IndexerReadError>>,
+    total: Option<u64>,
+) -> Response {
     let budget = state.limits().max_index_response_bytes;
     let too_large = || {
         bad_request(&format!(
@@ -471,7 +500,7 @@ pub(super) fn page_response<T: Serialize>(
         match item {
             Ok(item) if out.push(&item).is_err() => return too_large(),
             Ok(_) => {}
-            Err(detail) => return internal_error(&detail),
+            Err(error) => return index_error(&error),
         }
     }
     let Ok(mut items) = out.finish() else {
@@ -486,7 +515,7 @@ pub(super) fn page_response<T: Serialize>(
 }
 
 /// A failed index read: a 400 when it stopped at the budget of the `setting`
-/// named in the detail, otherwise a 500.
+/// named in the detail. A file that needs recovery gives a 503.
 pub(super) fn index_read_failed(
     error: &IndexerReadError,
     what: &str,
@@ -497,6 +526,18 @@ pub(super) fn index_read_failed(
         return bad_request(&format!(
             "{what} covers more than {rows} index rows, the limit set by [api] {setting}"
         ));
+    }
+    index_error(error)
+}
+
+fn index_error(error: &IndexerReadError) -> Response {
+    if error.is_temporary() {
+        tracing::warn!(%error, "index data temporarily unavailable");
+        return unavailable(
+            "indexer-syncing",
+            "the index cannot serve this request yet".into(),
+            SYNC_RETRY_SECS,
+        );
     }
     internal_error(&format!("indexer read failed: {error}"))
 }

@@ -18,6 +18,7 @@ universal: `ergo-wallet-protocol` intentionally has neither.
 | Layer | Crate  | Responsibility |
 |---|---|---|
 | **L0** Foundation | [ergo-primitives](./codemap/ergo-primitives.md) | Byte-level types + codecs: Blake2b256, `Digest32`/`ModifierId`/`ADDigest`, VLQ/zigzag readers/writers, the JIT cost model. No curve math, no consensus serializers. |
+| **L0** | [ergo-storage](./codemap/ergo-storage.md) | Local file I/O, sealed file verification, repair and shared power-cut tests. |
 | **L1** Wire format | [ergo-ser](./codemap/ergo-ser.md) | Byte-exact, round-trippable codecs for every consensus structure (headers, txs, boxes, ErgoTree + opcode AST, sigma type/value, PoW, NiPoPoW). Bytes↔structs only — every content-addressed ID originates here. |
 | **L2** Chain & capability | [ergo-chain-spec](./codemap/ergo-chain-spec.md) | Per-network params: magic, address prefix, difficulty/voting/monetary/reemission schedules, genesis identity, seed peers. Constants + constructors only. |
 | **L2** | [ergo-crypto](./codemap/ergo-crypto.md) | Autolykos v1/v2 PoW verification, difficulty-retarget math (incl. EIP-37), Blake2b256 Merkle trees. No interpreter, no state. |
@@ -32,7 +33,7 @@ universal: `ergo-wallet-protocol` intentionally has neither.
 | **L6** | [ergo-p2p](./codemap/ergo-p2p.md) | P2P transport: framing, handshake, message codecs, peer accounting, and modifier delivery. |
 | **L6** | [ergo-sync](./codemap/ergo-sync.md) | Header-first sync coordinator/executor, UTXO-snapshot and NiPoPoW bootstrap reducers. |
 | **L6** | [ergo-mining](./codemap/ergo-mining.md) | External-miner candidate assembly and solution application. |
-| **L6** | [ergo-indexer](./codemap/ergo-indexer.md) | Optional extra-index writer for `/blockchain/*`, with atomic apply/rollback. |
+| **L6** | [ergo-indexer](./codemap/ergo-indexer.md) | File index for `/blockchain/*`, with a reversible window over the applied chain. |
 | **L7** API & DTOs | [ergo-api](./codemap/ergo-api.md) | Axum HTTP server for Scala-compatible and native API routes; consumes protocol DTOs through `Arc<dyn …>` traits. |
 | **L7** | [ergo-rest-json](./codemap/ergo-rest-json.md) | JSON↔canonical-wire DTOs for the Scala-compat REST surface. |
 | **L7** | [ergo-indexer-types](./codemap/ergo-indexer-types.md) | Reader-side extra-index traits and DTOs, split out so the API does not depend on redb/state. |
@@ -60,6 +61,7 @@ graph TD
   service --> validation
   service --> sigma
   state[ergo-state] --> validation
+  state --> storage[ergo-storage]
   state --> sigma
   state --> wallet
   state --> service

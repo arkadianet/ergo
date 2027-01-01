@@ -6,7 +6,8 @@
 //!   Bounded by the shared [`Governor`](crate::v1::governor) (route-class
 //!   `CheapRead`; the two probes are exempt), not by auth.
 //! * **T1 controls** — bans and connections, the mining controls,
-//!   `voting/operator-votes`, `node/config` GET and `diagnostics/activity`.
+//!   `voting/operator-votes`, `node/config` GET, `diagnostics/activity` and
+//!   `node/credentials/self` GET (any active scope).
 //!   Gated by [`require_tier`] at `Tier::Operator`.
 //! * **T2 admin** — `node/shutdown`, `node/credentials` and `node/config` PATCH.
 //!   Gated at `Tier::Admin` (`api_key` + loopback-preferred).
@@ -273,6 +274,7 @@ pub fn operator_router(
             .route("/api/v1/diagnostics/activity", get(node::activity))
             // node config read (mutation is T2, below)
             .route("/api/v1/node/config", get(node::config_get))
+            .route("/api/v1/node/credentials/self", get(node::credential_self))
             // network controls
             .route("/api/v1/network/connect", post(network::connect))
             .route("/api/v1/network/disconnect", post(network::disconnect))
@@ -329,6 +331,14 @@ pub fn operator_router(
             .route(
                 "/api/v1/node/credentials/{id}",
                 axum::routing::delete(node::revoke_credential),
+            )
+            // Axum matches the literal path before the method. Preserve the
+            // admin-only DELETE for a credential whose id happens to be "self".
+            .route(
+                "/api/v1/node/credentials/self",
+                axum::routing::delete(|state| {
+                    node::revoke_credential(state, axum::extract::Path("self".into()))
+                }),
             )
             // config mutation is the more dangerous half of node/config → T2
             .route(

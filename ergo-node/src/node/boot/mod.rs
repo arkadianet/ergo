@@ -52,7 +52,7 @@ use crate::genesis;
 use crate::peer_loop::{self, PeerEvent};
 
 use super::action_loop::action_loop;
-use super::handle::{RunHandle, StopRequest};
+use super::handle::RunHandle;
 use super::identity::validate_runtime_mode_support;
 use super::peer_actions::try_dial_peers;
 use super::state::{NodeState, PeerRegistry};
@@ -277,7 +277,10 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
     // incompatible on-disk schemas), which the bare `state_type`
     // comparison would have let through.
     let want_sentinel = expected_sentinel(&config);
+    let mut index_plan = super::index_upgrade::Plan::for_node(&config, want_sentinel);
     let mut at_tip = false;
+    let block_plan =
+        super::block_upgrade::preflight(&db_path, &data_directory_lock, &mut index_plan).await?;
     if db_path.exists() {
         let found = open_state(&db_path, "peek_state_type", || StateStore::peek(&db_path))?;
         at_tip = starts_at_tip(found.last_block_unix_ms, crate::snapshot::unix_now_ms());
@@ -297,6 +300,14 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
             }
         }
     }
+    // A dirty database was recovered during the peek. Inspect it before
+    // starting any format migration.
+    let block_plan = match block_plan {
+        Some(plan) => plan,
+        None => super::block_upgrade::preflight(&db_path, &data_directory_lock, &mut index_plan)
+            .await?
+            .ok_or("state still needs recovery before checking upgrade space")?,
+    };
     // Mode 5 (Digest Verifier) backend selection. The digest store has
     // its own incompatible schema (digest + chain-state history
     // ledgers, no AVL+ box arena), so it cannot reuse the UTXO
@@ -332,7 +343,7 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
     info!(
         at_tip,
         state_redb_cache_bytes,
-        indexer_redb_cache_bytes = if config.indexer_config.enabled {
+        index_layer_bytes = if config.indexer_config.enabled {
             config.redb_cache_budgets.indexer.bytes(at_tip)
         } else {
             0
@@ -348,15 +359,25 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
         config.utxo_bootstrap,
     );
     if is_mode_5 {
-        let mut store = open_state(&db_path, "open_digest_state", || {
-            ergo_state::DigestStateStore::open_with_redb_cache(
-                &db_path,
-                launch_parameters,
-                config.chain_spec.voting,
-                ergo_chain_spec::GenesisParams::for_network(config.chain_spec.network).state_digest,
-                state_redb_cache_bytes,
-            )
-        })?;
+        let mut store = super::block_upgrade::open(
+            &db_path,
+            &data_directory_lock,
+            block_plan,
+            index_plan,
+            || {
+                open_state(&db_path, "open_digest_state", || {
+                    ergo_state::DigestStateStore::open_with_redb_cache(
+                        &db_path,
+                        launch_parameters.clone(),
+                        config.chain_spec.voting,
+                        ergo_chain_spec::GenesisParams::for_network(config.chain_spec.network)
+                            .state_digest,
+                        state_redb_cache_bytes,
+                    )
+                })
+            },
+        )
+        .await?;
         store.set_keep_versions(config.keep_versions);
         info!(
             path = %db_path.display(),
@@ -390,15 +411,24 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
 
     // The node hosts no wallet: opening never creates or migrates wallet
     // tables; a legacy wallet's rows are read only by the handoff.
-    let mut store = open_state(&db_path, "open_state", || {
-        StateStore::open_with_cache_budgets_launch_voting_without_wallet(
-            &db_path,
-            cache_bytes,
-            state_redb_cache_bytes,
-            launch_parameters,
-            config.chain_spec.voting,
-        )
-    })?;
+    let mut store = super::block_upgrade::open(
+        &db_path,
+        &data_directory_lock,
+        block_plan,
+        index_plan,
+        || {
+            open_state(&db_path, "open_state", || {
+                StateStore::open_with_cache_budgets_launch_voting_without_wallet(
+                    &db_path,
+                    cache_bytes,
+                    state_redb_cache_bytes,
+                    launch_parameters.clone(),
+                    config.chain_spec.voting,
+                )
+            })
+        },
+    )
+    .await?;
     if let Some(cap) = config.devnet_max_block_cost {
         let genesis = store
             .active_params_at(0)?
@@ -778,11 +808,9 @@ async fn run_inner_with_backend(
 
     // Phase 2: sync coordinator/executor, IBD/persist pipeline, indexer,
     // shadow validation, hydrate/recover, NiPoPoW resume classification.
-    let stop = StopRequest {
-        notify: Arc::clone(&shutdown_notify),
-        ..Default::default()
-    };
-    let sync = sync_setup::setup(&config, &mut store, boot_sentinel, at_tip, &stop)?;
+    let block_upgrade =
+        super::block_upgrade::Worker::start(&store, &db_path, &data_directory_lock)?;
+    let sync = sync_setup::setup(&config, &mut store, boot_sentinel, at_tip)?;
     let coordinator = sync.coordinator;
     let executor = sync.executor;
 
@@ -799,7 +827,7 @@ async fn run_inner_with_backend(
             port: sock.port() as u32,
         }
     });
-    let our_handshake = Handshake {
+    let mut our_handshake = Handshake {
         time: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1034,6 +1062,16 @@ async fn run_inner_with_backend(
     )
     .await?;
     let api_addr = api_bind.api_addr;
+    // A failed HTTP bind leaves P2P running. Advertise the configured
+    // REST origin only once we know this node is serving the API.
+    if let (Some(_), Some(url)) = (api_addr, &config.api_public_url) {
+        our_handshake
+            .peer_spec
+            .features
+            .push(PeerFeature::RestApiUrl {
+                url: url.as_str().to_owned(),
+            });
+    }
     let api_handle = api_bind.api_handle;
     let api_shutdown_tx = api_bind.api_shutdown_tx;
     let api_services = api_bind.api_services;
@@ -1279,6 +1317,7 @@ async fn run_inner_with_backend(
         // Successful boot transfers the optional shadow future into its
         // supervised RunHandle. Earlier errors drop an unstarted future.
         shadow_task_handle: sync.shadow_future.map(tokio::spawn),
+        block_upgrade,
         indexer_cancel: sync.indexer_cancel,
         indexer_task_handle: sync.indexer_task_handle,
         anchor_builder_handle,
@@ -1288,7 +1327,6 @@ async fn run_inner_with_backend(
         wallet_handoff_handle: Some(wallet_handoff_handle),
         mining_engine_cancel_tx,
         shutdown_notify,
-        index_lost: stop.index_lost,
     })
 }
 

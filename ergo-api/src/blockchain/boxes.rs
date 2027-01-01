@@ -9,8 +9,9 @@
 
 use std::collections::BTreeMap;
 
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::response::{IntoResponse, Response};
+use axum::Extension;
 use axum::Json;
 use ergo_indexer_types::types::IndexedErgoBox;
 use ergo_indexer_types::BoxId;
@@ -87,7 +88,7 @@ pub struct SpendingProofEntry {
 /// `GET /blockchain/box/byId/{box_id}`. 404 on miss with the standard
 /// `not_found` envelope (matches `compat::handlers::not_found`).
 pub async fn box_by_id_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Path(box_id_hex): Path<String>,
 ) -> Response {
     let Some(raw) = parse_modifier_id(&box_id_hex) else {
@@ -97,14 +98,14 @@ pub async fn box_by_id_handler(
     match state.indexer.box_by_id(&box_id) {
         Ok(Some(b)) => render_indexed_box(state.network, &b),
         Ok(None) => not_found("box not found"),
-        Err(error) => internal_error(&format!("indexer read failed: {error}")),
+        Err(error) => super::index_error(&error),
     }
 }
 
 /// `GET /blockchain/box/byIndex/{n}`. `n` is the global index assigned
 /// at apply time. 404 on miss.
 pub async fn box_by_index_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Path(n): Path<i64>,
 ) -> Response {
     if n < 0 {
@@ -113,7 +114,7 @@ pub async fn box_by_index_handler(
     match state.indexer.box_by_global_index(n as u64) {
         Ok(Some(b)) => render_indexed_box(state.network, &b),
         Ok(None) => not_found("box not found"),
-        Err(error) => internal_error(&format!("indexer read failed: {error}")),
+        Err(error) => super::index_error(&error),
     }
 }
 

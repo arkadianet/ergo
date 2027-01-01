@@ -15,8 +15,9 @@
 //! Scala falls back to `IndexedContractTemplate(hash)` and the downstream
 //! slice yields zero entries.
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query};
 use axum::response::Response;
+use axum::Extension;
 use ergo_indexer_types::types::IndexedErgoBox;
 use ergo_indexer_types::TemplateHash;
 
@@ -32,7 +33,7 @@ use super::{
 /// `path(modifierId)` rejection (Akka default rejection handler emits
 /// `NotFound` on path-matcher failure).
 pub async fn boxes_by_template_hash_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Path(hash_hex): Path<String>,
     Query(q): Query<PagedQuery>,
 ) -> Response {
@@ -46,15 +47,11 @@ pub async fn boxes_by_template_hash_handler(
     };
     let boxes = match state.indexer.template_boxes_paged(&template_hash, page) {
         Ok(value) => value,
-        Err(error) => {
-            return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
-        }
+        Err(error) => return super::index_error(&error),
     };
     let total = match state.indexer.template_total_boxes(&template_hash) {
         Ok(value) => value,
-        Err(error) => {
-            return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
-        }
+        Err(error) => return super::index_error(&error),
     };
     let items = boxes
         .iter()
@@ -69,7 +66,7 @@ pub async fn boxes_by_template_hash_handler(
 /// read + overlay. The overlay is strictly orthogonal — flags don't
 /// gate, they alter behavior.
 pub async fn boxes_unspent_by_template_hash_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Path(hash_hex): Path<String>,
     Query(q): Query<UnspentByAddressQuery>,
 ) -> Response {

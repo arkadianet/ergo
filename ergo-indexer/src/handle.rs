@@ -64,6 +64,15 @@ pub(crate) fn report_indexer_storage_failure(
 #[derive(Debug, Clone)]
 pub struct IndexerHandle {
     inner: Arc<HandleInner>,
+    /// Only request handles pin a transaction. Constructing the handle does
+    /// no I/O. The first database read opens the transaction.
+    request: Option<OnceLock<RequestView>>,
+}
+
+#[derive(Clone, Debug)]
+struct RequestView {
+    reader: Arc<PageReader>,
+    height: u64,
 }
 
 #[derive(Debug)]
@@ -81,8 +90,26 @@ struct HandleInner {
 }
 
 impl IndexerHandle {
-    fn query_store(&self) -> Result<Arc<IndexerStore>, IndexerReadError> {
-        self.store().ok_or_else(IndexerReadError::store_unavailable)
+    fn reader(&self) -> Result<Arc<PageReader>, IndexerReadError> {
+        let open = || {
+            self.store()
+                .ok_or_else(IndexerReadError::store_unavailable)?
+                .page_reader()
+                .map(Arc::new)
+                .map_err(read_error)
+        };
+        let Some(request) = &self.request else {
+            return open();
+        };
+        if let Some(view) = request.get() {
+            return Ok(view.reader.clone());
+        }
+        // Migration can finish between the confirmed and pool lookups.
+        // Pin the first successful open, leaving failures retryable.
+        let reader = open()?;
+        let height = reader.read_meta().map_err(read_error)?.indexed_height;
+        let view = request.get_or_init(|| RequestView { reader, height });
+        Ok(view.reader.clone())
     }
 
     fn read<T>(
@@ -124,7 +151,7 @@ impl IndexerHandle {
         max_scan_rows: u32,
     ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
         self.read(|| {
-            let reader = self.query_store()?.page_reader().map_err(read_error)?;
+            let reader = self.reader()?;
             let entries = reader
                 .entries_with_budget(owner, page, dir, unspent, max_scan_rows)
                 .map_err(read_error)?
@@ -252,6 +279,7 @@ impl IndexerHandle {
     /// unopenable / schema is corrupt.
     pub fn halted(reason: IndexerHaltReason) -> Self {
         Self {
+            request: None,
             inner: Arc::new(HandleInner {
                 status: RwLock::new(IndexerStatus::Halted(reason)),
                 indexed_height: RwLock::new(0),
@@ -268,6 +296,7 @@ impl IndexerHandle {
     /// that don't need a real backing DB.
     pub fn syncing(indexed_height: u64) -> Self {
         Self {
+            request: None,
             inner: Arc::new(HandleInner {
                 status: RwLock::new(IndexerStatus::Syncing),
                 indexed_height: RwLock::new(indexed_height),
@@ -283,6 +312,7 @@ impl IndexerHandle {
     /// `indexed_height` mirror seeded from persisted meta.
     pub fn with_store(store: IndexerStore, indexed_height: u64) -> Self {
         Self {
+            request: None,
             inner: Arc::new(HandleInner {
                 status: RwLock::new(IndexerStatus::Syncing),
                 indexed_height: RwLock::new(indexed_height),
@@ -390,7 +420,17 @@ impl IndexerHandle {
 }
 
 impl IndexerQuery for IndexerHandle {
+    fn request_view(&self) -> Option<Arc<dyn IndexerQuery>> {
+        Some(Arc::new(Self {
+            inner: self.inner.clone(),
+            request: Some(OnceLock::new()),
+        }))
+    }
+
     fn indexed_height(&self) -> u64 {
+        if let Some(view) = self.request.as_ref().and_then(OnceLock::get) {
+            return view.height;
+        }
         // Recover from a poisoned lock rather than propagating the
         // poison panic — a poisoned status lock means a prior writer
         // panicked, but `IndexedHeight: u64` is atomic-write at the
@@ -430,14 +470,17 @@ impl IndexerQuery for IndexerHandle {
         }
         // Offline handles explicitly report Syncing/Halted through status;
         // their absent counters are not a successful database read.
-        if self.store().is_none() && !self.is_caught_up() {
+        if !self.is_caught_up()
+            && self.request.as_ref().and_then(OnceLock::get).is_none()
+            && self.store().is_none()
+        {
             return Ok(IndexerHealthDto {
                 drift_skips: crate::segment_buffer::secondary_index_drift_skips(),
                 ..IndexerHealthDto::default()
             });
         }
         self.read(|| {
-            let snapshot = self.query_store()?.health_snapshot().map_err(read_error)?;
+            let snapshot = self.reader()?.health_snapshot().map_err(read_error)?;
             Ok(IndexerHealthDto {
                 repair_pending: snapshot.repair_pending,
                 repair_next_gi: snapshot.repair_next_gi,
@@ -451,19 +494,19 @@ impl IndexerQuery for IndexerHandle {
 
     fn indexed_tip(&self) -> Result<Option<(u64, crate::HeaderId)>, IndexerReadError> {
         self.read(|| {
-            let reader = self.query_store()?.page_reader().map_err(read_error)?;
+            let reader = self.reader()?;
             let meta = reader.read_meta().map_err(read_error)?;
             Ok(meta.indexed_header_id.map(|id| (meta.indexed_height, id)))
         })
     }
 
     fn box_by_id(&self, id: &BoxId) -> Result<Option<IndexedBoxDto>, IndexerReadError> {
-        self.read(|| self.query_store()?.read_box(id).map_err(read_error))
+        self.read(|| self.reader()?.read_box(id).map_err(read_error))
     }
 
     fn box_by_global_index(&self, n: u64) -> Result<Option<IndexedBoxDto>, IndexerReadError> {
         self.read(|| {
-            let store = self.query_store()?.page_reader().map_err(read_error)?;
+            let store = self.reader()?;
             let Some(id) = store.read_numeric_box(n).map_err(read_error)? else {
                 return Ok(None);
             };
@@ -486,19 +529,19 @@ impl IndexerQuery for IndexerHandle {
         hi: u64,
     ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
         self.read(|| {
-            let reader = self.query_store()?.page_reader().map_err(read_error)?;
+            let reader = self.reader()?;
             let end = hi.min(reader.read_meta().map_err(read_error)?.global_box_index);
             list_boxes(&reader, lo..end)
         })
     }
 
     fn tx_by_id(&self, id: &TxId) -> Result<Option<IndexedTxDto>, IndexerReadError> {
-        self.read(|| self.query_store()?.read_tx(id).map_err(read_error))
+        self.read(|| self.reader()?.read_tx(id).map_err(read_error))
     }
 
     fn boxes_latest_paged(&self, page: Page) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
         self.read(|| {
-            let reader = self.query_store()?.page_reader().map_err(read_error)?;
+            let reader = self.reader()?;
             let count = reader.read_meta().map_err(read_error)?.global_box_index;
             let end = count.saturating_sub(u64::from(page.offset));
             let start = end.saturating_sub(u64::from(page.limit));
@@ -508,7 +551,7 @@ impl IndexerQuery for IndexerHandle {
 
     fn tx_by_global_index(&self, n: u64) -> Result<Option<IndexedTxDto>, IndexerReadError> {
         self.read(|| {
-            let store = self.query_store()?.page_reader().map_err(read_error)?;
+            let store = self.reader()?;
             let Some(id) = store.read_numeric_tx(n).map_err(read_error)? else {
                 return Ok(None);
             };
@@ -527,7 +570,7 @@ impl IndexerQuery for IndexerHandle {
 
     fn txs_by_global_range(&self, lo: u64, hi: u64) -> Result<Vec<IndexedTxDto>, IndexerReadError> {
         self.read(|| {
-            let reader = self.query_store()?.page_reader().map_err(read_error)?;
+            let reader = self.reader()?;
             let end = hi.min(reader.read_meta().map_err(read_error)?.global_tx_index);
             (lo..end).map(|n| try_global_tx(&reader, n)).collect()
         })
@@ -535,7 +578,7 @@ impl IndexerQuery for IndexerHandle {
 
     fn address_balance(&self, hash: &TreeHash) -> Result<Option<BalanceDto>, IndexerReadError> {
         self.read(|| {
-            let address = self.query_store()?.read_address(hash).map_err(read_error)?;
+            let address = self.reader()?.read_address(hash).map_err(read_error)?;
             Ok(address.and_then(|a| a.balance).map(|balance| BalanceDto {
                 nano_ergs: balance.nano_ergs,
                 tokens: balance.tokens,
@@ -545,7 +588,7 @@ impl IndexerQuery for IndexerHandle {
 
     fn txs_latest_paged(&self, page: Page) -> Result<Vec<IndexedTxDto>, IndexerReadError> {
         self.read(|| {
-            let reader = self.query_store()?.page_reader().map_err(read_error)?;
+            let reader = self.reader()?;
             let count = reader.read_meta().map_err(read_error)?.global_tx_index;
             let end = count.saturating_sub(u64::from(page.offset));
             let start = end.saturating_sub(u64::from(page.limit));
@@ -563,7 +606,7 @@ impl IndexerQuery for IndexerHandle {
         dir: SortDir,
     ) -> Result<Vec<IndexedTxDto>, IndexerReadError> {
         self.read(|| {
-            let reader = self.query_store()?.page_reader().map_err(read_error)?;
+            let reader = self.reader()?;
             let entries = reader
                 .entries(PageOwner::AddressTxs(*hash), page, dir, false)
                 .map_err(read_error)?
@@ -612,7 +655,7 @@ impl IndexerQuery for IndexerHandle {
     fn address_total_txs(&self, hash: &TreeHash) -> Result<u64, IndexerReadError> {
         self.read(|| {
             Ok(self
-                .query_store()?
+                .reader()?
                 .read_address(hash)
                 .map_err(read_error)?
                 .map(|a| total_count(a.segment.tx_segment_count, a.segment.txs.len()))
@@ -623,7 +666,7 @@ impl IndexerQuery for IndexerHandle {
     fn address_total_boxes(&self, hash: &TreeHash) -> Result<u64, IndexerReadError> {
         self.read(|| {
             Ok(self
-                .query_store()?
+                .reader()?
                 .read_address(hash)
                 .map_err(read_error)?
                 .map(|a| total_count(a.segment.box_segment_count, a.segment.boxes.len()))
@@ -661,7 +704,7 @@ impl IndexerQuery for IndexerHandle {
     fn template_total_boxes(&self, hash: &TemplateHash) -> Result<u64, IndexerReadError> {
         self.read(|| {
             Ok(self
-                .query_store()?
+                .reader()?
                 .read_template(hash)
                 .map_err(read_error)?
                 .map(|t| total_count(t.segment.box_segment_count, t.segment.boxes.len()))
@@ -672,7 +715,7 @@ impl IndexerQuery for IndexerHandle {
     fn token_by_id(&self, id: &TokenId) -> Result<Option<IndexedTokenDto>, IndexerReadError> {
         self.read(|| {
             Ok(self
-                .query_store()?
+                .reader()?
                 .read_token(id)
                 .map_err(read_error)?
                 .as_ref()
@@ -681,11 +724,16 @@ impl IndexerQuery for IndexerHandle {
     }
 
     fn tokens_by_ids(&self, ids: &[TokenId]) -> Result<Vec<IndexedTokenDto>, IndexerReadError> {
-        self.query_store()?;
-        // Scala flatMap semantics drop absent IDs, while failures abort the query.
-        ids.iter()
-            .filter_map(|id| self.token_by_id(id).transpose())
-            .collect()
+        self.read(|| {
+            let reader = self.reader()?;
+            let mut tokens = Vec::new();
+            for id in ids {
+                if let Some(token) = reader.read_token(id).map_err(read_error)? {
+                    tokens.push(token_to_dto(&token));
+                }
+            }
+            Ok(tokens)
+        })
     }
 
     fn token_boxes_paged(
@@ -718,7 +766,7 @@ impl IndexerQuery for IndexerHandle {
     fn token_total_boxes(&self, id: &TokenId) -> Result<u64, IndexerReadError> {
         self.read(|| {
             Ok(self
-                .query_store()?
+                .reader()?
                 .read_token(id)
                 .map_err(read_error)?
                 .map(|t| total_count(t.segment.box_segment_count, t.segment.boxes.len()))
@@ -736,7 +784,7 @@ impl IndexerQuery for IndexerHandle {
         max_scan_rows: u32,
     ) -> Result<Slice<IndexedBoxDto>, IndexerReadError> {
         self.read(|| {
-            let reader = self.query_store()?.page_reader().map_err(read_error)?;
+            let reader = self.reader()?;
             let found = reader
                 .entries_after(
                     Self::owner(owner),
@@ -763,7 +811,7 @@ impl IndexerQuery for IndexerHandle {
         dir: SortDir,
     ) -> Result<Slice<IndexedTxDto>, IndexerReadError> {
         self.read(|| {
-            let reader = self.query_store()?.page_reader().map_err(read_error)?;
+            let reader = self.reader()?;
             let owner = PageOwner::AddressTxs(*hash);
             let found = reader
                 .entries_after(owner, after, limit, dir, false, u32::MAX)
@@ -780,6 +828,19 @@ impl IndexerQuery for IndexerHandle {
         })
     }
 
+    fn rent_candidates(
+        &self,
+        cutoff: u32,
+        after: Option<(u32, i64)>,
+        limit: u32,
+    ) -> Result<Vec<StorageRentEligibleDto>, IndexerReadError> {
+        self.read(|| {
+            self.reader()?
+                .read_storage_rent_eligible_after(cutoff, after, limit)
+                .map_err(read_error)
+        })
+    }
+
     fn storage_rent_after(
         &self,
         lo: u32,
@@ -791,7 +852,7 @@ impl IndexerQuery for IndexerHandle {
     ) -> Result<(Vec<StorageRentEligibleDto>, u64), IndexerReadError> {
         let page = Page { offset: 0, limit };
         self.read(|| {
-            self.query_store()?
+            self.reader()?
                 .read_storage_rent_after(lo, hi, after, page, dir, max_rows)
                 .map_err(read_error)
         })
@@ -804,16 +865,16 @@ impl IndexerQuery for IndexerHandle {
         dir: SortDir,
     ) -> Result<Vec<StorageRentEligibleDto>, IndexerReadError> {
         self.read(|| {
-            self.query_store()?
-                .read_storage_rent_eligible_paged(cutoff, page.offset, page.limit, dir)
+            self.reader()?
+                .read_storage_rent_in_creation_range_paged(0, cutoff, page.offset, page.limit, dir)
                 .map_err(read_error)
         })
     }
 
     fn storage_rent_eligible_total(&self, cutoff: u32) -> Result<u64, IndexerReadError> {
         self.read(|| {
-            self.query_store()?
-                .read_storage_rent_eligible_total(cutoff)
+            self.reader()?
+                .read_storage_rent_total_in_creation_range(0, cutoff)
                 .map_err(read_error)
         })
     }
@@ -826,7 +887,7 @@ impl IndexerQuery for IndexerHandle {
         dir: SortDir,
     ) -> Result<Vec<StorageRentEligibleDto>, IndexerReadError> {
         self.read(|| {
-            self.query_store()?
+            self.reader()?
                 .read_storage_rent_in_creation_range_paged(lo, hi, page.offset, page.limit, dir)
                 .map_err(read_error)
         })
@@ -841,8 +902,8 @@ impl IndexerQuery for IndexerHandle {
         max_rows: u32,
     ) -> Result<(Vec<StorageRentEligibleDto>, u64), IndexerReadError> {
         self.read(|| {
-            self.query_store()?
-                .read_storage_rent_page(lo, hi, page, dir, max_rows)
+            self.reader()?
+                .read_storage_rent_after(lo, hi, None, page, dir, max_rows)
                 .map_err(read_error)
         })
     }
@@ -853,7 +914,7 @@ impl IndexerQuery for IndexerHandle {
         hi: u32,
     ) -> Result<u64, IndexerReadError> {
         self.read(|| {
-            self.query_store()?
+            self.reader()?
                 .read_storage_rent_total_in_creation_range(lo, hi)
                 .map_err(read_error)
         })
@@ -978,6 +1039,30 @@ mod tests {
     // ----- happy path -----
 
     #[test]
+    fn a_request_retries_a_transaction_after_the_store_opens() {
+        use crate::{apply::TemplateKey, test_fixtures as fixtures};
+        let dir = tempfile::tempdir().unwrap();
+        let txs = fixtures::blocks(false);
+        let tx = ergo_ser::transaction::transaction_id(&txs[0][0]).unwrap();
+        let store = fixtures::build(&dir.path().join("pending.redb"), &txs, TemplateKey::Current);
+        let handle = IndexerHandle::syncing(0);
+        handle.set_status(IndexerStatus::Migrating);
+        *handle.inner.pending_migration.write().unwrap() = Some(store);
+        let request = handle.request_view().unwrap();
+        assert!(request
+            .tx_by_id(tx.as_digest())
+            .unwrap_err()
+            .is_store_unavailable());
+        handle
+            .finish_boot_with(&std::sync::atomic::AtomicBool::new(false), Ok)
+            .unwrap();
+        handle.set_status(IndexerStatus::CaughtUp);
+        let record = request.tx_by_id(tx.as_digest()).unwrap().unwrap();
+        assert_eq!(&record.id, tx.as_digest());
+        assert_eq!(request.indexed_height(), txs.len() as u64);
+    }
+
+    #[test]
     fn syncing_handle_reports_syncing() {
         let h = IndexerHandle::syncing(0);
         assert_eq!(h.status(), IndexerStatus::Syncing);
@@ -1052,6 +1137,41 @@ mod tests {
         }
 
         // ----- happy path -----
+
+        #[test]
+        fn token_batch_and_template_total_share_the_request_snapshot() {
+            use crate::token::{write_indexed_token, IndexedToken};
+
+            let (handle, _tmp) = handle_with_store();
+            let token = d(0x31);
+            let template = d(0x32);
+            let ids = [token, d(0x33), token];
+            let old = handle.request_view().unwrap();
+            assert_eq!(old.template_total_boxes(&template).unwrap(), 0);
+            let mut writer = VlqWriter::new();
+            write_indexed_token(&mut writer, &IndexedToken::empty(token));
+            handle
+                .store()
+                .unwrap()
+                .write_test_raw_rows(TestRawRows {
+                    indexed_token: Some(TestRawRow {
+                        key: token_unique_id(&token).as_bytes(),
+                        value: &writer.result(),
+                    }),
+                    indexed_template: Some(TestRawRow {
+                        key: template.as_bytes(),
+                        value: &template_row(template, vec![1]),
+                    }),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(old.tokens_by_ids(&ids).unwrap().is_empty());
+            assert_eq!(old.template_total_boxes(&template).unwrap(), 0);
+            let new = handle.request_view().unwrap();
+            let row = new.token_by_id(&token).unwrap().unwrap();
+            assert_eq!(new.tokens_by_ids(&ids).unwrap(), vec![row.clone(), row]);
+            assert_eq!(new.template_total_boxes(&template).unwrap(), 1);
+        }
 
         #[test]
         fn fallible_template_read_returns_empty_for_unknown_template() {

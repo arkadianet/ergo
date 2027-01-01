@@ -186,6 +186,34 @@ class RemovedAddresses(unittest.TestCase):
         self.assertNotIn(checker.shape("/api/v1/script/compile"), removed)
         self.assertNotIn(checker.shape("/api/v1/node/readiness"), removed)
 
+    def test_removed_routes_match_entire_segments_and_keep_live_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = {
+                "docs/native-api.md": "## Addresses that changed in 0.19.0\n"
+                    "| `/addresses/{address}/boxes` | `/boxes/by-address/{address}` |\n",
+                "ergo-api/tests/fixtures/openapi_native.yaml":
+                    "  /api/v1/boxes/by-address/{address}:\n  /api/v1/addresses/current/boxes:\n",
+                "ergo-api/src/auth/scopes.rs": "",
+                "README.md": "\n".join([
+                    "/api/v1/addresses/9fExample/boxes?limit=1",
+                    "/api/v1/addresses/{id}/boxes",
+                    "/api/v1/addresses/:id/boxes",
+                    "/api/v1/boxes/by-address/9fExample",
+                    "/api/v1/addresses/current/boxes",
+                    "/api/v1/addresses//boxes",
+                    "/api/v1/addresses/9fExample/boxes/more",
+                    "/api/v1/addresses/a/b/boxes",
+                    "/api/v1/addresses/9fExample/boxes-new",
+                ]),
+            }
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text, encoding="utf-8")
+            problems = checker.check_removed_addresses(root, list(files))
+            self.assertEqual([p.line for p in problems], [1, 2, 3])
+            self.assertIn("/api/v1/addresses/9fExample/boxes", problems[0].target)
+
     def test_repository_names_no_removed_address(self):
         tracked = subprocess.check_output(["git", "ls-files"], cwd=checker.ROOT, text=True).split()
         self.assertEqual(checker.check_removed_addresses(checker.ROOT, tracked), [])

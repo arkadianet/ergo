@@ -133,8 +133,8 @@ pub struct ApiHost {
     pub rss_bytes: Option<u64>,
     /// Size of `state.redb` on disk.
     pub state_db_bytes: Option<u64>,
-    /// Size of `indexer.redb`. `None` when the indexer is disabled or
-    /// the file is missing.
+    /// Bytes in the published directory and run files. Before migration this
+    /// reports the table database size. Unavailable before the first sample.
     pub index_db_bytes: Option<u64>,
     /// Free bytes on the volume containing the data directory.
     pub disk_free_bytes: Option<u64>,
