@@ -186,7 +186,7 @@ pub fn revalidate(
     let database = redb::Database::builder()
         .set_cache_size(CACHE_BYTES)
         .open(&state_path)?;
-    let reader = ChainStoreReader::new_from_db(Arc::new(database));
+    let reader = ChainStoreReader::offline(Arc::new(database), &state_path)?;
     let (tip, _) = reader
         .committed_tip()?
         .ok_or("the chain store holds no applied block")?;

@@ -531,15 +531,8 @@ fn digest_executor_adopts_shorter_heavier_chain_after_restart() {
 }
 
 fn withhold_transactions(store: &ergo_state::StateBackendKind, section_id: [u8; 32]) {
-    let db = store.db_arc();
-    let txn = db.begin_write().unwrap();
-    {
-        let mut table = txn
-            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new("block_sections"))
-            .unwrap();
-        table.remove(&section_id[..]).unwrap();
-    }
-    txn.commit().unwrap();
+    assert!(store.delete_block_section(&section_id).unwrap());
+    assert!(store.get_block_section(&section_id).unwrap().is_none());
 }
 
 #[test]
@@ -619,7 +612,29 @@ fn complete_side_branch_can_beat_full_tip_while_best_headers_withhold_bodies() {
         DifficultyParams::mainnet(),
     );
     let mut coordinator = SyncCoordinator::new(3);
+    // A queued assembly notification can outlive one of the two
+    // deliveries. The other section must stay in memory until complete.
+    let expected = executor.expected_sections(&store, ids[2]).unwrap().unwrap();
+    let tx = expected.transactions_id;
+    let ext = expected.extension_id;
+    let transactions = store.get_block_section(&tx).unwrap().unwrap();
+    let extension = store.get_block_section(&ext).unwrap().unwrap();
+    withhold_transactions(&store, tx);
+    assert!(store.delete_block_section(&ext).unwrap());
+    assert!(store
+        .receive_block_section(tx, transactions, 102)
+        .unwrap()
+        .is_empty());
     executor.handle_assemble_block(&ids[2], &mut store, &mut coordinator);
+    let reader = store.reader_handle();
+    assert!(!reader.block_sections_exist(&[tx]).unwrap());
+    assert!(reader.sections_available_for_apply(&[tx]).unwrap());
+    assert!(store
+        .receive_block_section(ext, extension, 108)
+        .unwrap()
+        .is_empty());
+    executor.handle_assemble_block(&ids[2], &mut store, &mut coordinator);
+    assert!(reader.block_sections_exist(&[tx, ext]).unwrap());
     assert_eq!(store.chain_state_meta().best_full_block_id, ids[2]);
     assert_eq!(store.chain_state_meta().best_header_id, withheld_tip);
     assert_eq!(executor.take_applied_blocks(), ids[1..]);

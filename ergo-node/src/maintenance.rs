@@ -911,6 +911,7 @@ fn inspect_directory(data_dir: &Path, include_repair: bool) -> Result<DoctorRepo
         let mut report = inspect(data_dir, &databases)?;
         if let Some(window) = window {
             report.repair = Some(ergo_state::maintenance::inspect_repair(
+                &data_dir.join("state.redb"),
                 &databases["state.redb"].begin_read()?,
                 window,
             )?);

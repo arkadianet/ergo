@@ -4,7 +4,7 @@
 
 use super::{
     catalog::{FileInfo, Location},
-    Decoder, Dictionary, Frame, Packed, Stream, HEADER, MAX_FILE_DATA,
+    Decoder, Dictionary, Frame, Packed, Part, Stream, HEADER, MAX_FILE_DATA,
 };
 use crate::{fs, hash, invalid, seal::Seal, PAGE};
 use std::fs::{File, OpenOptions};
@@ -102,6 +102,16 @@ impl BlockFile {
         decoder: &mut Decoder<'_>,
         verify_hash: bool,
     ) -> Result<Frame> {
+        decoder.decode(self.stream, &self.load(info, at, verify_hash)?)
+    }
+
+    /// Check presence without decoding the payload. Verify the entire
+    /// encoded frame against the catalog before trusting its part table.
+    pub fn read_parts(&self, info: FileInfo, at: Location) -> Result<Vec<Part>> {
+        Frame::checked_parts(self.stream, &self.load(info, at, true)?)
+    }
+
+    fn load(&self, info: FileInfo, at: Location, verify_hash: bool) -> Result<Vec<u8>> {
         if self.number != at.number {
             return Err(invalid("wrong block file number for frame"));
         }
@@ -111,7 +121,7 @@ impl BlockFile {
         if verify_hash && hash(&buf) != at.hash {
             return Err(invalid("block frame catalog hash mismatch"));
         }
-        decoder.decode(self.stream, &buf)
+        Ok(buf)
     }
 
     /// Inspect all frames, including those only partly reachable after

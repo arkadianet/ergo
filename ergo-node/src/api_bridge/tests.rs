@@ -2142,9 +2142,20 @@ fn bridge_try_modifier_by_id_short_section_is_corrupt_compat_stays_none() {
 fn bridge_try_modifier_by_id_unknown_type_tag_is_corrupt_compat_stays_none() {
     let id = [0xa2; 32];
     let (_dir, bridge) = bridge_over_store(|store| {
+        // Damage the tag after a valid write. The section writer rejects
+        // unsupported type bytes before appending a frame.
         store
-            .store_block_section_typed(&id, &[0x01; 40], 7)
-            .unwrap()
+            .store_block_section_typed(&id, &[0x01; 40], 102)
+            .unwrap();
+        let db = store.db_arc();
+        let tx = ergo_state::begin_write_qr(&db).unwrap();
+        tx.open_table(redb::TableDefinition::<&[u8], u8>::new(
+            "modifier_type_index",
+        ))
+        .unwrap()
+        .insert(id.as_slice(), 7)
+        .unwrap();
+        tx.commit().unwrap();
     });
     let id = hex::encode(id);
     let err = bridge.try_modifier_by_id(&id).unwrap_err();

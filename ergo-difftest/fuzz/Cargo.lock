@@ -651,6 +651,7 @@ dependencies = [
  "hex",
  "lru",
  "num-bigint",
+ "rand 0.10.2",
  "redb 2.6.3",
  "redb 4.5.0",
  "scoped-tls-hkt",

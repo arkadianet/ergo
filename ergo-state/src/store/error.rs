@@ -320,6 +320,15 @@ pub enum StateError {
     /// An earlier failure, after which no block can be written any more.
     #[error("the state tree cannot be written any more: {reason}")]
     TreeFilesStopped { reason: String },
+    #[error("cannot {what} block files at {path}: {error}")]
+    BlockFilesIo {
+        path: String,
+        what: &'static str,
+        #[source]
+        error: std::io::Error,
+    },
+    #[error("block file publication stopped after an earlier failure: {0}")]
+    BlockFilesStopped(String),
     /// The `data_dir` was initialized for one `state_type` (utxo or
     /// digest) but the current config requests the other. The two
     /// modes are not interconvertible in-place; the operator must
@@ -637,6 +646,7 @@ impl StateError {
             Self::DbCorruption { .. }
             | Self::VotedParamsRowCorrupt { .. }
             | Self::TreeFilesDamaged { .. } => true,
+            Self::BlockFilesIo { error, .. } => io(error),
             Self::Db(error) => match &**error {
                 redb::Error::Corrupted(_) => true,
                 redb::Error::Io(error) => io(error),

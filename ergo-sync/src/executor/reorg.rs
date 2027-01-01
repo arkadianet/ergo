@@ -844,7 +844,7 @@ impl SyncExecutor {
         ];
         store
             .reader_handle()
-            .block_sections_exist(&ids[..if needs_proofs { 3 } else { 2 }])
+            .sections_available_for_apply(&ids[..if needs_proofs { 3 } else { 2 }])
     }
 
     /// The complete stored chain with the most total work, if it has more

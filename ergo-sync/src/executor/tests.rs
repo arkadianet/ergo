@@ -2432,3 +2432,72 @@ fn local_header_failure_stops_orphan_drain() {
         Instant::now(),
     );
 }
+
+#[test]
+fn evicting_a_download_reopens_both_assembly_and_delivery() {
+    use ergo_p2p::delivery::ModifierStatus;
+    use ergo_ser::modifier_id::ExpectedSections;
+    let mut store = ergo_state::StateBackendKind::Utxo(open_initialized_store());
+    let mut executor = SyncExecutor::new(
+        ProtocolParams::mainnet_default(),
+        DifficultyParams::mainnet(),
+    );
+    let mut coordinator = SyncCoordinator::new(0);
+    let expected = ExpectedSections {
+        header_id: id(99),
+        transactions_id: id(99),
+        extension_id: id(100),
+        ad_proofs_id: id(101),
+    };
+    coordinator
+        .assembly_mut()
+        .register_header(expected.clone(), false);
+    coordinator
+        .assembly_mut()
+        .section_received(&expected.extension_id);
+    coordinator
+        .assembly_mut()
+        .section_received(&expected.transactions_id);
+    coordinator
+        .delivery_mut()
+        .mark_received(102, &expected.transactions_id);
+    assert!(coordinator.assembly_mut().is_complete(&expected.header_id));
+    assert_eq!(
+        coordinator
+            .delivery()
+            .status(102, &expected.transactions_id),
+        ModifierStatus::Received
+    );
+    // All of these unknown heights have the same priority. The highest
+    // full ID loses when the ninth delivery exceeds the 64 MiB budget.
+    for n in [99, 1, 2, 3, 4, 5, 6, 7, 8] {
+        executor.execute(
+            Action::PersistSection {
+                modifier_id: id(n),
+                section_bytes: vec![n; 7_900_000],
+                section_type: 102,
+            },
+            &mut store,
+            &mut coordinator,
+            Instant::now(),
+        );
+    }
+    assert!(store
+        .get_block_section(&expected.transactions_id)
+        .unwrap()
+        .is_none());
+    assert!(store.get_block_section(&id(1)).unwrap().is_some());
+    assert!(!coordinator.assembly_mut().is_complete(&expected.header_id));
+    assert_ne!(
+        coordinator
+            .delivery()
+            .status(102, &expected.transactions_id),
+        ModifierStatus::Received
+    );
+    assert_eq!(
+        coordinator
+            .assembly_mut()
+            .section_received(&expected.transactions_id),
+        Some(expected.header_id)
+    );
+}

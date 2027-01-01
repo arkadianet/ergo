@@ -40,6 +40,7 @@ pub mod avl;
 /// persistence backends so the action loop can dispatch on
 /// `state_type`. `pub(crate)` until the boot dispatch wires it in.
 pub(crate) mod backend;
+mod block_files;
 pub mod chain;
 pub mod diff;
 /// Mode 5 (digest-verifier) apply seam. `pub(crate)` until the
@@ -81,7 +82,9 @@ pub use redb_util::{
 /// The state-backend dispatch surface NodeState binds against: the
 /// `StateBackendKind` enum (UTXO arena or Mode 5 digest verifier) and
 /// the three traits it implements.
-pub use backend::{BlockApply, ChainStateRead, HeaderSectionStore, StateBackend, StateBackendKind};
+pub use backend::{
+    BlockApply, ChainStateRead, HeaderSectionStore, SectionRef, StateBackend, StateBackendKind,
+};
 pub use digest_store::DigestStateStore;
 pub use header_store::BestHeader;
 

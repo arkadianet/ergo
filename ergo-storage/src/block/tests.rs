@@ -244,7 +244,13 @@ fn one_standard_zstd_frame_only_even_with_a_valid_outer_crc() -> Result<()> {
     wrong_size[5] -= 1;
     let mut large_window = original.to_vec();
     large_window.splice(4..6, [0, 0x58]);
+    // This literal frame needs no matches. A raw-content dictionary
+    // has no ID, so it cannot satisfy a declared nonzero ID.
+    let mut wrong_dictionary = original.to_vec();
+    wrong_dictionary[4] |= 1;
+    wrong_dictionary.insert(5, 17);
     for stored in [
+        wrong_dictionary,
         original[..6].to_vec(),
         original[..original.len() - 1].to_vec(),
         [original, &[0]].concat(),

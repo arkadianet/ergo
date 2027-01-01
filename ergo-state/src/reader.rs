@@ -57,6 +57,8 @@ pub struct ChainStoreReader {
     db: Arc<Database>,
     /// The state tree of `db`; not there if only the database was opened.
     tree_files: Option<Arc<TreeFiles>>,
+    block_files: Option<Arc<crate::block_files::BlockFiles>>,
+    offline_path: Option<std::path::PathBuf>,
 }
 
 /// Committed best-full-block tip `(height, id)` decoded from `chain_state_meta`,
@@ -146,20 +148,30 @@ impl ChainStoreReader {
         }))
     }
 
-    /// Check full-block availability in one snapshot without copying payloads.
+    /// The sync executor can also use verified deliveries. Check them
+    /// first so that a concurrent publish cannot leave a gap between
+    /// retirement in memory and the read snapshot below.
+    pub fn sections_available_for_apply(&self, ids: &[[u8; 32]]) -> Result<bool, StateError> {
+        if let Some(files) = &self.block_files {
+            let missing = files.missing_downloads(ids);
+            return if missing.is_empty() {
+                Ok(true)
+            } else {
+                self.block_sections_exist(&missing)
+            };
+        }
+        self.block_sections_exist(ids)
+    }
+
+    /// Check full-block availability in one committed snapshot.
     pub fn block_sections_exist(&self, ids: &[[u8; 32]]) -> Result<bool, StateError> {
         let txn = self.db.begin_read()?;
-        let table = match sections::open(&txn) {
+        let table = match sections::open_with(&txn, self.block_files.as_deref()) {
             Ok(table) => table,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
             Err(error) => return Err(error.into()),
         };
-        for id in ids {
-            if !table.contains(id)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        table.contains_all(ids)
     }
     /// Construct from an `Arc<Database>` shared with the owning
     /// [`crate::store::StateStore`]. Crate-private so external callers
@@ -198,7 +210,26 @@ impl ChainStoreReader {
     /// `Arc<redb::Database>` from `StateStore::db_arc()`).
     pub fn new_from_db(db: Arc<Database>) -> Self {
         let tree_files = crate::redb_util::tree_files_of(&db);
-        Self { db, tree_files }
+        let block_files = crate::block_files::of(&db);
+        Self {
+            db,
+            tree_files,
+            block_files,
+            offline_path: None,
+        }
+    }
+
+    /// Open the section files of an exclusively locked offline database.
+    /// This path only inspects the published prefix. It does not run
+    /// block writer recovery.
+    pub fn offline(db: Arc<Database>, path: &std::path::Path) -> Result<Self, StateError> {
+        let mut reader = Self::new_from_db(db);
+        if reader.block_files.is_none() {
+            reader.block_files =
+                crate::block_files::BlockFiles::offline(&reader.db.begin_read()?, path)?;
+        }
+        reader.offline_path = Some(path.to_owned());
+        Ok(reader)
     }
 
     /// Open a [`CommittedSnapshot`] over the committed (durable) state — the
@@ -211,7 +242,11 @@ impl ChainStoreReader {
     /// the in-memory applied tip by the persist-pipeline depth; callers
     /// compare `best_full_block_id()` to their expected parent and retry.
     pub fn committed_snapshot(&self) -> Result<Option<CommittedSnapshot>, StateError> {
-        CommittedSnapshot::open(&self.db)
+        CommittedSnapshot::open_with_blocks(
+            &self.db,
+            self.block_files.clone(),
+            self.offline_path.as_deref(),
+        )
     }
 
     /// Committed best-full-block tip, read directly from `chain_state_meta`.
@@ -287,7 +322,11 @@ impl ChainStoreReader {
                 crate::wallet::WalletStoreError::from(error),
             )
         })?;
-        crate::store::block_txs_for_wallet_at_height_in_read_txn(&read_txn, height)
+        crate::store::block_txs_for_wallet_at_height_in_read_txn(
+            &read_txn,
+            self.block_files.as_deref(),
+            height,
+        )
     }
 
     /// Every header id known at a given height — best chain plus any
@@ -416,7 +455,7 @@ impl ChainStoreReader {
     /// Section IDs come from `ergo_ser::modifier_id::ExpectedSections`.
     pub fn get_block_section(&self, modifier_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
         let read_txn = self.db.begin_read()?;
-        sections::read(&read_txn, modifier_id)
+        sections::read_with(&read_txn, self.block_files.as_deref(), modifier_id)
     }
 
     /// Scan a contiguous slice of `(height, header_id)` from the canonical
@@ -905,7 +944,11 @@ impl ChainStoreReader {
     /// Does NOT consult the mempool — that overlay belongs to a
     /// higher-level seam.
     pub fn lookup_box(&self, box_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
-        let (read_txn, nodes) = NodeReader::begin_read(&self.db, self.tree_files.as_deref())?;
+        let (read_txn, nodes) = NodeReader::begin_at(
+            &self.db,
+            self.tree_files.as_deref(),
+            self.offline_path.as_deref(),
+        )?;
 
         let meta_table = match read_txn.open_table(STATE_META) {
             Ok(t) => t,

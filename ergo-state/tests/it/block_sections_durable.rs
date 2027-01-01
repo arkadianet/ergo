@@ -69,7 +69,9 @@ fn store_header(store: &mut StateStore, height: u32) -> Sections {
 
 /// Copy the open store's database file and open the copy.
 fn crash_image(store: &StateStore, dir: &Path) -> StateStore {
-    let image = dir.join("crash-image.redb");
+    let copy = dir.join("crash-image");
+    std::fs::create_dir(&copy).unwrap();
+    let image = copy.join("state.redb");
     ergo_state::tree_files::testing::copy_store(store.database_path(), &image);
     StateStore::open_with_cache(&image, CACHE_BYTES).unwrap()
 }
@@ -101,6 +103,10 @@ fn block_sections_durable_crash_image_holds_every_section() {
         .unwrap();
     let image = crash_image(&store, dir.path());
     for (id, kind) in &sections {
+        assert_eq!(
+            store.get_block_section(id).unwrap().as_deref(),
+            Some([*kind].as_slice())
+        );
         assert_eq!(
             image.get_block_section(id).unwrap().as_deref(),
             Some([*kind].as_slice()),

@@ -153,6 +153,7 @@ fn cut_everywhere(
         let path = next.path().join("state.redb");
         let went_on = std::panic::catch_unwind(|| -> Result<(), StateError> {
             let mut store = open(&path);
+            said.blocks.read_back(&store)?;
             let height = store.height();
             assert_eq!(height, said.state.map_or(0, |state| state.0));
             let (_, tip) = store.reader_handle().committed_tip().unwrap().unwrap();
@@ -170,7 +171,10 @@ fn cut_everywhere(
         });
         match went_on {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => problems.push(format!("cannot go on from {said:?}: {error}")),
+            Ok(Err(error)) => problems.push(format!(
+                "cannot go on from {:?} at {:?} with {error}",
+                said.row, said.state
+            )),
             Err(_) => problems.push(format!("a panic after {said:?}")),
         }
         let log = watch.log();
@@ -594,4 +598,210 @@ fn a_disk_that_fails_the_writer_thread() {
 #[test]
 fn a_disk_that_fails() {
     with_faults(false, &OTHERS);
+}
+
+/// A mined block must survive as one unit. Check the three exact wire
+/// payloads independently of the catalog and of the current tree row.
+#[test]
+fn submission_publishes_header_body_and_proof_as_one_unit() {
+    use ergo_ser::modifier_id::ExpectedSections;
+    let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../test-vectors/mainnet/headers_1_10.json"
+    ))
+    .unwrap();
+    let bytes = hex::decode(fixtures[3]["bytes"].as_str().unwrap()).unwrap();
+    let h = ergo_ser::header::read_header(&mut ergo_primitives::reader::VlqReader::new(&bytes))
+        .unwrap();
+    let id = ergo_storage::hash(&bytes);
+    let expected = ExpectedSections::from_header(
+        &id,
+        h.transactions_root.as_bytes(),
+        h.extension_root.as_bytes(),
+        h.ad_proofs_root.as_bytes(),
+    );
+    let meta = crate::chain::HeaderMeta {
+        parent_id: *h.parent_id.as_bytes(),
+        height: h.height,
+        cumulative_score: vec![4],
+        pow_validity: 1,
+        timestamp: h.timestamp,
+    };
+    let sections = [
+        (
+            &expected.transactions_id,
+            b"transactions plus witnesses".as_slice(),
+            102,
+        ),
+        (&expected.extension_id, b"extension".as_slice(), 108),
+        (&expected.ad_proofs_id, b"proof".as_slice(), 104),
+    ];
+    let expected: BTreeMap<_, _> = sections
+        .iter()
+        .map(|(id, data, _)| (**id, ergo_storage::hash(data)))
+        .collect();
+    for fault in [
+        None,
+        Some(Fault::Write(".blk", 0)),
+        Some(Fault::Write(".blk", 1)),
+        Some(Fault::SyncDir("", 0)),
+        Some(Fault::SyncDir("", 2)),
+        Some(Fault::Sync(".blk", 0)),
+        Some(Fault::Sync(".blk", 1)),
+    ] {
+        let found = sound("submission", new_store, &[], |path| {
+            let mut store = open(path);
+            store.set_ad_proofs_suffix_length(Some(100), false);
+            // Count only directory operations in the submission itself.
+            if let Some(fault) = fault {
+                super::power::watch(path).unwrap().fail(fault);
+            }
+            let result = store.store_submitted_block(&id, &bytes, &meta, None, &sections);
+            assert_eq!(result.is_err(), fault.is_some(), "{result:?}");
+            assert_eq!(store.get_header(&id).unwrap().is_some(), fault.is_none());
+            if fault.is_some() {
+                assert!(crate::begin_write_qr(&store.db_arc()).is_err());
+            }
+        });
+        let mut saw_submission = false;
+        for observed in found.observed {
+            if observed.headers.contains(&id) {
+                assert_eq!(observed.sections, expected);
+                saw_submission = true;
+            } else {
+                assert!(observed.sections.is_empty());
+            }
+        }
+        assert_eq!(saw_submission, fault.is_none());
+    }
+}
+
+/// Stage independent, deterministic wire payloads. Use the same header
+/// prefixes and height lookups as network delivery. The long body and
+/// proof cross different frame boundaries. An extension shares a body frame.
+fn downloads(height: u32, branch: u8) -> Vec<([u8; 32], Vec<u8>, u8)> {
+    let header = header_id(height, branch);
+    [(102, 65_545), (104, 131_079), (108, 68)]
+        .into_iter()
+        .map(|(kind, len)| {
+            let mut bytes = header.to_vec();
+            bytes.resize(len, kind);
+            (ergo_storage::hash(&bytes), bytes, kind)
+        })
+        .collect()
+}
+
+fn deliver(store: &StateStore, height: u32, branch: u8) {
+    for (id, bytes, kind) in downloads(height, branch) {
+        assert!(store
+            .receive_block_section(id, bytes, kind)
+            .unwrap()
+            .is_empty());
+    }
+}
+
+fn at_fork(path: &Path) {
+    let mut store = open(path);
+    apply(&mut store, Chain { fork: 12 }, 0, 1..=12).unwrap();
+    let tx = crate::begin_write_qr(&store.db_arc()).unwrap();
+    for (h, branch) in [(13, 0), (14, 0), (13, 1)] {
+        for (id, _, _) in downloads(h, branch) {
+            tx.open_table(crate::store::SECTION_HEIGHT_INDEX)
+                .unwrap()
+                .insert(id.as_slice(), h)
+                .unwrap();
+        }
+    }
+    tx.commit().unwrap();
+}
+
+/// The file holding height 13 is sealed while the next light commit is
+/// pending. A cut can recover an active file, a seal and its successor,
+/// a displaced branch by ID, or the new branch at exactly the same height.
+#[test]
+fn applied_frames_roll_over_and_survive_a_pipeline_rollback() {
+    let chain = Chain { fork: 12 };
+    let found = sound("rollover", at_fork, &[], |path| {
+        let mut store = open(path);
+        store.set_ad_proofs_suffix_length(Some(100), false);
+        store.enable_persist_pipeline(4).unwrap();
+        store.set_ibd_mode(true, 100).unwrap();
+        deliver(&store, 13, 0);
+        apply(&mut store, chain, 0, 13..=13).unwrap();
+        store.flush_persist_pipeline().unwrap();
+        crate::begin_write_qr(&store.db_arc())
+            .unwrap()
+            .commit()
+            .unwrap();
+        crate::block_files::power::rollover(&store.db_arc(), ergo_storage::block::Stream::Body);
+        deliver(&store, 14, 0);
+        apply(&mut store, chain, 0, 14..=14).unwrap();
+        store.flush_persist_pipeline().unwrap();
+        store.set_ibd_mode(false, 0).unwrap();
+        store.rollback_to(12).unwrap();
+        add_headers(&store, chain, 13..=16);
+        deliver(&store, 13, 1);
+        apply(&mut store, chain, 1, 13..=13).unwrap();
+        store.shutdown_cleanly().unwrap();
+    });
+    assert_eq!(height_of(&found), 13);
+    let mut phases = [false; 4];
+    let mut expected = BTreeMap::new();
+    for (h, branch) in [(13u64, 0), (14, 0), (13, 1)] {
+        for (id, bytes, _) in downloads(h as u32, branch) {
+            expected.insert(id, (h, branch, ergo_storage::hash(&bytes)));
+        }
+    }
+    for observed in found.observed {
+        let replaced = observed.chain.get(&13) == Some(&header_id(13, 1));
+        let displaced = !observed.displaced.is_empty();
+        if replaced {
+            phases[3] = true;
+        } else if displaced {
+            phases[2] = true;
+        } else if observed.chain.contains_key(&14) {
+            phases[1] = true;
+        } else if observed.chain.contains_key(&13) {
+            phases[0] = true;
+        }
+        assert_eq!(
+            observed.sealed,
+            usize::from(displaced || observed.chain.contains_key(&14))
+        );
+        for (id, &(height, branch, digest)) in &expected {
+            let old = displaced && branch == 0;
+            let current = observed.chain.get(&height) == Some(&header_id(height as u32, branch));
+            assert_eq!(observed.displaced.contains(id), old);
+            assert_eq!(
+                observed.sections.get(id),
+                (old || current).then_some(&digest)
+            );
+        }
+    }
+    assert_eq!(phases, [true; 4]);
+}
+
+#[test]
+fn a_pipeline_file_failure_never_publishes_the_applied_height() {
+    for fault in [Fault::Write(".blk", 1), Fault::Sync(".blk", 1)] {
+        let found = sound("applied failure", at_fork, &[fault], |path| {
+            let mut store = open(path);
+            store.set_ad_proofs_suffix_length(Some(100), false);
+            store.enable_persist_pipeline(4).unwrap();
+            store.set_ibd_mode(false, 0).unwrap();
+            deliver(&store, 13, 0);
+            let result = apply(&mut store, Chain { fork: 12 }, 0, 13..=13)
+                .and_then(|()| store.flush_persist_pipeline());
+            // A write failure precedes visibility. The worker can report
+            // a sync failure after a visibility waiter has returned.
+            if matches!(fault, Fault::Write(..)) {
+                assert!(result.is_err());
+            }
+            assert!(store.shutdown_cleanly().is_err());
+        });
+        assert_eq!(height_of(&found), 12);
+        for observed in found.observed {
+            assert!(!observed.chain.contains_key(&13));
+            assert!(observed.sections.is_empty());
+        }
+    }
 }

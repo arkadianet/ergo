@@ -153,9 +153,18 @@ mod tests {
         let path = dir.path().join("db");
         let mut store = StateStore::open(&path).unwrap();
         let [_, _, root, child, tip] = recovery_chain(&mut store);
+        for (header, id) in [(child, [123; 32]), (tip, [124; 32])] {
+            store
+                .receive_block_section(id, header.to_vec(), 102)
+                .unwrap();
+            assert!(store.get_block_section(&id).unwrap().is_some());
+        }
         store
             .invalidate_validation_branch_with_reason(child, RejectionReason::EpochExtension)
             .unwrap();
+        for id in [[123; 32], [124; 32]] {
+            assert!(store.get_block_section(&id).unwrap().is_none());
+        }
         store
             .invalidate_validation_branch_with_reason(root, RejectionReason::TransactionValidation)
             .unwrap();

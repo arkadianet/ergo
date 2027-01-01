@@ -2221,3 +2221,19 @@ fn marks_of_an_earlier_version_are_lifted_once_by_the_digest_backend() {
     store.invalidate_validation_branch(ids[2]).unwrap();
     assert!(store.lift_outdated_rejections().unwrap().is_empty());
 }
+
+#[test]
+fn digest_shutdown_reports_a_failure_to_sync_earlier_sections() {
+    use ergo_storage::power::{Fault, Watch};
+    let dir = tempdir().unwrap();
+    let mut store = open_at(dir.path());
+    store
+        .store_block_section_typed(&[1; 32], b"light", 102)
+        .unwrap();
+    let watch = Watch::start(dir.path());
+    watch.fail(Fault::Sync(".blk", 0));
+    assert!(store.shutdown_cleanly().is_err());
+    assert_eq!(watch.faults_left(), 0);
+    let backend = crate::StateBackendKind::Digest(store);
+    assert!(backend.probe_storage().is_some());
+}

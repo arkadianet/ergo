@@ -74,7 +74,7 @@ impl StateStore {
             let index = read_txn.open_table(HEADERS_BY_HEIGHT)?;
             let applied = read_txn.open_table(CHAIN_INDEX)?;
             let headers = read_txn.open_table(HEADERS)?;
-            let sections = match sections::open(&read_txn) {
+            let sections = match sections::open_with(&read_txn, Some(&self.block_files)) {
                 Ok(table) => table,
                 Err(redb::TableError::TableDoesNotExist(_)) => return Ok(0),
                 Err(e) => return Err(e.into()),
@@ -118,7 +118,7 @@ impl StateStore {
             // Not durable by itself: the next durable commit takes it along.
             let mut write_txn = crate::begin_write_qr(&self.db)?;
             write_txn.set_durability(redb::Durability::None)?;
-            sections::remove(&write_txn, &found)?;
+            sections::remove(&write_txn, Some(&self.block_files), &found)?;
             write_txn.commit()?;
             tracing::debug!(
                 removed = found.len(),

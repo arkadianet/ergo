@@ -380,6 +380,7 @@ impl StateStore {
         };
 
         let mut store = Self {
+            block_files: crate::block_files::BlockFiles::attach(&db, path)?,
             difficulty_params: ergo_chain_spec::DifficultyParams::mainnet(),
             // Boot overrides via `set_network`; mainnet is what the old
             // genesis-box detection always resolved to.
