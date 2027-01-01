@@ -22,6 +22,7 @@ thiserror          = { workspace = true }
 tracing            = { workspace = true }
 
 [dev-dependencies]
+ergo-storage = { workspace = true, features = ["power-cuts"] }
 tokio      = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 serde_json = { workspace = true }
 tempfile   = { workspace = true }

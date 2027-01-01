@@ -253,6 +253,22 @@ impl Store {
         self.current.clone()
     }
 
+    /// A publication that might already be named by a durable manifest.
+    /// Its files must stay until that exact generation can be retried.
+    pub fn pending(&self) -> Option<&Manifest> {
+        self.pending.as_ref()
+    }
+
+    /// Forget installed outputs of a failed private build. No reader can
+    /// refer to these unless another publication already names the file.
+    pub fn abandon(&mut self) -> Result<()> {
+        if self.pending.is_some() {
+            return Err(invalid("cannot abandon an incomplete manifest publication"));
+        }
+        self.installed.clear();
+        self.collect()
+    }
+
     /// A private staging path. One owner schedules all outstanding builds.
     pub fn temporary(&self, n: u64) -> PathBuf {
         self.claim.dir.join(format!("build-{n:016x}.new"))
