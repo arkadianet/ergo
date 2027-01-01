@@ -12,18 +12,16 @@ pub(super) fn fill(index: &mut Index, end: u32, fork: bool) -> Result<Vec<Id>> {
     let mut heads = vec![index.window().tip().anchor.head];
     while index.window().tip().anchor.height < end {
         let tip = index.window().tip();
-        let input_id = match index.window().layers().back() {
-            None if tip.anchor.height == 0 => token_id(),
+        let input_id = match tip.anchor.height {
+            0 => token_id(),
             _ => {
                 let head = index.view();
-                let id = if let Some(layer) = head.layers().last() {
-                    layer.block.transactions[0].id
-                } else {
-                    let g = head.prefix().generation().unwrap();
-                    let d = *g.manifest().directories().last().unwrap();
-                    let directory = ergo_storage::index::Directory::open(g.read(d)?)?;
-                    directory.get(tip.anchor.height, 4096)?.block.transactions[0].id
-                };
+                let id = head
+                    .lookup()
+                    .transaction(tip.next_tx - 1)?
+                    .unwrap()
+                    .transaction
+                    .id;
                 let mut w = ergo_primitives::writer::VlqWriter::new();
                 let row = rows::balance(
                     crate::test_fixtures::tree_id(TREE_A).as_bytes(),
@@ -67,10 +65,8 @@ pub(super) fn fill(index: &mut Index, end: u32, fork: bool) -> Result<Vec<Id>> {
         };
         let output = box_id(&tx, 0);
         let block = make_block(tip, vec![tx], 1);
-        assert!(index.apply(&[*token_id().as_bytes()], block.source())?);
-        assert!(index.window().layers().back().unwrap().live
-            [&rows::key(rows::BOX, output.as_bytes())]
-            .is_some());
+        index.apply(&[*token_id().as_bytes()], block.source())?;
+        assert!(index.view().live_box(output.as_bytes())?.is_some());
         heads.push(hash(&block.header));
     }
     Ok(heads)

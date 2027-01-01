@@ -50,6 +50,13 @@ impl View {
                 return Ok(Some(value.clone()));
             }
         }
+        if let Some(spill) = &self.spill {
+            if let Some(value) = spill.latest(key)? {
+                return value
+                    .map(Some)
+                    .ok_or_else(|| invalid("removal in private history"));
+            }
+        }
         for run in self.prefix().runs.iter().rev() {
             if let Some(row) = run.get(key)? {
                 return row
@@ -76,7 +83,8 @@ impl View {
         let desc = direction == SortDir::Desc;
         let mut skip = offset;
         let runs = &self.prefix().runs;
-        let n = runs.len() + self.layers.len();
+        let resident = runs.len() + usize::from(self.spill.is_some());
+        let n = resident + self.layers.len();
         for index in 0..n {
             let i = if desc { n - 1 - index } else { index };
             if let Some(run) = runs.get(i) {
@@ -102,8 +110,22 @@ impl View {
                         return Ok(offset);
                     }
                 }
+            } else if i < resident {
+                let spill = self.spill.as_ref().expect("private history source");
+                for row in spill.range(bounds, desc)? {
+                    let row = row?;
+                    bounds.check(&row.key)?;
+                    let v = row
+                        .value
+                        .ok_or_else(|| invalid("removal in private history list"))?;
+                    if skip != 0 {
+                        skip -= 1;
+                    } else if !visit(&row.key, &v)? {
+                        return Ok(offset);
+                    }
+                }
             } else {
-                let layer = &self.layers[i - runs.len()];
+                let layer = &self.layers[i - resident];
                 let mut iter = layer.history.range::<[u8], _>(bounds.keys());
                 while let Some((k, v)) = if desc { iter.next_back() } else { iter.next() } {
                     if skip != 0 {

@@ -43,10 +43,10 @@ fn emit(
 
 /// One head per height, never a second copy of the rows. For equal keys
 /// the layer ordinal breaks ties from oldest to newest.
-pub(super) fn layers(writer: &mut RunWriter, blocks: &[Arc<Layer>]) -> Result<()> {
-    let from_start = blocks[0].previous.anchor.height == 0;
-    let mut streams: Vec<_> = blocks
-        .iter()
+pub(super) fn ordered<'a>(
+    layers: impl Iterator<Item = &'a Layer>,
+) -> impl Iterator<Item = (&'a [u8], usize, Option<&'a [u8]>)> {
+    let mut streams: Vec<_> = layers
         .map(|b| {
             b.history
                 .iter()
@@ -61,17 +61,23 @@ pub(super) fn layers(writer: &mut RunWriter, blocks: &[Arc<Layer>]) -> Result<()
             heap.push(Reverse((key, i, value)));
         }
     }
-    while let Some(Reverse((key, i, value))) = heap.pop() {
-        let mut reduced = combine(key[0], None, value)?;
+    std::iter::from_fn(move || {
+        let Reverse((key, i, value)) = heap.pop()?;
         if let Some((next, value)) = streams[i].next() {
             heap.push(Reverse((next, i, value)));
         }
-        while heap.peek().is_some_and(|Reverse((k, _, _))| *k == key) {
-            let Reverse((_, i, v)) = heap.pop().expect("checked matching head");
+        Some((key, i, value))
+    })
+}
+
+pub(super) fn layers(writer: &mut RunWriter, blocks: &[Arc<Layer>]) -> Result<()> {
+    let from_start = blocks[0].previous.anchor.height == 0;
+    let mut rows = ordered(blocks.iter().map(Arc::as_ref)).peekable();
+    while let Some((key, _, v)) = rows.next() {
+        let mut reduced = combine(key[0], None, v)?;
+        while rows.peek().is_some_and(|(k, _, _)| *k == key) {
+            let (_, _, v) = rows.next().expect("checked matching head");
             reduced = combine(key[0], reduced, v)?;
-            if let Some((next, value)) = streams[i].next() {
-                heap.push(Reverse((next, i, value)));
-            }
         }
         emit(writer, key, reduced, from_start)?;
     }
@@ -109,6 +115,32 @@ pub(super) fn runs(writer: &mut RunWriter, a: &Run, b: &Run) -> Result<()> {
             entry
         };
         let reduced = combine(key[0], prior, value)?;
+        emit(
+            writer,
+            &key,
+            reduced.as_ref().map(|v| v.as_deref()),
+            from_start,
+        )?;
+    }
+    Ok(())
+}
+
+/// A spill is already sorted by key and then height. Reduce adjacent
+/// versions without materializing a whole layer during the seal.
+pub(super) fn spilled(
+    writer: &mut RunWriter,
+    rows: impl Iterator<Item = Result<Record>>,
+    from_start: bool,
+) -> Result<()> {
+    let mut rows = rows.peekable();
+    while let Some(row) = rows.next() {
+        let Record { key, value } = row?;
+        let tag = *key.first().ok_or_else(|| invalid("empty private key"))?;
+        let mut reduced = combine(tag, None, value)?;
+        while matches!(rows.peek(),Some(Ok(next)) if next.key==key) {
+            let next = rows.next().expect("checked next key")?;
+            reduced = combine(tag, reduced, next.value)?;
+        }
         emit(
             writer,
             &key,

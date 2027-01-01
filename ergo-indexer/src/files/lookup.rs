@@ -80,6 +80,13 @@ impl Lookup<'_> {
         }
         let prefix = self.view.prefix();
         if number >= limit(prefix.tip()) {
+            if let Some(spill) = self.view.spill.as_ref().filter(|s| number < limit(s.tip())) {
+                let h = spill.numbered(number, limit)?;
+                if self.block.as_ref().is_none_or(|b| b.height != h) {
+                    self.block = Some(spill.located(h)?);
+                }
+                return Ok(Some(self.cached()));
+            }
             let layers = self.view.layers();
             let i = layers.partition_point(|l| limit(l.tip) <= number);
             let layer = layers
@@ -117,17 +124,21 @@ impl Lookup<'_> {
         if self.block.as_ref().is_none_or(|b| b.height != height) {
             self.block = Some(dir.get(height, RECORD_LIMIT)?);
         }
+        Ok(Some(self.cached()))
+    }
+
+    fn cached(&self) -> At<'_> {
         let b = self.block.as_ref().expect("block loaded");
-        Ok(Some(At {
+        At {
             hint: Body {
-                height,
+                height: b.height,
                 head: b.block.head,
                 version: b.block.version,
             },
             first_tx: b.first_tx,
             first_box: b.first_box,
             block: &b.block,
-        }))
+        }
     }
 
     pub fn transaction(&mut self, number: u64) -> Result<Option<TransactionLocation>> {

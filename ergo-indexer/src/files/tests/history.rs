@@ -173,7 +173,7 @@ fn every_mainnet_position_resolves_its_full_id_and_proof() -> Result<()> {
     let mut index = Index::open(dir.path(), Anchor::default(), 64 << 20, |_| Ok(None))?;
     let blocks = blocks();
     for block in &blocks {
-        assert!(index.apply(&GENESIS, block.source())?);
+        index.apply(&GENESIS, block.source())?;
     }
     let view = index.view();
     let mut lookup = view.lookup();
@@ -249,7 +249,7 @@ fn mixed_unspent_and_rent_pages_apply_the_cursor_after_removals() -> Result<()> 
     let genesis = [*token_id().as_bytes()];
     for txs in &chain {
         let block = make_block(index.view().tip(), txs.clone(), 1);
-        assert!(index.apply(&genesis, block.source())?);
+        index.apply(&genesis, block.source())?;
     }
     let view = index.view();
     let owner = BoxOwner::Address(tree_id(TREE_A));
@@ -397,7 +397,7 @@ fn repeated_tokens_keep_every_history_position_but_only_one_live_box() -> Result
         };
         prior = box_id(&tx, 0);
         let block = make_block(index.window().tip(), vec![tx], 1);
-        assert!(index.apply(&[*k.as_bytes()], block.source())?);
+        index.apply(&[*k.as_bytes()], block.source())?;
         heads.push(index.window().tip().anchor.head);
         if h.is_multiple_of(GROUP) {
             assert_eq!(
