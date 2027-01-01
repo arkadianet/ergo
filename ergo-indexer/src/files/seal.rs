@@ -435,6 +435,12 @@ pub struct Merged {
 }
 
 impl Merge {
+    // Both inputs remain readable until publication and can stay pinned
+    // afterwards. Budget their combined protected length for the output.
+    pub(super) fn input_bytes(&self) -> u64 {
+        self.pair.iter().map(|r| r.seal.file_len()).sum()
+    }
+
     pub fn build(self) -> Result<Merged> {
         self.build_while(|| false)
     }

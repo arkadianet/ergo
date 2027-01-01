@@ -36,6 +36,7 @@ mod first_deliverer;
 mod handle;
 mod heartbeat;
 pub mod identity;
+mod index_space;
 pub(crate) mod legacy_wallet;
 mod memory_sampler;
 mod messaging;

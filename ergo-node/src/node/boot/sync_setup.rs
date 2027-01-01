@@ -403,6 +403,7 @@ pub(super) fn setup(
                 ),
             ));
         }
+        let volume = index_dir.clone();
         let service = Service {
             path: index_dir,
             genesis: crate::genesis::genesis_boxes_for(config.chain_spec.network)
@@ -410,7 +411,9 @@ pub(super) fn setup(
                 .map(|(id, _)| id)
                 .collect(),
             keep: config.keep_versions,
-            memory: 384 << 20,
+            // Honor the operator's existing setting for the retained
+            // layer budget, including a smaller at-tip allowance.
+            memory: config.redb_cache_budgets.indexer.bytes(at_tip),
             idle: Duration::from_millis(config.indexer_config.poll_idle_ms),
             feed,
             observer: indexer_event_observer
@@ -419,10 +422,12 @@ pub(super) fn setup(
             replay_through: store.chain_state_meta().best_full_block_height,
         };
         let db = store.db_arc();
-        let (queries, worker) =
-            service.start(store.reader_handle(), indexer_cancel.clone(), move || {
-                ergo_state::maintenance::history_converted(&db).map_err(std::io::Error::other)
-            })?;
+        let (queries, worker) = service.start(
+            store.reader_handle(),
+            indexer_cancel.clone(),
+            move || ergo_state::maintenance::history_converted(&db).map_err(std::io::Error::other),
+            move |temporary| super::super::index_space::room(&volume, temporary),
+        )?;
         (
             Some(Arc::new(queries) as Arc<dyn IndexerQuery>),
             Some(worker),
