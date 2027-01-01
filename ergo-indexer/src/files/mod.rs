@@ -10,6 +10,7 @@ mod lookup;
 mod merge;
 pub mod rows;
 mod seal;
+pub mod upgrade;
 mod window;
 
 use ergo_storage::index::Anchor;
@@ -57,3 +58,10 @@ fn decode(error: impl std::fmt::Display) -> io::Error {
 
 #[cfg(test)]
 mod tests;
+
+/// Keep the configured index volume, including when it is a custom path.
+pub fn directory(database: &std::path::Path) -> std::path::PathBuf {
+    let mut name = database.as_os_str().to_owned();
+    name.push(".files");
+    name.into()
+}
