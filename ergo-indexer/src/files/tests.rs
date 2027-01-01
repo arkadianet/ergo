@@ -103,6 +103,49 @@ fn project_the_first_five_blocks_and_rewind() {
 }
 
 #[test]
+fn partial_seals_preserve_the_newest_change_and_rollback_budget() -> std::io::Result<()> {
+    // A sentinel distinguishes a miss in the resident window from a deletion.
+    struct Fallback;
+    impl Live for Fallback {
+        fn live(&self, _: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
+            Ok(Some(vec![0xff]))
+        }
+    }
+    let blocks = blocks();
+    for split in 1..blocks.len() {
+        let mut window = Window::new(Tip::default(), usize::MAX);
+        for b in &blocks {
+            window.apply(&Empty, &GENESIS, b.source())?;
+        }
+        let pinned = window.layers().clone();
+        let base = pinned[split - 1].tip;
+        window.sealed(base)?;
+        for end in (split..=blocks.len()).rev() {
+            let tip = pinned[end - 1].tip;
+            if end < blocks.len() {
+                window.rollback(tip.anchor)?;
+            }
+            assert_eq!(window.tip(), tip);
+            assert_eq!(window.base(), base);
+            let tail = pinned.range(split..end);
+            assert_eq!(
+                window.memory(),
+                tail.clone().map(|layer| layer.memory()).sum::<usize>()
+            );
+            for k in pinned.iter().flat_map(|layer| layer.live.keys()) {
+                let expected = tail.clone().rev().find_map(|layer| layer.live.get(k));
+                let expected = match expected {
+                    Some(value) => value.clone(),
+                    None => Fallback.live(k)?,
+                };
+                assert_eq!(window.read(&Fallback, k)?, expected);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn the_first_two_blocks_reproduce_the_independent_directory_and_run() -> std::io::Result<()> {
     use ergo_storage::index::{run::RunWriter, DirectoryWriter};
     let blocks = blocks();

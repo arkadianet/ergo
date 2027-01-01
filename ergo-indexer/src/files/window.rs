@@ -196,30 +196,34 @@ impl Window {
         if let Some(spill) = &self.spill {
             self.spill = spill.keep(tip, u32::MAX)?;
         }
-        if self.layers.back().is_some_and(|b| b.tip == tip) {
-            // No newer layers survive. Drop the whole overlay without
-            // walking the same keys twice or remeasuring each layer.
+        let n = self
+            .layers
+            .partition_point(|b| b.tip.anchor.height <= tip.anchor.height);
+        if n == self.layers.len() {
             self.clear_resident();
-        } else {
-            while self
-                .layers
-                .front()
-                .is_some_and(|b| b.tip.anchor.height <= tip.anchor.height)
-            {
-                self.remove_front();
+        } else if n != 0 {
+            // Count changes, including repeated updates to the same key.
+            // Once there is at least one lookup per four map entries, a
+            // single pass by height is cheaper. A small prefix of a long
+            // rollback window can still remove just its own keys.
+            let touched: usize = self.layers.iter().take(n).map(|b| b.live.len()).sum();
+            let scan = touched >= self.newest.len().div_ceil(4);
+            if scan {
+                self.newest.retain(|_, h| *h > tip.anchor.height);
+            }
+            for layer in self.layers.drain(..n) {
+                self.bytes -= layer.memory();
+                if scan {
+                    continue;
+                }
+                for key in layer.live.keys() {
+                    if self.newest.get(key) == Some(&layer.tip.anchor.height) {
+                        self.newest.remove(key);
+                    }
+                }
             }
         }
         self.base = tip;
         Ok(())
-    }
-
-    fn remove_front(&mut self) {
-        let layer = self.layers.pop_front().expect("checked resident layer");
-        self.bytes -= layer.memory();
-        for k in layer.live.keys() {
-            if self.newest.get(k) == Some(&layer.tip.anchor.height) {
-                self.newest.remove(k);
-            }
-        }
     }
 }
