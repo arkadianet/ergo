@@ -37,6 +37,7 @@ pub(crate) struct FirstDelivererRing {
     by_id: HashMap<[u8; 32], FirstDeliverer>,
     /// Insertion order, oldest at the front — drives FIFO eviction.
     order: VecDeque<[u8; 32]>,
+    revision: u64,
 }
 
 impl FirstDelivererRing {
@@ -50,6 +51,7 @@ impl FirstDelivererRing {
         Self {
             by_id: HashMap::new(),
             order: VecDeque::new(),
+            revision: 0,
         }
     }
 
@@ -71,12 +73,19 @@ impl FirstDelivererRing {
                 first_seen: now,
             },
         );
+        self.revision = self.revision.wrapping_add(1);
         self.order.push_back(header_id);
         while self.order.len() > Self::CAP {
             if let Some(old) = self.order.pop_front() {
                 self.by_id.remove(&old);
             }
         }
+    }
+
+    /// New observations also invalidate projections of any displaced id.
+    /// Duplicate observations leave both the contents and revision intact.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Look up the first deliverer of `header_id`, if recorded.

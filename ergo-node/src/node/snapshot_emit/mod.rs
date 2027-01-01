@@ -204,8 +204,11 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
     // is layered on here at serve-build time. Returns the same Arc
     // untouched when no block in the window has a recorded deliverer (the
     // steady-state synced case), so the common path stays allocation-free.
-    let recent_blocks =
-        recent_blocks::merge_delivered_by(recent_blocks_committed, &state.first_deliverer_ring);
+    let recent_blocks = recent_blocks::with_deliverers(
+        recent_blocks_committed,
+        &state.first_deliverer_ring,
+        state.recent_blocks_cache.as_mut(),
+    );
     let download_window = state.coordinator.sync_state().download_window() as u32;
     let pending_blocks = state.coordinator.sync_state().pending_count() as u32;
     let headers_chain_synced = state.coordinator.sync_state().headers_chain_synced();

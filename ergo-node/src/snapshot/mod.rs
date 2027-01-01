@@ -180,6 +180,9 @@ pub(crate) struct RecentBlocksCache {
     pub(crate) proof_scan: u32,
     /// Newest-first recent-blocks tail shared with snapshots.
     pub(crate) blocks: Arc<Vec<ApiRecentBlock>>,
+    /// The last published projection for this exact tail and peer ring.
+    /// Only snapshots keep its allocation alive.
+    pub(crate) delivered: Option<(u64, std::sync::Weak<Vec<ApiRecentBlock>>)>,
 }
 
 impl NodeSnapshot {
