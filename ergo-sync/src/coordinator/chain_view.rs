@@ -138,6 +138,10 @@ impl ChainView for ergo_state::store::StateStore {
 /// so the sync coordinator drives header/section flow against a digest
 /// node identically to a UTXO node — only the block-apply seam differs.
 impl ChainView for ergo_state::DigestStateStore {
+    fn section_download_limit(&self) -> u32 {
+        self.section_download_limit()
+    }
+
     fn best_header_id(&self) -> [u8; 32] {
         self.chain_state().best_header_id
     }
