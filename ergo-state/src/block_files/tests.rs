@@ -410,14 +410,14 @@ fn cold_readers_share_one_reopened_file_and_check_its_own_dictionary() -> Result
     drop(files);
     let files = BlockFiles::attach(&db, &path)?;
     let mut image = std::fs::read(&name).unwrap();
-    image[64] ^= 1;
+    image[80] ^= 1;
     std::fs::write(&name, &image).unwrap();
     assert!(files.reader(1).is_err());
     drop(files);
     let tx = db.begin_read()?;
     assert!(BlockFiles::offline(&tx, &path).is_err());
     assert!(BlockFiles::attach(&db, &path).is_err());
-    image[64] ^= 1;
+    image[80] ^= 1;
     std::fs::write(&name, image).unwrap();
     let files = BlockFiles::attach(&db, &path)?;
     let gate = std::sync::Barrier::new(8);
@@ -438,5 +438,32 @@ fn cold_readers_share_one_reopened_file_and_check_its_own_dictionary() -> Result
     assert!(reads.iter().all(|f| Arc::ptr_eq(&reads[0], f)));
     let active = files.writer.lock().unwrap().active[&Stream::Body].reader();
     assert!(Arc::ptr_eq(&active, &files.reader(2)?));
+    Ok(())
+}
+
+#[test]
+fn swapping_matching_block_files_between_stores_is_rejected_on_open() -> Result<()> {
+    let a = tempdir().unwrap();
+    let b = tempdir().unwrap();
+    let path = a.path().join("state.redb");
+    let (db, files) = attach(&path);
+    let (other_db, other) = attach(&b.path().join("state.redb"));
+    assert_ne!(files.id, other.id);
+    assert_eq!(files.dictionary.hash(), other.dictionary.hash());
+    for (db, files) in [(&db, &files), (&other_db, &other)] {
+        apply(db, files, &[section(1, 102, 1, b"same")])?;
+        power::rollover(db, Stream::Body);
+        apply(db, files, &[section(2, 102, 2, b"tail")])?;
+    }
+    let file = files.dir.join(Stream::Body.name(1));
+    let foreign = other.dir.join(Stream::Body.name(1));
+    drop(files);
+    drop(other);
+    let files = BlockFiles::attach(&db, &path)?;
+    std::fs::copy(foreign, &file).unwrap();
+    assert!(files.reader(1).is_err());
+    drop(files);
+    assert!(BlockFiles::offline(&db.begin_read()?, &path).is_err());
+    assert!(BlockFiles::attach(&db, &path).is_err());
     Ok(())
 }

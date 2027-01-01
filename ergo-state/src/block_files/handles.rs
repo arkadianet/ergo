@@ -49,7 +49,7 @@ impl BlockFiles {
         }
         let path = self.dir.join(slot.stream.name(number));
         let file = Arc::new(
-            BlockFile::open(&self.dir, number, slot.stream, &self.dictionary)
+            BlockFile::open(&self.dir, self.id, number, slot.stream, &self.dictionary)
                 .at(&path, "reopen")?,
         );
         *handle = Arc::downgrade(&file);

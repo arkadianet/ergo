@@ -5,6 +5,8 @@ See the [block](../../docs/storage-format.md) and
 `python3 scripts/storage_vectors.py` from the repository root for an
 independent byte comparison. Use `--write` only to regenerate fixtures
 after reviewing a change to the draft. All names here are short aliases.
+All three block files carry the catalog store ID
+`000102030405060708090a0b0c0d0e0f` at bytes 56 through 71.
 
 * [body.blk](body.blk) is sealed block file 1. Two data pages are
   followed by eight checksum bytes and one parity page. It contains
