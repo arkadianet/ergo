@@ -334,10 +334,15 @@ fn nonminimal_encoding_requires_whole_transaction_positions() -> Result<()> {
 
 #[test]
 fn repeated_tokens_keep_every_history_position_but_only_one_live_box() -> Result<()> {
+    check_repeated_tokens(32 << 20)?;
+    check_repeated_tokens(0)
+}
+
+fn check_repeated_tokens(budget: usize) -> Result<()> {
     use crate::test_fixtures::{box_id, candidate, input};
     use ergo_ser::{token::Token, transaction::Transaction};
     let root = tempfile::tempdir()?;
-    let mut index = Index::open(root.path(), Anchor::default(), 32 << 20, |_| Ok(None))?;
+    let mut index = Index::open(root.path(), Anchor::default(), budget, |_| Ok(None))?;
     let k = token_id();
     let token = |amount| Token {
         token_id: k,
@@ -365,9 +370,12 @@ fn repeated_tokens_keep_every_history_position_but_only_one_live_box() -> Result
     let list = List::Boxes(owner);
     let view = index.view();
     assert_eq!(view.count(list)?, 6);
-    assert!(!view.layers()[0]
-        .live
-        .contains_key(&rows::list(rows::LIVE_TOKEN, k.as_bytes(), 1)));
+    let spent_key = rows::list(rows::LIVE_TOKEN, k.as_bytes(), 1);
+    if let Some(spill) = &view.spill {
+        assert_eq!(spill.latest(&spent_key)?, None);
+    } else {
+        assert!(!view.layers()[0].live.contains_key(&spent_key));
+    }
     for (dir, all, live) in [
         (SortDir::Asc, [0, 1, 1, 2, 2, 3], [0, 2, 3]),
         (SortDir::Desc, [3, 2, 2, 1, 1, 0], [3, 2, 0]),
