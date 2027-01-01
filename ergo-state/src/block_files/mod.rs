@@ -6,6 +6,8 @@
 
 mod branch;
 mod catalog;
+mod handles;
+use handles::Readers;
 #[cfg(test)]
 pub(crate) mod power;
 mod read;
@@ -90,7 +92,7 @@ pub(crate) struct BlockFiles {
     id: [u8; 16],
     dir: PathBuf,
     dictionary: Arc<Dictionary>,
-    readers: RwLock<BTreeMap<u64, Arc<BlockFile>>>,
+    readers: RwLock<Readers>,
     writer: Mutex<Writer>,
     waiting: Mutex<waiting::Waiting>,
 }
@@ -175,7 +177,7 @@ impl BlockFiles {
             .join(format!("blocks-{}", hex::encode(meta.id)));
         let infos = file_table(tx)?;
         let dictionary = load_dictionary(&dir, &meta, &infos)?;
-        let mut readers = BTreeMap::new();
+        let mut readers = Readers::default();
         let mut streams = std::collections::BTreeSet::new();
         for (number, info) in infos {
             if number == 0 || number >= meta.next {
@@ -188,7 +190,7 @@ impl BlockFiles {
             let f = BlockFile::open(&dir, number, info.stream, &dictionary)
                 .at(&name, "open offline")?;
             f.check_recovered(info).at(&name, "check durable length")?;
-            readers.insert(number, Arc::new(f));
+            readers.add(&Arc::new(f))?;
         }
         Ok(Some(Arc::new(Self {
             id: meta.id,
@@ -248,7 +250,7 @@ impl BlockFiles {
             writer.claim(&dir)?;
         }
         let dictionary = load_dictionary(&dir, &meta, infos)?;
-        let mut readers = BTreeMap::new();
+        let mut readers = Readers::default();
         for (&number, &info) in infos {
             if number == 0 || number >= meta.next {
                 return Err(bad("block file number outside reserved range"));
@@ -269,7 +271,7 @@ impl BlockFiles {
                 writer.active.insert(info.stream, active);
                 f
             };
-            readers.insert(number, reader);
+            readers.add(&reader)?;
         }
         let claimed = writer.claim.is_some();
         let files = Arc::new(Self {
@@ -319,15 +321,6 @@ impl BlockFiles {
             fs::sync_dir(dir).at(dir, "sync removals")?;
         }
         Ok(())
-    }
-
-    fn reader(&self, number: u64) -> Result<Arc<BlockFile>> {
-        self.readers
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&number)
-            .cloned()
-            .ok_or_else(|| bad("pinned block file is unavailable"))
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Writer>> {
