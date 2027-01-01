@@ -55,10 +55,13 @@ def seal(pages):
     return b"".join(pages) + checks + b"".join(p.to_bytes(PAGE, "little") for p in parity)
 
 
+STORE_ID = bytes(range(16))
+
+
 def block_header(stream, number):
-    prefix = le("8sHBBQI32sI", b"ERGOBLK1", 1, stream, 0, number,
-                len(DICTIONARY), h(DICTIONARY), 0)
-    assert len(prefix) == 60
+    prefix = le("8sHBBQI32s16sI", b"ERGOBLK1", 1, stream, 0, number,
+                len(DICTIONARY), h(DICTIONARY), STORE_ID, 0)
+    assert len(prefix) == 76
     return (prefix + crc(prefix) + DICTIONARY).ljust(PAGE, b"\0")
 
 
@@ -249,7 +252,7 @@ def examples():
     part_p = part(104, 2, head, h(proof), proof_data)
     p_frames = [(2, frame(2, [part_p], zstd=True))]
     catalog = {
-        "state_meta": {"block_files": (le("H", 1) + bytes(range(16))
+        "state_meta": {"block_files": (le("H", 1) + STORE_ID
                                        + h(DICTIONARY) + le("Q", 3)).hex()},
         "block_files_v1": {}, "block_frames_v1": {},
         "block_by_id_v1": {"ff" * 32: "00"},

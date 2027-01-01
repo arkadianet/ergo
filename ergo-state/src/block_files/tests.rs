@@ -332,3 +332,138 @@ fn presence_requires_complete_authenticated_coverage_without_decompression() -> 
     assert!(files.presence(&tx, &[large.id]).is_err());
     Ok(())
 }
+
+#[test]
+fn an_archive_larger_than_the_descriptor_limit_reopens() -> Result<()> {
+    // Restrict only a single-test child. The parent test harness can be
+    // using other databases and must retain its own descriptor budget.
+    #[cfg(unix)]
+    if std::env::var_os("ERGO_LIMITED_FILE_TEST").is_none() {
+        let status = std::process::Command::new("sh")
+            .args(["-c", r#"ulimit -n 48 || exit 1; exec "$@""#, "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "block_files::tests::an_archive_larger_than_the_descriptor_limit_reopens",
+                "--nocapture",
+            ])
+            .env("ERGO_LIMITED_FILE_TEST", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return Ok(());
+    }
+    const COUNT: u8 = 96;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("state.redb");
+    let (db, files) = attach(&path);
+    for n in 1..=COUNT {
+        if n != 1 {
+            power::rollover(&db, Stream::Body);
+        }
+        apply(&db, &files, &[section(n, 102, n.into(), &[n; 100])])?;
+    }
+    let check = |files: &BlockFiles, tx: &redb::ReadTransaction| -> Result<()> {
+        let pinned = files.reader(1)?;
+        let first = catalog::at_height(tx, Stream::Body, 1)?[0].at;
+        for n in (1..=COUNT).rev().chain(1..=COUNT) {
+            let Lookup::Stored(_, bytes) = files.read(tx, &[n; 32])? else {
+                panic!("lost height {n}")
+            };
+            assert_eq!(bytes, [n; 100]);
+        }
+        let mut decoder = ergo_storage::block::Decoder::new(&files.dictionary).unwrap();
+        let frame = pinned
+            .read(catalog::info(tx, 1)?, first, &mut decoder, true)
+            .unwrap();
+        assert_eq!(frame.pieces().next().unwrap().1, [1; 100]);
+        assert!(Arc::ptr_eq(&pinned, &files.reader(1)?));
+        Ok(())
+    };
+    check(&files, &db.begin_read()?)?;
+    drop((files, db));
+    {
+        let db = Database::builder().open_read_only(&path).unwrap();
+        let tx = db.begin_read()?;
+        let files = BlockFiles::offline(&tx, &path)?.unwrap();
+        check(&files, &tx)?;
+    }
+    let (db, files) = attach(&path);
+    check(&files, &db.begin_read()?)?;
+    apply(
+        &db,
+        &files,
+        &[section(COUNT + 1, 102, u32::from(COUNT) + 1, b"next")],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn cold_readers_share_one_reopened_file_and_check_its_own_dictionary() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("state.redb");
+    let (db, files) = attach(&path);
+    apply(&db, &files, &[section(1, 102, 1, b"first")])?;
+    power::rollover(&db, Stream::Body);
+    apply(&db, &files, &[section(2, 102, 2, b"next")])?;
+    let name = files.dir.join(Stream::Body.name(1));
+    drop(files);
+    let files = BlockFiles::attach(&db, &path)?;
+    let mut image = std::fs::read(&name).unwrap();
+    image[80] ^= 1;
+    std::fs::write(&name, &image).unwrap();
+    assert!(files.reader(1).is_err());
+    drop(files);
+    let tx = db.begin_read()?;
+    assert!(BlockFiles::offline(&tx, &path).is_err());
+    assert!(BlockFiles::attach(&db, &path).is_err());
+    image[80] ^= 1;
+    std::fs::write(&name, image).unwrap();
+    let files = BlockFiles::attach(&db, &path)?;
+    let gate = std::sync::Barrier::new(8);
+    let reads = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                s.spawn(|| {
+                    gate.wait();
+                    files.reader(1).unwrap()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(reads.iter().all(|f| Arc::ptr_eq(&reads[0], f)));
+    let active = files.writer.lock().unwrap().active[&Stream::Body].reader();
+    assert!(Arc::ptr_eq(&active, &files.reader(2)?));
+    Ok(())
+}
+
+#[test]
+fn swapping_matching_block_files_between_stores_is_rejected_on_open() -> Result<()> {
+    let a = tempdir().unwrap();
+    let b = tempdir().unwrap();
+    let path = a.path().join("state.redb");
+    let (db, files) = attach(&path);
+    let (other_db, other) = attach(&b.path().join("state.redb"));
+    assert_ne!(files.id, other.id);
+    assert_eq!(files.dictionary.hash(), other.dictionary.hash());
+    for (db, files) in [(&db, &files), (&other_db, &other)] {
+        apply(db, files, &[section(1, 102, 1, b"same")])?;
+        power::rollover(db, Stream::Body);
+        apply(db, files, &[section(2, 102, 2, b"tail")])?;
+    }
+    let file = files.dir.join(Stream::Body.name(1));
+    let foreign = other.dir.join(Stream::Body.name(1));
+    drop(files);
+    drop(other);
+    let files = BlockFiles::attach(&db, &path)?;
+    std::fs::copy(foreign, &file).unwrap();
+    assert!(files.reader(1).is_err());
+    drop(files);
+    assert!(BlockFiles::offline(&db.begin_read()?, &path).is_err());
+    assert!(BlockFiles::attach(&db, &path).is_err());
+    Ok(())
+}
