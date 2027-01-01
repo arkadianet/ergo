@@ -8,6 +8,9 @@ use crate::{
 use std::io::Result;
 use std::ops::Range;
 
+// Two lengths, the ID, the layout flag and three counts.
+const MIN_TX: usize = 38;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Block {
     pub head: [u8; 32],
@@ -243,24 +246,40 @@ impl Block {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
-        self.sizes()?;
-        let mut b = self.head.to_vec();
+        self.encode_counted().map(|(bytes, _)| bytes)
+    }
+
+    // The directory also needs the box count checked by sizes().
+    pub(super) fn encode_counted(&self) -> Result<(Vec<u8>, u32)> {
+        let (_, boxes) = self.sizes()?;
+        // Every output has a length, every input a length and number.
+        // Skip the smaller allocations in the normal doubling sequence
+        // without a separate pass over all variable-width fields.
+        let header = self.head.len() + 3; // version, preamble length and count
+        let min = self.transactions.iter().fold(header, |n, tx| {
+            n + MIN_TX + tx.outputs.len() + 2 * tx.inputs.len()
+        });
+        let mut b = Vec::with_capacity(min.next_power_of_two());
+        b.extend_from_slice(&self.head);
         b.push(self.version);
         put_var(&mut b, u64::from(self.preamble));
         put_var(&mut b, self.transactions.len() as u64);
         for t in &self.transactions {
             t.append(&mut b);
         }
-        Ok(b)
+        Ok((b, boxes))
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Self::decode_counted(bytes).map(|(block, _)| block)
+    }
+
+    pub(super) fn decode_counted(bytes: &[u8]) -> Result<(Self, u32)> {
         let mut c = Cursor::new(bytes);
         let head = c.array()?;
         let version = c.u8()?;
         let preamble = small(&mut c)?;
-        // The shortest transaction takes 38 bytes in a directory record.
-        let count = c.size(c.left() / 38)?;
+        let count = c.size(c.left() / MIN_TX)?;
         let mut transactions = Vec::new();
         transactions
             .try_reserve_exact(count)
@@ -275,7 +294,7 @@ impl Block {
             preamble,
             transactions,
         };
-        b.sizes()?;
-        Ok(b)
+        let (_, boxes) = b.sizes()?;
+        Ok((b, boxes))
     }
 }

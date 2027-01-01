@@ -153,11 +153,14 @@ fn page_crc_and_logical_record_checks_are_independent() -> Result<()> {
         b[i] ^= 1;
         assert!(copy(&b, 3).is_err());
     }
-    // A plausible page and CRC can still disagree with its locator.
-    let mut b = SAMPLE.to_vec();
-    b[PAGE + 12 + 12 + 4] = 0;
-    let crc = crc32fast::hash(&b[PAGE..PAGE * 2 - 4]);
-    b[PAGE * 2 - 4..PAGE * 2].copy_from_slice(&crc.to_le_bytes());
-    assert!(copy(&b, 3)?.get(1, 1024).is_err());
+    // A plausible locator and CRC can still disagree with the transaction
+    // or output count of the first block.
+    for (field, count) in [(4, 0), (8, 1)] {
+        let mut b = SAMPLE.to_vec();
+        b[PAGE + 12 + 12 + field] = count;
+        let crc = crc32fast::hash(&b[PAGE..PAGE * 2 - 4]);
+        b[PAGE * 2 - 4..PAGE * 2].copy_from_slice(&crc.to_le_bytes());
+        assert!(copy(&b, 3)?.get(1, 1024).is_err());
+    }
     Ok(())
 }
