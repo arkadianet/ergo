@@ -167,14 +167,12 @@ pub fn block_txs_for_wallet_at_height(
     db: &redb::Database,
     height: u32,
 ) -> Result<Option<([u8; 32], Vec<OwnedBlockTxData>)>, RescanReadError> {
+    let files = crate::block_files::of(db);
+    let _pin = files.as_ref().map(|f| f.pin());
     let read_txn = db
         .begin_read()
         .map_err(|e| rescan_error(height, e.into()))?;
-    block_txs_for_wallet_at_height_in_read_txn(
-        &read_txn,
-        crate::block_files::of(db).as_deref(),
-        height,
-    )
+    block_txs_for_wallet_at_height_in_read_txn(&read_txn, files.as_deref(), height)
 }
 
 #[allow(clippy::type_complexity)]

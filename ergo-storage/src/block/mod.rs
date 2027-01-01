@@ -20,8 +20,8 @@ use crate::invalid;
 pub use dictionary::{Dictionary, MAX_DICTIONARY};
 pub use file::{ActiveFile, BlockFile};
 pub use frame::{
-    Decoder, Encoder, Frame, Packed, Part, HEADER, MAX_FRAME, MAX_PARTS, MAX_RAW, MAX_STORED,
-    MIN_FRAME,
+    Decoder, Encoder, Frame, Packed, Part, RecoveryPlan, HEADER, MAX_FRAME, MAX_PARTS, MAX_RAW,
+    MAX_STORED, MIN_FRAME,
 };
 pub use range::Assembly;
 

@@ -629,11 +629,23 @@ impl OldTree<'_> {
 
     fn remove_some(&mut self, deferred: &DeferredCommits) {
         let removed = || -> Result<bool, StateError> {
+            use redb::ReadableDatabase;
+
+            // Most starts have no old table. Even an empty write would
+            // sync the files and could set a new mark just after the
+            // flush gate cleared it. Only this worker removes the table.
+            match self.db.begin_read()?.open_table(crate::store::AVL_NODES) {
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(true),
+                Err(error) => return Err(error.into()),
+                Ok(_) => {}
+            }
             let mut txn = crate::begin_write_qr(self.db)?;
             txn.set_durability(redb::Durability::None)?;
             let done = crate::tree_files::remove_old_rows(&txn, Self::ROWS)?;
-            txn.commit()?;
+            // Mark under the writer lock, before a later durable commit
+            // can cover this removal and clear its mark.
             deferred.mark();
+            txn.commit()?;
             Ok(done)
         };
         match removed() {
@@ -1633,15 +1645,19 @@ impl PersistPipeline {
                 );
                 if new_min > current_min {
                     let advance = job.height.saturating_sub(job.old_best_full_block_height);
-                    for h in
-                        crate::store::pruned_heights(stored_min, new_min, advance, voting_length)
-                    {
+                    let removed =
+                        crate::store::pruned_heights(stored_min, new_min, advance, voting_length);
+                    for h in removed.clone() {
                         crate::store::StateStore::delete_block_sections_at_height_in_txn(
                             &write_txn,
                             block_files.as_deref(),
                             h,
                         )
                         .observe_persist_error(failure_context, "background_persist_batch")?;
+                    }
+                    if block_files.is_some() {
+                        crate::block_files::BlockFiles::trim(&write_txn, removed, false)
+                            .observe_persist_error(failure_context, "background_persist_prune")?;
                     }
                     stored_min = Some(new_min);
                     sentinel_advanced = true;
@@ -2411,6 +2427,36 @@ mod tests {
         assert!(pipeline.flush().is_none());
         *pipeline.commit_watch.before_count.lock().unwrap() = None;
         pipeline.shutdown().unwrap();
+    }
+
+    #[test]
+    fn idle_cleanup_marks_only_a_real_old_tree_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path().join("cleanup.redb")).unwrap();
+        let deferred = DeferredCommits::default();
+        deferred.set_tip_blocks(8);
+        for present in [false, true] {
+            if present {
+                let tx = crate::begin_write_qr(&db).unwrap();
+                tx.open_table(crate::store::AVL_NODES)
+                    .unwrap()
+                    .insert(1, &[1][..])
+                    .unwrap();
+                tx.commit().unwrap();
+            }
+            let mut old = OldTree {
+                db: &db,
+                left: true,
+            };
+            old.remove_some(&deferred);
+            assert!(!old.is_due(&deferred));
+            assert_eq!(deferred.since.lock().unwrap().is_some(), present);
+            let read = db.begin_read().unwrap();
+            assert!(matches!(
+                read.open_table(crate::store::AVL_NODES),
+                Err(redb::TableError::TableDoesNotExist(_))
+            ));
+        }
     }
 
     #[test]

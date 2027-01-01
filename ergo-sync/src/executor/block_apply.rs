@@ -131,6 +131,11 @@ impl SyncExecutor {
         store: &mut ergo_state::StateBackendKind,
         coordinator: &mut SyncCoordinator,
     ) -> Vec<Action> {
+        // A surviving frame can straddle the floor. Feed only the
+        // requested slices to exact repair, never to ordinary storage.
+        if store.accept_block_repair(section_type, *modifier_id, &section_bytes) {
+            return Vec::new();
+        }
         // Mode 3 Phase 3a — receive-side gating. Silently drop
         // sections whose parent header is below our prune
         // sentinel. The peer is NOT penalized: timing-racy late

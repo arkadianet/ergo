@@ -78,6 +78,15 @@ impl Seal {
     /// Append checksums and parity to a private, page-aligned file.
     /// The writer is still responsible for syncing before publication.
     pub fn append(file: &File, path: &Path, pages: u32) -> Result<Self> {
+        Self::append_checked(file, path, pages, |_| Ok(()))
+    }
+
+    pub(crate) fn append_checked(
+        file: &File,
+        path: &Path,
+        pages: u32,
+        mut check: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<Self> {
         let mut seal = Self::new(pages, [0; 32])?;
         if file.metadata()?.len() != seal.data_len() {
             return Err(invalid("wrong length before sealing"));
@@ -89,9 +98,11 @@ impl Seal {
             let mut sums = Vec::with_capacity(group.count * 4);
             let mut parity = vec![0; group.width * PAGE];
             group.for_each(file, |n, page| {
+                check(page)?;
                 state.update(page);
                 sums.extend_from_slice(&crc32fast::hash(page).to_le_bytes());
                 xor(group.lane(&mut parity, n), page);
+                Ok(())
             })?;
             expected_sums.update(&sums);
             expected_parity.update(&parity);
@@ -191,14 +202,18 @@ impl Group {
         &mut parity[offset..offset + PAGE]
     }
 
-    fn for_each(&self, file: &File, mut use_page: impl FnMut(usize, &[u8])) -> Result<()> {
+    fn for_each(
+        &self,
+        file: &File,
+        mut use_page: impl FnMut(usize, &[u8]) -> Result<()>,
+    ) -> Result<()> {
         let end = self.at + (self.count * PAGE) as u64;
         visit(file, self.at, end, |at, bytes| {
             let n = (at - self.at) as usize / PAGE;
             let (pages, tail) = bytes.as_chunks::<PAGE>();
             debug_assert!(tail.is_empty());
             for (i, page) in pages.iter().enumerate() {
-                use_page(n + i, page);
+                use_page(n + i, page)?;
             }
             Ok(())
         })
@@ -241,6 +256,7 @@ impl Group {
             {
                 unrecoverable = true;
             }
+            Ok(())
         })?;
         if unrecoverable {
             return Err(invalid("multiple damaged pages in one parity lane"));
@@ -272,6 +288,7 @@ impl Group {
             if bad[n % self.width].is_some_and(|missing| missing != n) {
                 xor(self.lane(&mut parity, n), page);
             }
+            Ok(())
         })?;
         for &n in bad.iter().flatten() {
             let at = self.at + (n * PAGE) as u64;
