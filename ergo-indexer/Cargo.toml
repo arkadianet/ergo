@@ -11,6 +11,8 @@ publish    = false
 [dependencies]
 ergo-primitives    = { workspace = true }
 ergo-ser           = { workspace = true }
+ergo-storage       = { workspace = true }
+ergo-crypto        = { workspace = true }
 ergo-state         = { workspace = true }
 ergo-indexer-types = { workspace = true }
 hex                = { workspace = true }

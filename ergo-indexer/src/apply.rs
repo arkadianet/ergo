@@ -707,7 +707,7 @@ pub(crate) fn apply_block_with_derivation(
     })
 }
 
-fn serialized_tx_size(w: &mut VlqWriter, tx: &Transaction) -> Result<i32, IndexerError> {
+pub(crate) fn serialized_tx_size(w: &mut VlqWriter, tx: &Transaction) -> Result<i32, IndexerError> {
     // Transaction IDs use bytes-to-sign, whereas the stored size includes proofs.
     w.clear();
     write_transaction(w, tx).map_err(|e| IndexerError::Serialize {
