@@ -783,8 +783,24 @@ impl Connection {
 
     /// Write a message frame to the connection.
     pub async fn write_message(&mut self, frame: &MessageFrame) -> Result<(), ConnectionError> {
-        let bytes = framing::serialize_frame(&self.magic, frame);
-        self.stream.write_all(&bytes).await?;
+        // A contiguous send costs less than a vectored write on small
+        // messages. Avoid a second payload-sized allocation for bulk data.
+        const BULK: usize = 16 * 1024;
+        if (1..BULK).contains(&frame.payload.len()) {
+            let bytes = framing::serialize_frame(&self.magic, frame);
+            self.stream.write_all(&bytes).await?;
+            return Ok(());
+        }
+        let mut buf = [0; HEADER_LENGTH + framing::CHECKSUM_LENGTH];
+        let (header, payload) = framing::wire_parts(&self.magic, frame, &mut buf);
+        if payload.is_empty() {
+            self.stream.write_all(header).await?;
+        } else {
+            // Tokio advances the chain across short vectored writes,
+            // including a write that only sent part of the header.
+            let mut wire = bytes::Buf::chain(header, payload);
+            self.stream.write_all_buf(&mut wire).await?;
+        }
         Ok(())
     }
 
@@ -963,6 +979,36 @@ mod tests {
         let msg = server.read_message().await.unwrap();
         assert_eq!(msg.code, 55);
         assert_eq!(msg.payload, payload);
+    }
+
+    #[tokio::test]
+    async fn mixed_frame_writes_match_the_wire_bytes_on_a_slow_reader() {
+        let (mut client, mut server) = connected_pair().await;
+        let frames =
+            [0, 1, 322, 16383, 16384, READ_BUF_SIZE + 1, 4 << 20, 0].map(|size| MessageFrame {
+                code: 55,
+                payload: (0..size).map(|n| n as u8).collect(),
+            });
+        let send = async {
+            for frame in &frames {
+                client.write_message(frame).await.unwrap();
+            }
+            client.stream.shutdown().await.unwrap();
+        };
+        let receive = async {
+            let mut buf = [0; 4093];
+            for frame in &frames {
+                let expected = serialize_frame(&MAINNET_MAGIC, frame);
+                for part in expected.chunks(buf.len()) {
+                    let got = &mut buf[..part.len()];
+                    server.stream.read_exact(got).await.unwrap();
+                    assert_eq!(got, part);
+                    tokio::task::yield_now().await;
+                }
+            }
+            assert_eq!(server.stream.read(&mut buf).await.unwrap(), 0);
+        };
+        tokio::join!(send, receive);
     }
 
     #[tokio::test]
