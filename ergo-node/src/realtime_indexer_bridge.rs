@@ -5,6 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use ergo_api::types::hex32;
 use ergo_api::v1::realtime::bus::RESUME_WINDOW;
 use ergo_api::v1::realtime::{ChannelClass, IndexedBoxEventKind, RealtimeBus, RealtimeEventBody};
 use ergo_indexer::{BlockChanges, BoxChange, BoxChangeKind, IndexerObserver};
@@ -160,7 +161,7 @@ impl IndexerObserver for RealtimeIndexerObserver {
             originals.announced.remove(slot);
         }
         let unix_ms = crate::snapshot::unix_now_ms();
-        let header_id = hex::encode(changes.header_id.as_bytes());
+        let header_id = hex32(changes.header_id.as_bytes());
         for change in changes.boxes {
             let kind = match change.kind {
                 BoxChangeKind::Created => IndexedBoxEventKind::Created,
@@ -178,7 +179,7 @@ impl IndexerObserver for RealtimeIndexerObserver {
             ) {
                 Ok(body) => body,
                 Err(error) => {
-                    tracing::warn!(%error, box_id = %hex::encode(change.box_id.as_bytes()), "indexed realtime box projection failed");
+                    tracing::warn!(%error, box_id = %hex32(change.box_id.as_bytes()), "indexed realtime box projection failed");
                     continue;
                 }
             };
@@ -195,7 +196,7 @@ impl IndexerObserver for RealtimeIndexerObserver {
                 body,
             );
             for token in &change.record.box_data.candidate.tokens {
-                let token_id = hex::encode(token.token_id.as_bytes());
+                let token_id = hex32(token.token_id.as_bytes());
                 let body = RealtimeEventBody {
                     emitted_at_unix_ms: unix_ms,
                     routes: vec![format!("token:{token_id}")],
@@ -209,8 +210,8 @@ impl IndexerObserver for RealtimeIndexerObserver {
                     data: serde_json::json!({
                         "token_id":token_id, "amount":token.amount.to_string(),
                         "direction":if matches!(change.kind, BoxChangeKind::Created | BoxChangeKind::Unspent) { "in" } else { "out" },
-                        "tx_id":hex::encode(change.tx_id.as_bytes()), "header_id":header_id,
-                        "box_id":hex::encode(change.box_id.as_bytes()), "address":address,
+                        "tx_id":hex32(change.tx_id.as_bytes()), "header_id":header_id,
+                        "box_id":hex32(change.box_id.as_bytes()), "address":address,
                     }),
                     previous_seq: None,
                 };

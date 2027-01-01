@@ -20,6 +20,7 @@ use super::{
     IndexedErgoBoxResponse, SpendingProofEntry,
 };
 use crate::compat::types::ScalaFullBlock;
+use crate::types::hex32;
 
 /// JSON wire shape for `IndexedErgoTransaction` per `openapi.yaml`. All
 /// fields are `required` per the schema, so none of the `Option` fields
@@ -182,7 +183,7 @@ fn render_transaction(
         .data_inputs
         .iter()
         .map(|id| DataInputEntry {
-            box_id: hex::encode(id.as_bytes()),
+            box_id: hex32(id.as_bytes()),
         })
         .collect();
 
@@ -194,7 +195,7 @@ fn render_transaction(
     // The index follows the applied chain. The best header there can already be
     // of another branch, whose blocks are still to come.
     let block_id = if let Some(id) = pinned {
-        hex::encode(id.as_bytes())
+        hex32(id.as_bytes())
     } else {
         match super::applied_id(chain.as_ref(), height_u32) {
             Ok(applied) => applied,
@@ -249,7 +250,7 @@ fn render_transaction(
     let num_confirmations = raw_confirmations.max(0).min(i32::MAX as i64) as i32;
 
     Ok(IndexedErgoTransactionResponse {
-        id: hex::encode(tx.id.as_bytes()),
+        id: hex32(tx.id.as_bytes()),
         inputs,
         data_inputs,
         outputs,
@@ -281,7 +282,7 @@ fn box_of_block(
     global_index: i64,
 ) -> Option<IndexedErgoBoxResponse> {
     let transactions = &block.block_transactions.transactions;
-    let tx_id = hex::encode(tx.id.as_bytes());
+    let tx_id = hex32(tx.id.as_bytes());
     let this = transactions.iter().find(|shown| shown.id == tx_id)?;
     let box_id = match role {
         BoxRole::Input => &this.inputs.get(place)?.box_id,

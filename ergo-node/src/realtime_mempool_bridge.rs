@@ -12,6 +12,7 @@
 
 use std::sync::Arc;
 
+use ergo_api::types::hex32;
 use ergo_api::v1::realtime::{RealtimeBus, RealtimeEventBody};
 use ergo_mempool::{MempoolObserver, TxId};
 use ergo_primitives::digest::Digest32;
@@ -33,7 +34,7 @@ impl MempoolObserver for RealtimeMempoolObserver {
     fn on_admitted(&self, tx_id: TxId, fee: u64, size_bytes: u32) {
         self.bus.publish(RealtimeEventBody::tx_accepted(
             unix_now_ms(),
-            hex::encode(tx_id.as_bytes()),
+            hex32(tx_id.as_bytes()),
             Some(fee),
             Some(u64::from(size_bytes)),
         ));
@@ -42,7 +43,7 @@ impl MempoolObserver for RealtimeMempoolObserver {
     fn on_evicted(&self, tx_id: TxId, reason: &str) {
         self.bus.publish(RealtimeEventBody::tx_dropped(
             unix_now_ms(),
-            hex::encode(tx_id.as_bytes()),
+            hex32(tx_id.as_bytes()),
             reason.to_string(),
             None,
             None,
@@ -52,19 +53,19 @@ impl MempoolObserver for RealtimeMempoolObserver {
     fn on_confirmed(&self, tx_id: TxId, height: u32, header_id: Digest32) {
         self.bus.publish(RealtimeEventBody::tx_confirmed(
             unix_now_ms(),
-            hex::encode(tx_id.as_bytes()),
+            hex32(tx_id.as_bytes()),
             height,
-            hex::encode(header_id.as_bytes()),
+            hex32(header_id.as_bytes()),
         ));
     }
 
     fn on_replaced(&self, loser_id: TxId, winner_id: TxId) {
         self.bus.publish(RealtimeEventBody::tx_dropped(
             unix_now_ms(),
-            hex::encode(loser_id.as_bytes()),
+            hex32(loser_id.as_bytes()),
             "Replaced".to_string(),
             None,
-            Some(hex::encode(winner_id.as_bytes())),
+            Some(hex32(winner_id.as_bytes())),
         ));
     }
 }
