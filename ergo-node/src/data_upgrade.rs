@@ -892,6 +892,7 @@ pub async fn prepare_startup(config: &crate::config::NodeConfig) -> Result<Arc<D
     let indexer_enabled = config.indexer_config.enabled;
     crate::maintenance::run_cancellable(move |cancelled| {
         let lock = Arc::new(DataDirectoryLock::acquire(&directory)?);
+        ergo_state::maintenance::upgrade::recover(&directory.join("state.redb"))?;
         warn_if_world_writable(&directory);
         // A cache the node can do without. An unfinished format upgrade owns
         // its files until it is done.

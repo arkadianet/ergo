@@ -152,6 +152,7 @@ impl StateStore {
         migrate_wallet: bool,
     ) -> Result<Self, StateError> {
         let t0 = std::time::Instant::now();
+        crate::block_files::upgrade::require_settled(path)?;
         let db = Arc::new(crate::open_with_repair_logging_and_cache(
             path,
             "state",
