@@ -140,6 +140,17 @@ impl BlockFile {
         decoder: &mut Decoder<'_>,
         mut visit: impl FnMut(Location, &Frame) -> Result<()>,
     ) -> Result<()> {
+        self.inspect_with_prefix(info, decoder, |at, frame, _| visit(at, frame))
+    }
+
+    /// Supply the exact header and descriptors for an active recovery
+    /// record, reusing the bytes that were already read for inspection.
+    pub fn inspect_with_prefix(
+        &self,
+        info: FileInfo,
+        decoder: &mut Decoder<'_>,
+        mut visit: impl FnMut(Location, &Frame, &[u8]) -> Result<()>,
+    ) -> Result<()> {
         self.check(info)?;
         if let Some(seal) = info.seal {
             seal.verify(&self.file)?;
@@ -177,7 +188,11 @@ impl BlockFile {
                 length,
                 hash: hash(&bytes),
             };
-            visit(location, &frame)?;
+            visit(
+                location,
+                &frame,
+                super::frame::recovery_prefix(self.stream, &bytes)?,
+            )?;
             offset += length;
         }
         Ok(())
@@ -362,11 +377,17 @@ impl ActiveFile {
 
     /// Finish this file once. Even when an enclosing transaction is light,
     /// its next durable successor need only sync the new active file.
-    pub fn seal(mut self) -> Result<FileInfo> {
+    #[cfg(test)]
+    pub(super) fn seal(self) -> Result<FileInfo> {
+        self.seal_checked(|_| Ok(()))
+    }
+
+    /// Validate active frame hashes in the same pass that computes parity.
+    pub fn seal_checked(mut self, check: impl FnMut(&[u8]) -> Result<()>) -> Result<FileInfo> {
         self.ensure_writable()?;
         self.pad()?;
         let h = &self.handle;
-        let seal = Seal::append(&h.file, &h.path, self.cursor / PAGE_LEN)?;
+        let seal = Seal::append_checked(&h.file, &h.path, self.cursor / PAGE_LEN, check)?;
         self.persist()?;
         Ok(FileInfo {
             stream: self.handle.stream,

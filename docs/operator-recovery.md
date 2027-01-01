@@ -50,6 +50,23 @@ interruption preserves the previous visible wallet or the fully published result
 may leave an unpublished temporary file beside the destination. Confirm no
 migration is running before removing that file and retrying.
 
+For block files, `doctor`, backup, verification and restore check the
+dictionary in each file, every frame, the independent reference hashes,
+continuations, removal intervals and file counts. A failed read on a
+running node returns an error. The node tries local parity for sealed
+files. For a damaged frame in an unfinished file it asks peers for the
+sections needed to reproduce the exact bytes. A response that differs in
+a witness or encoding cannot overwrite the original.
+
+If a damaged file prevents startup, keep a copy of the directory and run
+`ergo-node repair-blocks /srv/ergo` with the node stopped. This command
+can replace a sealed file from its parity, or reconstruct an unfinished
+file's dictionary prefix and final padding when every frame is intact.
+It needs space for a temporary copy of one file. It verifies the copy
+before renaming it, then runs a full inspection. If an exact copy cannot
+be recovered, restore a verified backup. Keep the database and its
+matching block directory together.
+
 `doctor` traverses storage pages, checks committed metadata, and, on a UTXO
 backend, visits only leaves reachable from the committed AVL root. It recomputes
 labels/root, verifies child labels, leaf order and links, height/balance, and box

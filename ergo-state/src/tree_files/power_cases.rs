@@ -805,3 +805,44 @@ fn a_pipeline_file_failure_never_publishes_the_applied_height() {
         }
     }
 }
+
+/// A cut between unlink and directory sync may bring the file back.
+/// It must never remove a file from a state that still promises it.
+#[test]
+fn pruning_removes_block_references_before_unlinking_the_last_files() {
+    let found = sound("prune block files", at_fork, &[], |path| {
+        let mut store = open(path);
+        store.set_ad_proofs_suffix_length(Some(100), false);
+        deliver(&store, 13, 0);
+        apply(&mut store, Chain { fork: 12 }, 0, 13..=13).unwrap();
+        let db = store.db_arc();
+        crate::begin_write_qr(&db).unwrap().commit().unwrap();
+        let tx = crate::redb_util::begin_write_light(&db).unwrap();
+        crate::block_files::BlockFiles::trim(&tx, 13..14, false).unwrap();
+        tx.commit().unwrap();
+        let files = crate::block_files::of(&db).unwrap();
+        assert_eq!(
+            files.collect_due(&db, std::time::Instant::now()).unwrap(),
+            2
+        );
+        store.shutdown_cleanly().unwrap();
+    });
+    let mut seen = [false; 2];
+    for observed in found.observed {
+        if !observed.chain.contains_key(&13) {
+            assert_eq!(observed.catalog_files, 0);
+            continue;
+        }
+        let kept = !observed.sections.is_empty();
+        seen[usize::from(kept)] = true;
+        if kept {
+            assert_eq!(observed.catalog_files, 2);
+            for (id, bytes, _) in downloads(13, 0) {
+                assert_eq!(observed.sections[&id], ergo_storage::hash(&bytes));
+            }
+        } else {
+            assert!(matches!(observed.catalog_files, 0 | 2));
+        }
+    }
+    assert_eq!(seen, [true; 2]);
+}

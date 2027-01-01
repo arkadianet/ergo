@@ -676,7 +676,7 @@ pub struct StateStore {
     /// The nodes of the state tree. Every commit of `db` that belongs to a
     /// block names the record there that goes with it.
     tree_files: Arc<TreeFiles>,
-    block_files: Arc<crate::block_files::BlockFiles>,
+    pub(crate) block_files: Arc<crate::block_files::BlockFiles>,
     db_path: PathBuf,
     redb_cache_bytes: usize,
     tree: AvlTree,
@@ -2291,7 +2291,10 @@ impl StateStore {
         // height" for the lifetime of the store. Count freed
         // bytes (BLOCK_SECTIONS removals) so eviction telemetry
         // tracks reclaimed storage, not stale index entries.
-        sections::prune(write_txn, files, &section_ids)
+        match files {
+            Some(files) => files.remove_known(write_txn, height, &section_ids),
+            None => sections::prune(write_txn, None, &section_ids),
+        }
     }
 
     /// Mode 3 prune low-water-mark advance — in-txn variant for
@@ -4444,7 +4447,8 @@ impl StateStore {
             );
             if new_min > current_min {
                 let advance = height.saturating_sub(old_best_full_block_height);
-                for h in pruned_heights(stored_min, new_min, advance, voting_length) {
+                let removed = pruned_heights(stored_min, new_min, advance, voting_length);
+                for h in removed.clone() {
                     prune_range_len += 1;
                     sections_evicted += Self::delete_block_sections_at_height_in_txn(
                         &write_txn,
@@ -4452,6 +4456,7 @@ impl StateStore {
                         h,
                     )?;
                 }
+                crate::block_files::BlockFiles::trim(&write_txn, removed, false)?;
                 Self::advance_minimal_full_block_height_in_txn(&write_txn, new_min)?;
             }
         }

@@ -80,8 +80,7 @@ impl BlockFiles {
                             )?;
                         }
                     }
-                    let (key, _) = decode(row.encode())?;
-                    tx.open_table(catalog::FRAMES)?.remove(key.as_slice())?;
+                    catalog::erase_applied(tx, row)?;
                     if row.first <= target {
                         catalog::put_applied(
                             tx,

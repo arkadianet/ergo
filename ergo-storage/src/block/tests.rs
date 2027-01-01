@@ -320,6 +320,13 @@ fn independent_catalog_pins_both_streams_and_their_exact_frame_hashes() -> Resul
             assert_eq!(seal.hash(), hash(source));
         } else {
             assert_eq!(f.offset + f.length, file.end);
+            let layout = binary(&data["block_active_v1"][hex::encode(&key[5..])]);
+            let prefix = layout.strip_prefix(f.hash.as_slice()).unwrap();
+            assert!(bytes.starts_with(prefix));
+            let plan = RecoveryPlan::parse(applied.stream, prefix)?;
+            assert_eq!(plan.encoded_len(), bytes.len());
+            let frame = Decoder::new(&dictionary())?.decode(applied.stream, bytes)?;
+            assert_eq!(plan.parts(), frame.parts());
         }
         for end in 0..key.len() {
             assert!(Applied::decode(&key[..end], &val).is_err());
@@ -444,5 +451,28 @@ fn one_reference_per_section_in_a_frame() -> Result<()> {
     assert!(Decoder::new(&dict)?
         .decode(Stream::Body, &duplicate)
         .is_err());
+    Ok(())
+}
+
+#[test]
+fn recovery_reproduces_each_original_frame_and_requires_the_catalog_hash() -> Result<()> {
+    let dict = dictionary();
+    let bytes = (0..240_001).map(|n| (n % 197) as u8).collect::<Vec<_>>();
+    for size in [31, 32_768, 65_537, MAX_RAW] {
+        for packed in pack(&dict, size, &bytes)? {
+            let prefix = packed.recovery_prefix()?;
+            let plan = || RecoveryPlan::parse(Stream::Body, prefix);
+            let original = plan()?;
+            assert_eq!(original.parts(), packed.parts);
+            assert_eq!(original.encoded_len(), packed.bytes.len());
+            let p = packed.parts[0];
+            let raw = bytes[p.offset as usize..][..p.length as usize].to_vec();
+            assert_eq!(original.raw_size(), raw.len());
+            assert!(plan()?.rebuild(&dict, raw.clone(), [0; 32]).is_err());
+            assert_eq!(original.rebuild(&dict, raw, packed.hash)?, packed.bytes);
+            assert!(RecoveryPlan::parse(Stream::Body, &prefix[..prefix.len() - 1]).is_err());
+            assert!(RecoveryPlan::parse(Stream::Proof, prefix).is_err());
+        }
+    }
     Ok(())
 }

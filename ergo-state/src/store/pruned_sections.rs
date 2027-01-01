@@ -102,7 +102,13 @@ impl StateStore {
         if !found.ids.is_empty()
             || found.next.abs_diff(self.pruned_removal.saved) >= SAVE_POSITION_EVERY
         {
-            section_removal::remove(&self.db, &found.ids, PRUNED_BELOW_KEY, found.next)?;
+            section_removal::remove(
+                &self.db,
+                &found.ids,
+                PRUNED_BELOW_KEY,
+                start..found.next,
+                false,
+            )?;
             self.pruned_removal.saved = found.next;
         }
         self.pruned_removal.next = Some(found.next);

@@ -118,6 +118,38 @@ impl SyncExecutor {
         coordinator.request_missing_sections_bucketed(chain, now, &peers)
     }
 
+    /// Rotate through archival peers first, at most once per ten
+    /// seconds. The delivery tracker suppresses duplicate requests.
+    pub fn request_block_repair(
+        &mut self,
+        coordinator: &mut SyncCoordinator,
+        sections: &[(u8, [u8; 32])],
+        peer_mgr: &PeerManager,
+        now: Instant,
+    ) -> Vec<Action> {
+        if sections.is_empty()
+            || self.last_repair.is_some_and(|last| {
+                now.saturating_duration_since(last) < std::time::Duration::from_secs(10)
+            })
+        {
+            return Vec::new();
+        }
+        let mut peers = peer_mgr.block_section_capable_peers(now);
+        if peers.is_empty() {
+            peers = peer_mgr.eligible_download_peers(now);
+        }
+        if peers.is_empty() {
+            return Vec::new();
+        }
+        let peer = peers[self.next_repair_peer % peers.len()];
+        let actions = coordinator.request_repair(peer, sections, now);
+        if !actions.is_empty() {
+            self.last_repair = Some(now);
+            self.next_repair_peer = self.next_repair_peer.wrapping_add(1);
+        }
+        actions
+    }
+
     /// Sync-S2: whether the delivery pipeline has drained below the
     /// low-watermark and should be refilled now instead of waiting for
     /// the next sync tick. Preserves the effect-transcript tenet — this

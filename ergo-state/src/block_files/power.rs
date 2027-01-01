@@ -12,7 +12,7 @@ pub(crate) struct Promises {
     files: BTreeMap<u64, [u8; 38]>,
     locations: BTreeSet<Location>,
     ids: BTreeMap<Id, Vec<Location>>,
-    applied: BTreeMap<Location, (u32, u32)>,
+    applied: BTreeMap<Location, Vec<(u32, u32)>>,
     headers: BTreeSet<Id>,
 }
 
@@ -20,6 +20,7 @@ pub(crate) struct Promises {
 pub(crate) struct Observed {
     pub chain: BTreeMap<u64, Id>,
     pub sealed: usize,
+    pub catalog_files: usize,
     pub displaced: BTreeSet<Id>,
     pub headers: BTreeSet<Id>,
     pub sections: BTreeMap<Id, Id>,
@@ -62,16 +63,21 @@ impl Promises {
             for row in rows.iter()? {
                 let (k, v) = row?;
                 let row = decode(Applied::decode(k.value(), v.value()))?;
-                if let Some((last, at)) = previous.insert(row.stream, (row.last, row.at)) {
-                    if last > row.first || at >= row.at {
-                        return Err(bad("applied intervals or file locations out of order"));
-                    }
+                if previous
+                    .insert(row.stream, row.last)
+                    .is_some_and(|last| last > row.first)
+                {
+                    return Err(bad("applied intervals out of order"));
                 }
                 let info = catalog::info(tx, row.at.number)?;
-                if info.stream != row.stream || !result.locations.insert(row.at) {
-                    return Err(bad("wrong or duplicate applied location"));
+                let intervals = result.applied.entry(row.at).or_default();
+                if info.stream != row.stream
+                    || intervals.last().is_some_and(|&(_, last)| last >= row.first)
+                {
+                    return Err(bad("wrong or overlapping applied location"));
                 }
-                result.applied.insert(row.at, (row.first, row.last));
+                result.locations.insert(row.at);
+                intervals.push((row.first, row.last));
             }
         }
         if let Some(rows) = tx.table(catalog::BY_ID)? {
@@ -130,6 +136,7 @@ impl Promises {
     fn reconstruct(&self, files: &BlockFiles, infos: &BTreeMap<u64, FileInfo>) -> Result<Observed> {
         let mut observed = Observed {
             chain: self.chain.clone(),
+            catalog_files: infos.len(),
             headers: self.headers.clone(),
             displaced: self
                 .ids
@@ -158,10 +165,11 @@ impl Promises {
                 let id = p.section.id;
                 let visible = match self.ids.get(&id) {
                     Some(refs) => refs.contains(&at),
-                    None => self
-                        .applied
-                        .get(&at)
-                        .is_some_and(|&(first, last)| (first..=last).contains(&p.section.height)),
+                    None => self.applied.get(&at).is_some_and(|ranges| {
+                        ranges
+                            .iter()
+                            .any(|&(first, last)| (first..=last).contains(&p.section.height))
+                    }),
                 };
                 if visible {
                     let (len, body) = sections.entry(id).or_insert((p.section.length, vec![]));

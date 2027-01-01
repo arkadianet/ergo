@@ -4,13 +4,21 @@
 //! pinned redb snapshot and need no writer lock. Publication cannot resume
 //! after an I/O failure until recovery checks the last durable catalog.
 
+mod active;
 mod branch;
 mod catalog;
 mod handles;
 use handles::Readers;
+pub(crate) mod check;
+mod collect;
+pub(crate) use collect::Pin;
 #[cfg(test)]
 pub(crate) mod power;
+mod prune;
 mod read;
+mod recover;
+mod references;
+pub(crate) mod repair;
 #[cfg(test)]
 mod tests;
 pub(crate) use read::Lookup;
@@ -95,6 +103,8 @@ pub(crate) struct BlockFiles {
     readers: RwLock<Readers>,
     writer: Mutex<Writer>,
     waiting: Mutex<waiting::Waiting>,
+    pins: Arc<Mutex<collect::Pins>>,
+    repairs: Option<Mutex<recover::Repairs>>,
 }
 
 impl std::fmt::Debug for BlockFiles {
@@ -148,6 +158,9 @@ fn load_dictionary(
 /// A database handle on its own has no parent path. It cannot distinguish
 /// a missing section from a file-backed override or a deletion.
 pub(crate) fn require_legacy(tx: &impl Tables) -> Result<()> {
+    if !prune::intervals(tx)?.is_empty() {
+        return Err(bad("section reader needs the block removal intervals"));
+    }
     if let Some(files) = tx.table(FILES)? {
         if files.first()?.is_some() {
             return Err(bad("section reader needs the database's block directory"));
@@ -202,6 +215,8 @@ impl BlockFiles {
                 ..Default::default()
             }),
             waiting: Mutex::default(),
+            pins: Arc::default(),
+            repairs: None,
         })))
     }
 
@@ -236,6 +251,8 @@ impl BlockFiles {
                 .insert(META, decode(meta.encode())?.as_slice())?;
             txn.commit()?;
         }
+        references::initialize(db, &infos)?;
+        active::initialize(db, &infos, &files)?;
         let mut open = OPEN.write().unwrap_or_else(|e| e.into_inner());
         open.retain(|(d, f)| d.strong_count() != 0 && f.strong_count() != 0);
         open.push((Arc::downgrade(db), Arc::downgrade(&files)));
@@ -281,6 +298,8 @@ impl BlockFiles {
             readers: RwLock::new(readers),
             writer: Mutex::new(writer),
             waiting: Mutex::default(),
+            pins: Arc::default(),
+            repairs: Some(Mutex::default()),
         });
         if claimed {
             files.remove_abandoned(infos)?;
@@ -300,6 +319,11 @@ impl BlockFiles {
             let Some(name) = entry.file_name().to_str().map(String::from) else {
                 continue;
             };
+            if repair::is_staging_name(&name) {
+                fs::remove_file(&entry.path()).at(&entry.path(), "remove abandoned repair")?;
+                removed = true;
+                continue;
+            }
             let Some(n) = name
                 .get(2..18)
                 .and_then(|key| u64::from_str_radix(key, 16).ok())
