@@ -8,6 +8,7 @@ use std::io;
 
 pub mod block;
 pub mod fs;
+pub mod index;
 #[cfg(any(test, feature = "power-cuts"))]
 pub mod power;
 pub mod seal;
