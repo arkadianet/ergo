@@ -453,6 +453,29 @@ where
 
 /// Give a synthetic positive-height fixture a coherent committed header and
 /// applied-height anchor, using the UTXO root already stored in the database.
+/// Catalog for the historical source while the node converts sections.
+pub(crate) const BLOCK_SOURCE: redb::TableDefinition<&str, &[u8]> =
+    redb::TableDefinition::new("block_source_v1");
+
+/// A deferred swap leaves rows in the original table. A swap in progress
+/// keeps a source catalog until the old file is durably retired. Keep the
+/// index waiting in both cases so its rebuild cannot consume that space.
+pub fn history_converted(db: &redb::Database) -> Result<bool, StateError> {
+    use crate::block_files::Tables;
+    use crate::store::sections::BLOCK_SECTIONS;
+    use redb::{ReadableDatabase, ReadableTableMetadata};
+    let tx = db.begin_read()?;
+    if let Some(catalog) = tx.table(BLOCK_SOURCE)? {
+        if !catalog.is_empty()? {
+            return Ok(false);
+        }
+    }
+    Ok(tx.table(BLOCK_SECTIONS)?
+        .map(|t| t.is_empty())
+        .transpose()?
+        .unwrap_or(true))
+}
+
 #[cfg(test)]
 pub(crate) fn test_set_tip(db: &redb::Database, height: u32) -> [u8; 32] {
     use redb::ReadableTable;

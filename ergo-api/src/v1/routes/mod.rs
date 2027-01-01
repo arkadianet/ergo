@@ -574,12 +574,13 @@ fn indexer_disabled() -> Response {
     )
 }
 
-/// An indexer store read failed. `IndexerReadError` does not distinguish a
-/// transient read failure from a corrupt record and v1 has no dedicated
-/// indexer-unavailable reason, so this is `internal_error`; the store text is
-/// logged, never returned.
+/// A view may be unavailable during upgrade or while recovering a file.
+/// Keep storage details in the node log.
 pub(crate) fn indexer_read_failed(error: ergo_indexer_types::IndexerReadError) -> Response {
     tracing::warn!(%error, "v1 indexer read failed");
+    if error.is_temporary() {
+        return not_yet("the extra index cannot serve this request yet");
+    }
     v1_error(
         Reason::InternalError,
         "the indexer store could not be read",

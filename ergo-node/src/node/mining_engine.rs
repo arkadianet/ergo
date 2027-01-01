@@ -205,7 +205,7 @@ fn update_rent_self_claim_state(
 /// query fails — rent is policy, and a policy failure must never block
 /// candidate production.
 fn resolve_eligible_rent_boxes(
-    indexer: Option<&ergo_indexer::IndexerHandle>,
+    indexer: Option<&dyn IndexerQuery>,
     snapshot: &CommittedSnapshot,
     candidate_height: u32,
     handle: &MiningHandle,
@@ -559,7 +559,7 @@ impl BuildRequest {
 pub(super) fn run_build_worker(
     reader: ChainStoreReader,
     handle: MiningHandle,
-    indexer: Option<ergo_indexer::IndexerHandle>,
+    indexer: Option<std::sync::Arc<dyn IndexerQuery>>,
     use_base_cache: bool,
     req_rx: mpsc::Receiver<BuildRequest>,
 ) {
@@ -588,7 +588,7 @@ pub(super) fn run_build_worker(
         }
         update_rent_self_claim_state(
             &handle,
-            indexer.as_ref().map_or(0, IndexerQuery::indexed_height),
+            indexer.as_deref().map_or(0, IndexerQuery::indexed_height),
             intent.expected_height,
         );
         // Wall-clock closure, sampled by the engine core at the publish step so
@@ -624,7 +624,7 @@ pub(super) fn run_build_worker(
             };
             let rent_resolver = |snapshot: &CommittedSnapshot, h: u32| {
                 resolve_eligible_rent_boxes(
-                    indexer.as_ref(),
+                    indexer.as_deref(),
                     snapshot,
                     h,
                     &handle,

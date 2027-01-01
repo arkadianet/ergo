@@ -40,6 +40,7 @@ enum ReadErrorKind {
     Storage,
     ScanLimit,
     Unavailable,
+    Temporary,
     UnreadableBox,
 }
 
@@ -58,6 +59,22 @@ impl IndexerReadError {
             message: "indexer store is unavailable".to_string(),
             kind: ReadErrorKind::Unavailable,
         }
+    }
+
+    /// An open index cannot serve a complete answer until its files or
+    /// the underlying block data become readable again.
+    pub fn temporary(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: ReadErrorKind::Temporary,
+        }
+    }
+
+    pub fn is_temporary(&self) -> bool {
+        matches!(
+            self.kind,
+            ReadErrorKind::Unavailable | ReadErrorKind::Temporary
+        )
     }
 
     /// A bounded paged read reached its configured scan-work budget.
@@ -141,6 +158,12 @@ pub trait IndexerQuery: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// The applied header on this request's branch. Readers without an
+    /// attached chain supply no override to the API's chain reader.
+    fn indexed_header(&self, _height: u32) -> Result<Option<HeaderId>, IndexerReadError> {
+        Ok(None)
+    }
+
     /// Convenience wrapper for non-router callers (metrics, logs,
     /// tests). The normative API gate primitive is `status()` — the
     /// axum middleware needs the full enum to select between the
@@ -157,6 +180,26 @@ pub trait IndexerQuery: Send + Sync + 'static {
     }
 
     fn box_by_global_index(&self, n: u64) -> Result<Option<IndexedBoxDto>, IndexerReadError>;
+
+    /// Resolve transaction references in caller order, including duplicates.
+    /// Only an intact legacy row with undecodable bytes permits the caller
+    /// to reconstruct a box from the enclosing block (`None`).
+    fn transaction_boxes(
+        &self,
+        numbers: &[u64],
+    ) -> Result<Vec<Option<IndexedBoxDto>>, IndexerReadError> {
+        numbers
+            .iter()
+            .map(|&n| match self.box_by_global_index(n) {
+                Ok(Some(b)) => Ok(Some(b)),
+                Ok(None) => Err(IndexerReadError::new(format!(
+                    "missing box at global index {n}"
+                ))),
+                Err(e) if e.is_unreadable_box() => Ok(None),
+                Err(e) => Err(e),
+            })
+            .collect()
+    }
     fn boxes_by_global_range(
         &self,
         lo: u64,

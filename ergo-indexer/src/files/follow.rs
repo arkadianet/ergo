@@ -49,7 +49,15 @@ impl Publication {
         Ok(Some(view))
     }
 
-    fn replace(&self, height: u32, view: Option<View>) {
+    pub(super) fn available(&self) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .view
+            .is_some()
+    }
+
+    pub(super) fn replace(&self, height: u32, view: Option<View>) {
         let next = Published {
             height,
             view: view.map(Arc::new),
@@ -76,7 +84,7 @@ pub struct Follower {
     genesis: Vec<Id>,
     keep: u32,
     feed: Feed,
-    publication: Publication,
+    pub(super) publication: Publication,
     merge: Option<JoinHandle<Result<Merged>>>,
     stop: Arc<AtomicBool>,
     retry: bool,
@@ -333,7 +341,7 @@ impl Follower {
         crate::task::IndexerWorker::spawn(cancel, move |stop| self.run(reader, stop, idle))
     }
 
-    fn run(mut self, reader: ChainStoreReader, cancel: Arc<AtomicBool>, idle: Duration) {
+    pub(super) fn run(mut self, reader: ChainStoreReader, cancel: Arc<AtomicBool>, idle: Duration) {
         self.feed.listen();
         let wait = idle.clamp(Duration::from_millis(50), Duration::from_secs(1));
         while !cancel.load(Ordering::Acquire) {

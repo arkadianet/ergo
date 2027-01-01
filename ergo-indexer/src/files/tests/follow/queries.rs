@@ -30,12 +30,27 @@ fn a_request_pins_both_sides_of_a_fork_and_never_mixes_answers() -> Result<()> {
     let b = queries.request_view().unwrap();
     assert_eq!(b.status(), IndexerStatus::CaughtUp);
     assert_ne!(b.indexed_tip().unwrap(), Some(tip));
+    assert_eq!(a.indexed_header(4).unwrap(), Some(tip.1));
+    assert_ne!(b.indexed_header(4).unwrap(), Some(tip.1));
+    assert_eq!(a.indexed_header(2).unwrap(), b.indexed_header(2).unwrap());
+    assert!(a.indexed_header(5).unwrap_err().is_temporary());
     assert_eq!(b.indexed_height(), 5);
     assert_eq!(b.box_by_id(&id).unwrap(), None);
     assert_eq!(a.indexed_height(), 4);
     assert_eq!(a.indexed_tip().unwrap(), Some(tip));
     let record = a.box_by_id(&id).unwrap().unwrap();
     assert_eq!(record.global_index, 3);
+    assert_eq!(
+        a.transaction_boxes(&[3, 0, 3]).unwrap(),
+        [
+            Some(record.clone()),
+            a.box_by_global_index(0).unwrap(),
+            Some(record.clone())
+        ]
+    );
+    let missing = a.transaction_boxes(&[3, 4]).unwrap_err();
+    assert!(missing.is_temporary());
+    assert!(!missing.is_store_unavailable());
     assert_ne!(b.box_by_global_index(3).unwrap(), Some(record));
     assert_eq!(a.health().unwrap().global_boxes, 4);
     assert_eq!(b.health().unwrap().global_boxes, 5);
@@ -106,6 +121,7 @@ fn the_same_history_balances_pages_and_cursors_as_the_table_index() -> Result<()
         .unwrap();
     let missing = Digest32::from_bytes([0xff; 32]);
     same!(address_balance(&a));
+    same!(transaction_boxes(&[1, 0, 1]));
     same!(address_balance(&b));
     same!(address_balance(&missing));
     same!(address_total_txs(&a));

@@ -127,7 +127,7 @@ type ShadowFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Sen
 pub(super) struct SyncSetup {
     pub coordinator: SyncCoordinator,
     pub executor: SyncExecutor,
-    pub indexer_handle: Option<IndexerHandle>,
+    pub indexer_handle: Option<Arc<dyn IndexerQuery>>,
     pub indexer_task_handle: Option<IndexerWorker>,
     pub indexer_event_observer:
         Option<Arc<crate::realtime_indexer_bridge::RealtimeIndexerObserver>>,
@@ -373,7 +373,59 @@ pub(super) fn setup(
     // spawned. `indexer_task_handle` is `Some` only when a task is live.
     let indexer_cancel = Arc::new(AtomicBool::new(false));
     let mut indexer_event_observer = None;
-    let (indexer_handle, indexer_task_handle): (Option<IndexerHandle>, Option<IndexerWorker>) =
+    let legacy = config.data_dir.join(&config.indexer_config.db_filename);
+    let index_dir = ergo_indexer::files::directory(&legacy);
+    let (indexer_handle, indexer_task_handle) = if config.indexer_config.enabled
+        && (index_dir.try_exists()? || !legacy.try_exists()?)
+    {
+        use ergo_indexer::files::{Anchor, Feed, Service, Wire};
+        let feed = Feed::new(32 << 20);
+        let offered = feed.clone();
+        executor.set_index_feed(move |b| {
+            offered.offer(
+                Anchor {
+                    height: b.height,
+                    head: b.header_id,
+                },
+                Wire {
+                    header: b.header,
+                    transactions: b.transactions,
+                },
+            );
+        });
+        if config.api_bind.is_some() {
+            indexer_event_observer = Some(Arc::new(
+                crate::realtime_indexer_bridge::RealtimeIndexerObserver::new(
+                    config.chain_spec.network_params.address_prefix,
+                ),
+            ));
+        }
+        let service = Service {
+            path: index_dir,
+            genesis: crate::genesis::genesis_boxes_for(config.chain_spec.network)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect(),
+            keep: config.keep_versions,
+            memory: 384 << 20,
+            idle: Duration::from_millis(config.indexer_config.poll_idle_ms),
+            feed,
+            observer: indexer_event_observer
+                .clone()
+                .map(|o| o as Arc<dyn ergo_indexer::IndexerObserver>),
+            replay_through: store.chain_state_meta().best_full_block_height,
+        };
+        let db = store.db_arc();
+        let (queries, worker) =
+            service.start(store.reader_handle(), indexer_cancel.clone(), move || {
+                ergo_state::maintenance::history_converted(&db)
+                    .map_err(std::io::Error::other)
+            })?;
+        (
+            Some(Arc::new(queries) as Arc<dyn IndexerQuery>),
+            Some(worker),
+        )
+    } else {
         match IndexerHandle::boot_with_cache(
             &config.indexer_config,
             &config.data_dir,
@@ -403,20 +455,24 @@ pub(super) fn setup(
                 let cancel_for_task = indexer_cancel.clone();
                 let poll_idle = Duration::from_millis(config.indexer_config.poll_idle_ms);
                 let task_handle = task.spawn(cancel_for_task, poll_idle)?;
-                (Some(handle), Some(task_handle))
+                (
+                    Some(Arc::new(handle) as Arc<dyn IndexerQuery>),
+                    Some(task_handle),
+                )
             }
             Some(handle) => {
                 warn!(
                     status = ?handle.status(),
                     "indexer enabled but boot halted; store unavailable, status-only",
                 );
-                (Some(handle), None)
+                (Some(Arc::new(handle) as Arc<dyn IndexerQuery>), None)
             }
             None => {
                 info!("indexer disabled by config");
                 (None, None)
             }
-        };
+        }
+    };
 
     // Shadow validation: live cross-check of this node's chain against a
     // configured Scala reference node, surfacing divergence as an event +

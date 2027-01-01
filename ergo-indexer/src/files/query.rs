@@ -21,12 +21,7 @@ pub struct Queries<S = Chain> {
 }
 
 fn failed(error: std::io::Error) -> IndexerReadError {
-    match error.kind() {
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::NotFound => {
-            IndexerReadError::store_unavailable()
-        }
-        _ => IndexerReadError::new(error.to_string()),
-    }
+    IndexerReadError::temporary(error.to_string())
 }
 
 fn latest(count: u64, p: Page) -> Vec<u64> {
@@ -146,7 +141,15 @@ impl<S: Snapshot + Send + Sync + 'static> IndexerQuery for Queries<S> {
     }
 
     fn status(&self) -> IndexerStatus {
-        if self.pin().is_ok() {
+        // Heartbeats never open state transactions. A request still
+        // checks the exact applied branch before admitting any read.
+        if self.request.as_ref().map_or_else(
+            || self.publication.available(),
+            |_| {
+                self.pin()
+                    .is_ok_and(|p| p.view.tip().anchor == p.chain.tip())
+            },
+        ) {
             IndexerStatus::CaughtUp
         } else {
             IndexerStatus::Syncing
@@ -172,6 +175,21 @@ impl<S: Snapshot + Send + Sync + 'static> IndexerQuery for Queries<S> {
         Ok((at.height > 0).then_some((u64::from(at.height), HeaderId::from_bytes(at.head))))
     }
 
+    fn indexed_header(&self, height: u32) -> Answer<Option<HeaderId>> {
+        let p = self.pin()?;
+        if height == 0 || height > p.view.tip().anchor.height {
+            return Err(IndexerReadError::temporary(
+                "transaction outside the pinned index",
+            ));
+        }
+        let head = p
+            .chain
+            .applied(height)
+            .map_err(failed)?
+            .ok_or_else(|| IndexerReadError::temporary("missing applied transaction header"))?;
+        Ok(Some(HeaderId::from_bytes(head)))
+    }
+
     fn box_by_id(&self, id: &BoxId) -> Answer<Option<IndexedBoxDto>> {
         let p = self.pin()?;
         p.view.box_by_id(&p.chain, id.as_bytes()).map_err(failed)
@@ -183,6 +201,14 @@ impl<S: Snapshot + Send + Sync + 'static> IndexerQuery for Queries<S> {
             return Ok(None);
         }
         Ok(p.view.boxes(&p.chain, &[n]).map_err(failed)?.pop())
+    }
+
+    fn transaction_boxes(&self, numbers: &[u64]) -> Answer<Vec<Option<IndexedBoxDto>>> {
+        let p = self.pin()?;
+        p.view
+            .boxes(&p.chain, numbers)
+            .map(|rows| rows.into_iter().map(Some).collect())
+            .map_err(failed)
     }
 
     fn boxes_by_global_range(&self, lo: u64, hi: u64) -> Answer<Vec<IndexedBoxDto>> {

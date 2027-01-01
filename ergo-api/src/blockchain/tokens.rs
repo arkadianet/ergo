@@ -29,8 +29,8 @@ use serde::Serialize;
 use crate::traits::MempoolView;
 
 use super::{
-    build_indexed_box_response, internal_error, not_found, page_response, parse_modifier_id,
-    render_unspent, resolve_page, BlockchainState, PagedQuery, UnspentByAddressQuery, UnspentPage,
+    build_indexed_box_response, not_found, page_response, parse_modifier_id, render_unspent,
+    resolve_page, BlockchainState, PagedQuery, UnspentByAddressQuery, UnspentPage,
 };
 
 /// JSON wire shape for `GET /blockchain/token/byId/{tokenId}` and the
@@ -84,7 +84,7 @@ pub async fn token_by_id_handler(
     match state.indexer.token_by_id(&token_id) {
         Ok(Some(t)) => Json(build_indexed_token_response(&t)).into_response(),
         Ok(None) => not_found("token not found"),
-        Err(error) => internal_error(&format!("indexer read failed: {error}")),
+        Err(error) => super::index_error(&error),
     }
 }
 
@@ -108,9 +108,7 @@ pub async fn tokens_by_ids_handler(
         .collect();
     let tokens = match state.indexer.tokens_by_ids(&ids) {
         Ok(value) => value,
-        Err(error) => {
-            return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
-        }
+        Err(error) => return super::index_error(&error),
     };
     let items: Vec<IndexedTokenResponse> =
         tokens.iter().map(build_indexed_token_response).collect();
@@ -136,15 +134,11 @@ pub async fn boxes_by_token_id_handler(
     };
     let boxes = match state.indexer.token_boxes_paged(&token_id, page) {
         Ok(value) => value,
-        Err(error) => {
-            return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
-        }
+        Err(error) => return super::index_error(&error),
     };
     let total = match state.indexer.token_total_boxes(&token_id) {
         Ok(value) => value,
-        Err(error) => {
-            return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
-        }
+        Err(error) => return super::index_error(&error),
     };
     let items = boxes
         .iter()

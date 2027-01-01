@@ -11,13 +11,13 @@ use axum::response::{IntoResponse, Response};
 use axum::Extension;
 use axum::Json;
 use ergo_indexer_types::types::IndexedErgoTransaction;
-use ergo_indexer_types::TxId;
+use ergo_indexer_types::{IndexedBoxDto, IndexerReadError, TxId};
 use ergo_ser::address::{encode_p2s, NetworkPrefix};
 use serde::Serialize;
 
 use super::{
-    build_indexed_box_response, internal_error, not_found, parse_modifier_id, AssetEntry,
-    BlockchainState, IndexedErgoBoxResponse, SpendingProofEntry,
+    build_indexed_box_response, not_found, parse_modifier_id, AssetEntry, BlockchainState,
+    IndexedErgoBoxResponse, SpendingProofEntry,
 };
 use crate::compat::types::ScalaFullBlock;
 
@@ -63,7 +63,7 @@ pub async fn tx_by_id_handler(
     match state.indexer.tx_by_id(&tx_id) {
         Ok(Some(tx)) => render_indexed_tx(&state, &tx),
         Ok(None) => not_found("transaction not found"),
-        Err(error) => internal_error(&format!("indexer read failed: {error}")),
+        Err(error) => super::index_error(&error),
     }
 }
 
@@ -78,7 +78,7 @@ pub async fn tx_by_index_handler(
     match state.indexer.tx_by_global_index(n as u64) {
         Ok(Some(tx)) => render_indexed_tx(&state, &tx),
         Ok(None) => not_found("transaction not found"),
-        Err(error) => internal_error(&format!("indexer read failed: {error}")),
+        Err(error) => super::index_error(&error),
     }
 }
 
@@ -88,13 +88,86 @@ fn render_indexed_tx(state: &BlockchainState, tx: &IndexedErgoTransaction) -> Re
     }
     match build_indexed_tx_response(state, tx) {
         Ok(resp) => Json(resp).into_response(),
-        Err(detail) => internal_error(&detail),
+        Err(error) => super::index_error(&error),
     }
 }
 
 pub(crate) fn build_indexed_tx_response(
     state: &BlockchainState,
     tx: &IndexedErgoTransaction,
+) -> Result<IndexedErgoTransactionResponse, IndexerReadError> {
+    build_indexed_tx_responses(state, std::slice::from_ref(tx))
+        .next()
+        .ok_or_else(|| IndexerReadError::new("missing transaction response"))?
+}
+
+/// Group inputs and outputs across neighbouring transactions. Keep the page
+/// lazy so a response budget stops work before the next batch is fetched.
+/// A single transaction is never split.
+pub(crate) fn build_indexed_tx_responses<'a>(
+    state: &'a BlockchainState,
+    mut remaining: &'a [IndexedErgoTransaction],
+) -> impl Iterator<Item = Result<IndexedErgoTransactionResponse, IndexerReadError>> + 'a {
+    std::iter::from_fn(move || {
+        if remaining.is_empty() {
+            return None;
+        }
+        let mut count = 0;
+        let mut size = 0;
+        for tx in remaining.iter().take(64) {
+            let n = tx.input_nums.len() + tx.output_nums.len();
+            if count != 0 && size + n > 256 {
+                break;
+            }
+            count += 1;
+            size += n;
+        }
+        let (batch, rest) = remaining.split_at(count);
+        remaining = rest;
+        Some(batch)
+    })
+    .flat_map(move |batch| {
+        let rows = (|| {
+            let numbers = batch
+                .iter()
+                .flat_map(|tx| tx.input_nums.iter().chain(&tx.output_nums))
+                .map(|&n| {
+                    u64::try_from(n)
+                        .map_err(|_| IndexerReadError::new(format!("negative box index {n}")))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let rows = state.indexer.transaction_boxes(&numbers)?;
+            if rows.len() != numbers.len() {
+                return Err(IndexerReadError::new("incomplete transaction box batch"));
+            }
+            Ok(rows)
+        })();
+        let mut rows = match rows {
+            Ok(rows) => rows.into_iter(),
+            Err(error) => return vec![Err(error)],
+        };
+        let mut replies = Vec::with_capacity(batch.len());
+        for tx in batch {
+            let reply = state
+                .indexer
+                .indexed_header(tx.height.max(0) as u32)
+                .and_then(|pinned| {
+                    render_transaction(state, tx, pinned, &mut rows).map_err(IndexerReadError::new)
+                });
+            if reply.is_err() {
+                return vec![reply];
+            }
+            replies.push(reply);
+        }
+        replies
+    })
+}
+
+fn render_transaction(
+    state: &BlockchainState,
+    tx: &IndexedErgoTransaction,
+    pinned: Option<ergo_indexer_types::HeaderId>,
+    rows: &mut impl Iterator<Item = Option<IndexedBoxDto>>,
 ) -> Result<IndexedErgoTransactionResponse, String> {
     // `chain` is required to enrich `blockId` / `timestamp`. The tx
     // routes mount only when chain is plumbed; reaching the handler with
@@ -120,37 +193,45 @@ pub(crate) fn build_indexed_tx_response(
     let height_u32 = height as u32;
     // The index follows the applied chain. The best header there can already be
     // of another branch, whose blocks are still to come.
-    let block_id = match super::applied_id(chain.as_ref(), height_u32) {
-        Ok(applied) => applied,
-        Err(None) => chain.header_ids_at_height(height_u32).into_iter().next(),
-        Err(Some(error)) => return Err(error),
-    }
-    .ok_or_else(|| format!("no canonical header at indexed tx height {height_u32}"))?;
+    let block_id = if let Some(id) = pinned {
+        hex::encode(id.as_bytes())
+    } else {
+        match super::applied_id(chain.as_ref(), height_u32) {
+            Ok(applied) => applied,
+            Err(None) => chain.header_ids_at_height(height_u32).into_iter().next(),
+            Err(Some(error)) => return Err(error),
+        }
+        .ok_or_else(|| format!("no canonical header at indexed tx height {height_u32}"))?
+    };
     let header = chain.header_by_id(&block_id).ok_or_else(|| {
         format!("header {block_id} missing despite indexed tx at height {height_u32}")
     })?;
 
-    let boxes =
-        |numbers: &[i64], role: BoxRole| {
-            numbers
-                .iter()
-                .enumerate()
-                .map(
-                    |(place, number)| {
-                        match dereference_box(state, *number, role)? {
-                Some(shown) => Ok(shown),
-                None => chain
-                    .try_full_block_by_id(&block_id)
-                    .map_err(|error| error.to_string())?
-                    .and_then(|block| box_of_block(state.network, &block, tx, role, place, *number))
-                    .ok_or_else(|| {
-                        format!("{role:?} box at global index {number} cannot be read by this node")
-                    }),
-            }
-                    },
-                )
-                .collect::<Result<Vec<_>, String>>()
-        };
+    let mut boxes = |numbers: &[i64], role: BoxRole| {
+        numbers
+            .iter()
+            .enumerate()
+            .map(|(place, &number)| {
+                match rows
+                    .next()
+                    .ok_or_else(|| "incomplete transaction box batch".to_string())?
+                {
+                    Some(record) => build_indexed_box_response(state.network, &record),
+                    None => chain
+                        .try_full_block_by_id(&block_id)
+                        .map_err(|error| error.to_string())?
+                        .and_then(|block| {
+                            box_of_block(state.network, &block, tx, role, place, number)
+                        })
+                        .ok_or_else(|| {
+                            format!(
+                                "{role:?} box at global index {number} cannot be read by this node"
+                            )
+                        }),
+                }
+            })
+            .collect::<Result<Vec<_>, String>>()
+    };
     let inputs = boxes(&tx.input_nums, BoxRole::Input)?;
     let outputs = boxes(&tx.output_nums, BoxRole::Output)?;
 
@@ -180,31 +261,6 @@ pub(crate) fn build_indexed_tx_response(
         global_index: tx.global_index,
         size: tx.size,
     })
-}
-
-/// Dereference a box global index back to its full `IndexedErgoBox`
-/// record and project it to the wire DTO. Missing rows are a consistency
-/// failure (apply writes box rows + tx rows in the same redb txn), so we
-/// surface them as 500 rather than silently producing partial output. `None`
-/// for a box that is intact but does not read.
-fn dereference_box(
-    state: &BlockchainState,
-    global_index: i64,
-    role: BoxRole,
-) -> Result<Option<IndexedErgoBoxResponse>, String> {
-    if global_index < 0 {
-        return Err(format!(
-            "tx references negative {role:?} global index {global_index}"
-        ));
-    }
-    match state.indexer.box_by_global_index(global_index as u64) {
-        Ok(Some(b)) => build_indexed_box_response(state.network, &b).map(Some),
-        Ok(None) => Err(format!(
-            "tx references missing {role:?} box at global index {global_index}"
-        )),
-        Err(error) if error.is_unreadable_box() => Ok(None),
-        Err(error) => Err(error.to_string()),
-    }
 }
 
 /// The side of a transaction a box is on.

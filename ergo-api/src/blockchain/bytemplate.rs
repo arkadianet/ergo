@@ -47,15 +47,11 @@ pub async fn boxes_by_template_hash_handler(
     };
     let boxes = match state.indexer.template_boxes_paged(&template_hash, page) {
         Ok(value) => value,
-        Err(error) => {
-            return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
-        }
+        Err(error) => return super::index_error(&error),
     };
     let total = match state.indexer.template_total_boxes(&template_hash) {
         Ok(value) => value,
-        Err(error) => {
-            return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
-        }
+        Err(error) => return super::index_error(&error),
     };
     let items = boxes
         .iter()
