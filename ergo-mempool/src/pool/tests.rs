@@ -376,6 +376,30 @@ fn input_map_returns_inputs_across_pool() {
 }
 
 #[test]
+fn overlay_sizes_follow_materialized_rows_and_preserve_old_snapshots() {
+    let mut pool = OrderedPool::with_capacity(1_000);
+    assert_eq!(pool.input_map().capacity(), 0);
+    pool.insert(mk_entry(1, 10, &[10, 11], &[80, 81], &[]))
+        .unwrap();
+    let first = pool.input_map();
+    assert_eq!(first, pool.by_input);
+    assert!(first.capacity() < pool.by_input.capacity());
+    // The output ids in this seeded entry have no materialized boxes.
+    assert_eq!(pool.materialized_output_count(), 0);
+    assert_eq!(pool.output_map().capacity(), 0);
+
+    let inputs: Vec<_> = (100..=240).collect();
+    pool.insert(mk_entry(2, 12, &inputs, &[82], &[])).unwrap();
+    let dense = pool.input_map();
+    assert_eq!(dense, pool.by_input);
+    assert_eq!(first.len(), 2);
+    pool.remove(&digest(2));
+    assert_eq!(pool.input_map(), first);
+    assert_eq!(dense.get(&digest(240)), Some(&digest(2)));
+    pool.check_invariants();
+}
+
+#[test]
 fn input_map_empty_pool() {
     let p = OrderedPool::with_capacity(4);
     assert!(p.input_map().is_empty());

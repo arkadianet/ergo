@@ -43,11 +43,7 @@ pub(crate) struct RecheckOutputs {
 
 impl RecheckOutputs {
     pub(crate) fn new(pool: &OrderedPool) -> Self {
-        let count = pool
-            .iter_prioritized()
-            .map(|e| e.outputs.len().min(e.output_boxes.len()))
-            .sum();
-        let mut by_id = HashMap::with_capacity(count);
+        let mut by_id = HashMap::with_capacity(pool.materialized_output_count());
         for e in pool.iter_prioritized() {
             for (index, id) in e.outputs.iter().take(e.output_boxes.len()).enumerate() {
                 by_id.insert(*id, (Arc::clone(&e.output_boxes), index));

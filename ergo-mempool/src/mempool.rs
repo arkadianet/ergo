@@ -219,8 +219,7 @@ impl Mempool {
     /// `/utxo/withPool/*` overlay surface. Pool entries that don't
     /// carry materialized output boxes (e.g. in unit tests that seed
     /// the pool directly) contribute nothing. O(N) over pool size;
-    /// the publisher calls this once per `sync_tick` and stores the
-    /// result in the snapshot.
+    /// the publisher shares the result until the pool revision changes.
     pub fn pool_output_overlay(
         &self,
     ) -> std::collections::HashMap<ergo_primitives::digest::Digest32, ergo_ser::ergo_box::ErgoBox>
@@ -231,9 +230,7 @@ impl Mempool {
     /// Spent committed-box id → pool tx that spends it, for the
     /// extra-index P5 overlay (`excludeMempoolSpent` filter and
     /// `spending_tx_id` surfacing on byErgoTree/byErgoTreeHash routes).
-    /// O(N) clone over the pool's `by_input` index; the publisher
-    /// calls this once per `sync_tick` and stores the result in the
-    /// snapshot.
+    /// Copies the pool's `by_input` index once per published revision.
     pub fn pool_input_overlay(
         &self,
     ) -> std::collections::HashMap<ergo_primitives::digest::Digest32, TxId> {
