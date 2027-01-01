@@ -9,6 +9,8 @@ mod copy;
 mod receipts;
 mod rows;
 pub use convert::{Converter, Progress, Stage};
+mod space;
+pub use space::{inventory, Inventory};
 mod swap;
 pub(crate) use swap::require_settled;
 pub use swap::{recover, split, Phase};

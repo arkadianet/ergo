@@ -278,6 +278,7 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
     // comparison would have let through.
     let want_sentinel = expected_sentinel(&config);
     let mut at_tip = false;
+    let block_plan = super::block_upgrade::preflight(&db_path)?;
     if db_path.exists() {
         let found = open_state(&db_path, "peek_state_type", || StateStore::peek(&db_path))?;
         at_tip = starts_at_tip(found.last_block_unix_ms, crate::snapshot::unix_now_ms());
@@ -297,6 +298,13 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
             }
         }
     }
+    // A dirty database was recovered during the peek. Inspect it before
+    // starting any format migration.
+    let block_plan = match block_plan {
+        Some(plan) => plan,
+        None => super::block_upgrade::preflight(&db_path)?
+            .ok_or("state still needs recovery before checking upgrade space")?,
+    };
     // Mode 5 (Digest Verifier) backend selection. The digest store has
     // its own incompatible schema (digest + chain-state history
     // ledgers, no AVL+ box arena), so it cannot reuse the UTXO
@@ -348,15 +356,20 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
         config.utxo_bootstrap,
     );
     if is_mode_5 {
-        let mut store = open_state(&db_path, "open_digest_state", || {
-            ergo_state::DigestStateStore::open_with_redb_cache(
-                &db_path,
-                launch_parameters,
-                config.chain_spec.voting,
-                ergo_chain_spec::GenesisParams::for_network(config.chain_spec.network).state_digest,
-                state_redb_cache_bytes,
-            )
-        })?;
+        let mut store =
+            super::block_upgrade::open(&db_path, &data_directory_lock, block_plan, || {
+                open_state(&db_path, "open_digest_state", || {
+                    ergo_state::DigestStateStore::open_with_redb_cache(
+                        &db_path,
+                        launch_parameters.clone(),
+                        config.chain_spec.voting,
+                        ergo_chain_spec::GenesisParams::for_network(config.chain_spec.network)
+                            .state_digest,
+                        state_redb_cache_bytes,
+                    )
+                })
+            })
+            .await?;
         store.set_keep_versions(config.keep_versions);
         info!(
             path = %db_path.display(),
@@ -390,15 +403,18 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
 
     // The node hosts no wallet: opening never creates or migrates wallet
     // tables; a legacy wallet's rows are read only by the handoff.
-    let mut store = open_state(&db_path, "open_state", || {
-        StateStore::open_with_cache_budgets_launch_voting_without_wallet(
-            &db_path,
-            cache_bytes,
-            state_redb_cache_bytes,
-            launch_parameters,
-            config.chain_spec.voting,
-        )
-    })?;
+    let mut store = super::block_upgrade::open(&db_path, &data_directory_lock, block_plan, || {
+        open_state(&db_path, "open_state", || {
+            StateStore::open_with_cache_budgets_launch_voting_without_wallet(
+                &db_path,
+                cache_bytes,
+                state_redb_cache_bytes,
+                launch_parameters.clone(),
+                config.chain_spec.voting,
+            )
+        })
+    })
+    .await?;
     if let Some(cap) = config.devnet_max_block_cost {
         let genesis = store
             .active_params_at(0)?
@@ -782,6 +798,8 @@ async fn run_inner_with_backend(
         notify: Arc::clone(&shutdown_notify),
         ..Default::default()
     };
+    let block_upgrade =
+        super::block_upgrade::Worker::start(&store, &db_path, &data_directory_lock)?;
     let sync = sync_setup::setup(&config, &mut store, boot_sentinel, at_tip, &stop)?;
     let coordinator = sync.coordinator;
     let executor = sync.executor;
@@ -1289,6 +1307,7 @@ async fn run_inner_with_backend(
         // Successful boot transfers the optional shadow future into its
         // supervised RunHandle. Earlier errors drop an unstarted future.
         shadow_task_handle: sync.shadow_future.map(tokio::spawn),
+        block_upgrade,
         indexer_cancel: sync.indexer_cancel,
         indexer_task_handle: sync.indexer_task_handle,
         anchor_builder_handle,

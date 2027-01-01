@@ -28,6 +28,7 @@ macro_rules! shutdown_log {
 mod action_loop;
 mod admission;
 mod block_relay;
+mod block_upgrade;
 mod boot;
 mod event_feed;
 mod events;

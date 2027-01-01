@@ -408,3 +408,37 @@ fn a_cursor_without_its_identity_cannot_make_unconverted_rows_disappear() -> Res
     }
     Ok(())
 }
+
+#[test]
+fn inventory_is_read_only_and_charges_only_for_outstanding_phases() -> Result<()> {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state.redb");
+    assert!(!inventory(&path)?.unwrap().upgrading());
+    assert!(!path.exists());
+    seed(&path)?;
+    let old = std::fs::read(&path).unwrap();
+    let before = inventory(&path)?.unwrap();
+    assert_eq!(old, std::fs::read(&path).unwrap());
+    assert!(before.needs_swap());
+    assert_eq!(before.sections, 3);
+    assert_eq!(before.tree_bytes, 0);
+    assert_eq!(before.total(u64::MAX), u64::MAX);
+    assert!(before.copy_bytes > 0 && before.block_bytes > 0);
+    split(&path, |_| Ok(()))?;
+    let during = inventory(&path)?.unwrap();
+    assert!(!during.needs_swap());
+    assert_eq!(during.sections, 3);
+    assert_eq!(during.copy_bytes, 0);
+    assert!(during.pending && !during.verified);
+    let (db, files, mut converter) = live(&path)?;
+    advance(&mut converter)?;
+    drop((db, files, converter));
+    let ending = inventory(&path)?.unwrap();
+    assert!(ending.pending && ending.verified);
+    assert_eq!(ending.total(100), 100);
+    let (db, files, mut converter) = live(&path)?;
+    assert_eq!(converter.step()?.stage, Stage::Finished);
+    drop((db, files, converter));
+    assert!(!inventory(&path)?.unwrap().upgrading());
+    Ok(())
+}
