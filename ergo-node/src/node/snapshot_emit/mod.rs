@@ -391,12 +391,15 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
 
     // Operator event feed: diff this tick's observations against the previous
     // tick's — the single derivation site (no subsystem instrumentation).
-    // Everything consumed here is already collected above on the hot path.
+    // Reuse the dashboard tail and fill in older eligible blocks only if
+    // a catch-up crossed more heights than the tail holds.
     let api_events = {
-        let recent_tuples: Vec<(u32, String, u32, u64)> = recent_blocks
-            .iter()
-            .map(|b| (b.height, b.header_id.clone(), b.txs, b.size_bytes))
-            .collect();
+        let recent_tuples = recent_blocks::event_blocks(
+            &state.store,
+            &recent_blocks,
+            &state.event_feed_prev,
+            cs_best_header_height,
+        );
         let indexer_status = state.indexer_handle.as_ref().map(|h| {
             use ergo_indexer::{IndexerQuery, IndexerStatus};
             match h.status() {
