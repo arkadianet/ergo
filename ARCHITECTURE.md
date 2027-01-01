@@ -122,8 +122,10 @@ Three background workers hang off the loop so slow work never gates it:
   builds block candidates from a single committed redb snapshot and CAS-
   publishes them into a served cache, so candidate assembly never blocks the
   writer.
-- **The indexer poller** (`ergo-indexer`, optional) follows the committed tip
-  and writes only to its own redb file.
+- **The index worker** (`ergo-indexer`, optional) consumes applied blocks,
+  fills gaps from the committed chain and publishes a view on that branch.
+  Recent layers are reversible. The durable prefix lives in immutable files
+  named by two manifest copies. See [the index map](docs/codemap/ergo-indexer.md).
 
 `ergo-wallet-service` is transport-neutral and has no node, API, tokio, or
 axum dependency; its dependency direction is `ergo-state ->
