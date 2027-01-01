@@ -16,7 +16,6 @@ pub mod rows;
 mod seal;
 mod source;
 mod spill;
-mod transactions;
 mod window;
 
 pub use ergo_storage::index::Anchor;
