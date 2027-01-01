@@ -209,3 +209,41 @@ fn no_replacement_after_full_disk_or_sync_failure() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn unreadable_pages_in_different_lanes_are_restored_from_parity() -> Result<()> {
+    use crate::power::unreadable::during;
+    let dir = tempdir()?;
+    let path = dir.path().join("data");
+    let fixed = dir.path().join("new");
+    let f = fs::create_new(&path)?;
+    let page = PAGE as u64;
+    for i in 0..65 {
+        fs::write_all_at(&f, &path, &[i as u8 + 1; PAGE], i * page)?;
+    }
+    let seal = Seal::append(&f, &path, 65)?;
+    let original = std::fs::read(&path)?;
+    for faults in [
+        &[page + 7, 64 * page + 41][..],
+        &[page + 7, seal.parity_start() + 11],
+        &[page + 7, seal.data_len() + 3],
+        &[seal.data_len() + 2],
+        &[seal.parity_start() + 37],
+    ] {
+        during(&f, faults, || {
+            assert_eq!(seal.verify(&f).unwrap_err().raw_os_error(), Some(5));
+            seal.repair_to(&f, &fixed)?;
+            seal.verify(&File::open(&fixed)?)?;
+            assert_eq!(std::fs::read(&fixed)?, original);
+            std::fs::remove_file(&fixed)
+        })?;
+    }
+    during(&f, &[page + 7, 3 * page + 41], || {
+        assert!(seal.repair_to(&f, &fixed).is_err());
+        assert!(!fixed.try_exists()?);
+        Ok(())
+    })?;
+    assert_eq!(std::fs::read(&path)?, original);
+    Ok(())
+}

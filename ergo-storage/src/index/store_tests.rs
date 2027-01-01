@@ -445,3 +445,35 @@ fn startup_frees_orphans_before_restoring_the_other_manifest() -> Result<()> {
     assert!(m.runs().iter().all(|d| !dir.join(d.name()).exists()));
     verify(&opened.current().unwrap())
 }
+
+#[cfg(unix)]
+#[test]
+fn unreadable_sectors_during_startup_are_repaired_or_preserve_the_original_io_error() -> Result<()>
+{
+    use crate::power::unreadable::during;
+    let tmp = tempdir()?;
+    let dir = tmp.path();
+    let mut store = Store::open(dir, anchor(712), applied)?;
+    store.publish(empty(), anchor(712), 200, applied)?;
+    let m = next(&mut store)?;
+    store.publish(m.clone(), anchor(712), 200, applied)?;
+    drop(store);
+    let path = dir.join(m.files[0].name());
+    let original = fs::read(&path)?;
+    let f = std::fs::File::open(&path)?;
+    during(&f, &[7, PAGE as u64 + 1], || {
+        let err = Store::open(dir, anchor(712), applied)
+            .err()
+            .expect("one lane cannot repair two pages");
+        assert_eq!(err.raw_os_error(), Some(5));
+        assert!(!dir.join("repair.new").try_exists()?);
+        Ok(())
+    })?;
+    assert_eq!(fs::read(&path)?, original);
+    during(&f, &[PAGE as u64 + 1], || {
+        let repaired = Store::open(dir, anchor(712), applied)?;
+        verify(&repaired.current().unwrap())
+    })?;
+    assert_eq!(fs::read(&path)?, original);
+    Ok(())
+}

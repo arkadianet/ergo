@@ -79,6 +79,8 @@ fn write_all(file: &File, bytes: &[u8], at: u64) -> Result<()> {
 
 pub fn read_exact_at(file: &File, buffer: &mut [u8], at: u64) -> Result<()> {
     check_end(at, buffer.len())?;
+    #[cfg(all(unix, any(test, feature = "power-cuts")))]
+    super::power::unreadable::check(file, at, buffer.len())?;
     #[cfg(unix)]
     {
         std::os::unix::fs::FileExt::read_exact_at(file, buffer, at)
