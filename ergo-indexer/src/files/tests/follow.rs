@@ -391,6 +391,14 @@ fn grouped_box_records_check_spending_identity_and_support_full_transaction_fall
         assert_eq!(chain.reads.load(Relaxed), 5);
         assert!(records.iter().any(|b| b.is_spent()));
         assert!(records.iter().any(|b| !b.is_spent()));
+        // Mixed, out-of-order and repeated requests must keep both the
+        // output candidate and its optional proof in the original slot.
+        let slots = [0, records.len() - 1, 1, 0, records.len() - 1];
+        let page = slots.map(|i| numbers[i]);
+        assert_eq!(
+            view.boxes(&chain, &page)?,
+            slots.map(|i| records[i].clone())
+        );
         for (n, row) in numbers.into_iter().zip(records) {
             let id = row.box_data.box_id().unwrap();
             assert_eq!(row.global_index, n as i64);

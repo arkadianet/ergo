@@ -45,12 +45,11 @@ fn whole(lookup: &mut Lookup<'_>, ranges: &mut Vec<Piece>, number: u64, id: Id) 
     Ok(Layout::Full(Box::new(tx)))
 }
 
-fn plan(
+fn plan_output(
     lookup: &mut Lookup<'_>,
     ranges: &mut Vec<Piece>,
     out: OutputLocation,
-    spent: bool,
-) -> Result<Row> {
+) -> Result<Request<OutputLocation>> {
     let layout = match &out.direct {
         Some((tokens, bytes)) => {
             if !tokens.is_empty() {
@@ -61,32 +60,28 @@ fn plan(
         }
         None => whole(lookup, ranges, out.transaction, out.id)?,
     };
-    let output = Request {
+    Ok(Request {
         source: out,
         layout,
-    };
-    let input = if spent {
-        lookup.spending_input(output.source.number)?
-    } else {
-        None
-    };
-    let spend = match input {
-        None => None,
-        Some(input) => {
-            let layout = match &input.direct {
-                Some(bytes) => {
-                    need(ranges, input.body, bytes.clone());
-                    Layout::Direct
-                }
-                None => whole(lookup, ranges, input.transaction, input.id)?,
-            };
-            Some(Request {
-                source: input,
-                layout,
-            })
+    })
+}
+
+fn plan_input(
+    lookup: &mut Lookup<'_>,
+    ranges: &mut Vec<Piece>,
+    input: InputLocation,
+) -> Result<Request<InputLocation>> {
+    let layout = match &input.direct {
+        Some(bytes) => {
+            need(ranges, input.body, bytes.clone());
+            Layout::Direct
         }
+        None => whole(lookup, ranges, input.transaction, input.id)?,
     };
-    Ok((output, spend))
+    Ok(Request {
+        source: input,
+        layout,
+    })
 }
 
 pub(super) fn created(
@@ -114,7 +109,8 @@ pub(super) fn created(
 fn resolve(
     row: Row,
     writer: &mut VlqWriter,
-    mut next: impl FnMut() -> Result<Vec<u8>>,
+    mut next_output: impl FnMut() -> Result<Vec<u8>>,
+    mut next_input: impl FnMut() -> Result<Vec<u8>>,
 ) -> Result<(Id, IndexedErgoBox)> {
     let (output, spend) = row;
     let out = output.source;
@@ -124,7 +120,7 @@ fn resolve(
         Layout::Direct => {
             let mut ids = Vec::new();
             if out.direct.as_ref().is_some_and(|(r, _)| !r.is_empty()) {
-                let table = next()?;
+                let table = next_output()?;
                 let (tokens, extra) = table.as_chunks::<32>();
                 if !extra.is_empty() {
                     return Err(invalid("unaligned token table"));
@@ -132,7 +128,7 @@ fn resolve(
                 ids.extend(tokens.iter().copied().map(TokenId::from_bytes));
             }
             stored::output(
-                &next()?,
+                &next_output()?,
                 body.version,
                 &ModifierId::from_bytes(body.head),
                 &ids,
@@ -140,7 +136,8 @@ fn resolve(
             .map_err(decode)?
         }
         Layout::Full(tx) => {
-            let decoded = inspect_transaction(&next()?, body.version, &body.head, &tx.transaction)?;
+            let decoded =
+                inspect_transaction(&next_output()?, body.version, &body.head, &tx.transaction)?;
             decoded
                 .output_candidates
                 .into_iter()
@@ -153,13 +150,15 @@ fn resolve(
         let s = spend.source;
         let body = s.body;
         let input = match spend.layout {
-            Layout::Direct => {
-                stored::input(&next()?, body.version, &ModifierId::from_bytes(body.head))
-                    .map_err(decode)?
-            }
+            Layout::Direct => stored::input(
+                &next_input()?,
+                body.version,
+                &ModifierId::from_bytes(body.head),
+            )
+            .map_err(decode)?,
             Layout::Full(tx) => {
                 let decoded =
-                    inspect_transaction(&next()?, body.version, &body.head, &tx.transaction)?;
+                    inspect_transaction(&next_input()?, body.version, &body.head, &tx.transaction)?;
                 decoded
                     .inputs
                     .into_iter()
@@ -180,6 +179,16 @@ fn resolve(
     Ok((id, record))
 }
 
+// Take each piece as it is decoded, freeing the buffers as we go.
+fn pieces(bytes: &mut [Vec<u8>]) -> impl FnMut() -> Result<Vec<u8>> + '_ {
+    let mut iter = bytes.iter_mut();
+    move || {
+        iter.next()
+            .map(std::mem::take)
+            .ok_or_else(|| invalid("missing block range"))
+    }
+}
+
 impl View {
     pub(super) fn outputs(
         &self,
@@ -194,9 +203,21 @@ impl View {
             let out = lookup
                 .output(n)?
                 .ok_or_else(|| invalid("unknown box number"))?;
-            rows.push(plan(&mut lookup, &mut ranges, out, spent)?);
+            rows.push((plan_output(&mut lookup, &mut ranges, out)?, None));
         }
-        let bytes = snapshot.pieces(&ranges)?;
+        // Each lookup retains just the last directory and block. Plan the
+        // spending inputs in a second pass so adjacent outputs of a payout
+        // (and adjacent inputs of a consolidation) reuse that block.
+        let split = ranges.len();
+        if spent {
+            for (output, spend) in &mut rows {
+                if let Some(input) = lookup.spending_input(output.source.number)? {
+                    *spend = Some(plan_input(&mut lookup, &mut ranges, input)?);
+                }
+            }
+        }
+        drop(lookup);
+        let mut bytes = snapshot.pieces(&ranges)?;
         if bytes.len() != ranges.len()
             || bytes
                 .iter()
@@ -205,14 +226,12 @@ impl View {
         {
             return Err(invalid("incorrect set of block ranges"));
         }
-        let mut bytes = bytes.into_iter();
+        let (outputs, inputs) = bytes.split_at_mut(split);
+        let mut next_output = pieces(outputs);
+        let mut next_input = pieces(inputs);
         let mut writer = VlqWriter::new();
         rows.into_iter()
-            .map(|row| {
-                resolve(row, &mut writer, || {
-                    bytes.next().ok_or_else(|| invalid("missing block range"))
-                })
-            })
+            .map(|row| resolve(row, &mut writer, &mut next_output, &mut next_input))
             .collect()
     }
 
