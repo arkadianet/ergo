@@ -242,8 +242,13 @@ pub async fn enforce_status_gate(
     let behind = !state.indexer.is_caught_up();
     req.extensions_mut().insert(state.clone());
     let response = next.run(req).await;
-    if behind && response.status() == StatusCode::NOT_FOUND {
-        return syncing_envelope(&state);
+    if response.status() == StatusCode::NOT_FOUND {
+        // A health check or the handler itself may have pinned an older
+        // height just before the live index reported that it caught up.
+        let applied = u64::from(state.read.status().best_full_block_height);
+        if behind || state.indexer.indexed_height() < applied {
+            return syncing_envelope(&state);
+        }
     }
     response
 }
