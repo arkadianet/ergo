@@ -77,6 +77,27 @@ revalidation. `utxo-stats` reports live box count, serialized bytes, minimum and
 maximum box size, internal-node count/tree height, and total nanoERG as a decimal
 string. Dead arena nodes and redb page overhead are excluded.
 
+## Windows power loss
+
+When the node creates a new block file it flushes the file before committing
+a durable database reference. The Windows implementation cannot confirm
+that the parent directory entry has reached stable storage first. This
+matters during normal sync and rollover as well as an upgrade or repair.
+A sudden power loss could leave the database referring to a missing filename.
+
+* Stop the node regularly, back up the entire data directory to a separate
+  volume and run `ergo-node verify-backup`. Include any separately configured
+  paths in your backup plan. Retain a previous verified backup until the
+  new one passes verification.
+* If a referenced file is missing at startup, keep the original directory
+  intact. Never create an empty replacement or combine files from different
+  backups. Parity inside a missing file cannot recover the file itself.
+* Use `ergo-node restore` to restore a verified backup to a new directory.
+  Keep `state.redb`, its matching `blocks-<store id>/`, any unfinished
+  `old-blocks-<id>.redb` conversion and the UTXO `state.tree/` together.
+  Without a usable backup, resync in a fresh directory and preserve the
+  original wallet and configuration separately.
+
 ## Revalidating stored blocks
 
 ```sh

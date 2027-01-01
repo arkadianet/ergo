@@ -41,6 +41,11 @@ bytes, estimated requirement and any deficit. The estimate includes a
 2,000,000,000 byte reserve for live writes. Block size is estimated from
 the actual database and can vary. Leave room for other users of the volume.
 
+After an unclean shutdown, the node may need to recover `state.redb` before
+it can inspect the database. This requires at least 2,000,000,000 bytes
+free on the data volume even if conversion has already finished. A clean,
+fully upgraded store skips this startup reserve check.
+
 * A UTXO node first moves the tree into [state.tree/](state-tree-files.md)
   and verifies the root. Digest mode has no UTXO tree.
 * Before reclaiming an eligible old index the node checks its identity
@@ -104,6 +109,10 @@ Keep `state.redb`, the matching `blocks-<store id>/` and, in UTXO mode,
 extensions. Files named `p-*.blk` hold AD proofs. A pruned node can
 reclaim a file once none of its sections are needed. Never remove files
 by number, age or apparent size.
+
+On Windows keep taking verified backups of the whole stopped directory on
+another volume. The [Windows power-loss limitation](operator-recovery.md#windows-power-loss)
+also applies when normal syncing creates new block files after conversion.
 
 The optional index uses two manifest copies and immutable directory and
 run files. `ergo_index_db_bytes` measures the files named by the newest

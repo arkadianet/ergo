@@ -268,6 +268,41 @@ fn failed_sync_stops_every_writer_and_recovery_clears_only_owned_orphans() -> Re
     Ok(())
 }
 
+/// Simulate the resulting directory state, without assuming which
+/// filesystems can lose an entry during a power cut.
+#[test]
+fn a_missing_published_name_stops_recovery_without_replacing_the_file() -> Result<()> {
+    for sealed in [false, true] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        let (db, files) = attach(&path);
+        let first = section(1, 102, 1, b"original");
+        apply(&db, &files, &[first])?;
+        if sealed {
+            power::rollover(&db, Stream::Body);
+            apply(&db, &files, &[section(2, 102, 2, b"next")])?;
+        }
+        let name = files.dir.join(Stream::Body.name(1));
+        drop((files, db));
+        let saved = dir.path().join("saved");
+        std::fs::rename(&name, &saved).unwrap();
+        let db = Arc::new(Database::open(&path)?);
+        assert!(matches!(
+            BlockFiles::attach(&db, &path),
+            Err(StateError::BlockFilesIo { .. })
+        ));
+        assert!(!name.exists());
+        drop(db);
+        std::fs::rename(&saved, &name).unwrap();
+        let (db, files) = attach(&path);
+        assert_eq!(
+            sections::read_with(&db.begin_read()?, Some(&files), &first.id)?.unwrap(),
+            first.bytes
+        );
+    }
+    Ok(())
+}
+
 /// Opening a stale database image must not cut the active writer's tail.
 #[test]
 #[cfg(not(windows))]

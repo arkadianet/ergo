@@ -118,9 +118,10 @@ pub fn damage_advice(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let next = match name.as_ref() {
         "state.redb" => {
-            "restore a backup into a new directory with `ergo-node restore`, or move `state.redb` \
-             and its `state.tree/` directory together to a safe place and start the node again \
-             to sync the chain from the network"
+            "keep the original directory intact, including `state.redb`, its matching \
+             `blocks-<store id>/`, any `old-blocks-<id>.redb` and `state.tree/` if present. \
+             Restore a verified backup with `ergo-node restore` into a new directory or \
+             sync the chain from the network in a fresh directory"
         }
         "peers.redb" => "move the file away; the node learns its peers again",
         "webhooks.redb" => {

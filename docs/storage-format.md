@@ -271,6 +271,16 @@ after retirement need not delay unlinking.
 
 ### Publication and recovery
 
+**Windows directory entries.** The directory syncs below apply on Unix.
+Windows requests a full flush of each file, including its metadata. The
+node has no verified barrier that makes a new filename durable before the
+catalog commit on Windows. This applies to ordinary block writes, rollover
+and repair as well as conversion. A power loss could leave a durable
+reference to a missing file. Recovery stops if it cannot open a referenced
+file. The simulated power cuts test the publication order under the model's
+directory-sync assumption. They do not establish that guarantee on Windows.
+See [Windows backup and recovery](operator-recovery.md#windows-power-loss).
+
 1. Append data before referring to it in the same state transaction
    that advances the applied chain. A light commit may leave an unsynced
    tail. Before **any** durable commit or database close, sync all files

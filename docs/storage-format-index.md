@@ -47,6 +47,10 @@ and F are zero. A new, empty index can start without a manifest.
 
 ### Publishing a generation
 
+Directory sync has the same [Windows limitation](storage-format.md#publication-and-recovery)
+for new index files and manifest renames as for block files. Keep a complete
+backup of the state and block files. The optional index can be rebuilt from them.
+
 1. Resolve the durable applied height **and header ID**. Persist only
    complete, aligned groups of 512 blocks strictly outside the retained
    rollback window and no higher than the durable chain. Catch-up can

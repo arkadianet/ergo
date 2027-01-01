@@ -112,12 +112,23 @@ pub fn sync(file: &File, path: &Path) -> Result<()> {
     change!(path, Op::Sync(path.into()), file.sync_all())
 }
 
-/// As [`sync`], without the times of the file.
+/// Flush the file contents and length. On Windows request a full file
+/// flush, including metadata. This does not flush the parent directory.
 pub fn sync_data(file: &File, path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        sync(file, path)
+    }
+    #[cfg(not(windows))]
     change!(path, Op::Sync(path.into()), file.sync_data())
 }
 
-/// Which files a directory has. An empty path is the current directory.
+/// Persist directory entries on Unix. An empty path is the current directory.
+///
+/// On Windows this is a publication checkpoint for the fault model only.
+/// A successful file flush does not establish the durability of a new name
+/// relative to a later database commit. See the Windows recovery limitation
+/// in `docs/storage-format.md`.
 pub fn sync_dir(path: &Path) -> Result<()> {
     change!(path, Op::SyncDir(path.into()), {
         #[cfg(unix)]

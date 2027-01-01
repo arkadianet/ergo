@@ -67,7 +67,9 @@ async fn a_damaged_state_database_is_named_with_the_next_step() {
         assert!(
             error.contains("state.redb cannot be used")
                 && error.contains("ergo-node restore")
-                && error.contains("move `state.redb`")
+                && error.contains("keep the original directory intact")
+                && error.contains("`blocks-<store id>/`")
+                && error.contains("`old-blocks-<id>.redb`")
                 && error.contains("`state.tree/`"),
             "{error}"
         );
@@ -77,7 +79,7 @@ async fn a_damaged_state_database_is_named_with_the_next_step() {
 }
 
 #[tokio::test]
-async fn tree_damage_includes_recovery_advice_for_both_parts_of_the_state() {
+async fn tree_damage_includes_recovery_advice_for_the_complete_state() {
     let dir = tempfile::tempdir().unwrap();
     spawn_node(make_test_config(dir.path().to_path_buf()))
         .await
@@ -99,6 +101,7 @@ async fn tree_damage_includes_recovery_advice_for_both_parts_of_the_state() {
     for part in [
         "00000001.checkpoint",
         "state.redb cannot be used",
+        "blocks-<store id>/",
         "state.tree/",
         "ergo-node restore",
     ] {

@@ -291,10 +291,12 @@ TLS and access controls unchanged.
 
 Use a public IP or a fully qualified hostname, with an optional port.
 Omit credentials, paths (including a trailing slash), queries and fragments.
-The URL must fit in 255 bytes. At startup the node checks every address
-returned by the system resolver. A lookup failure or any local, private or
-otherwise unroutable address rejects the setting, even with
-`[peers] allow_local = true`.
+The URL must fit in 255 bytes. With the API enabled the node checks every
+address returned by the system resolver at startup. A failed lookup or
+any local, private or otherwise unroutable address stops startup, even
+with `[peers] allow_local = true`. If DNS is temporarily unavailable,
+retry when it recovers or remove `public_url` to start without advertising
+a REST address.
 
 With no `public_url`, the handshake and `/info` both omit the address,
 including on a public bind. If the API is disabled or fails to bind, the

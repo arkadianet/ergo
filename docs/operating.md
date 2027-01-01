@@ -335,6 +335,12 @@ separately. See [offline backup and restore](operator-recovery.md).
 A filesystem snapshot taken while the node runs must capture every volume
 in a single consistent snapshot. To copy ordinary files, stop the node first.
 
+**Windows.** Keep regular verified backups on another volume, including
+during normal operation after the upgrade. The node flushes new block files,
+but power loss could leave a filename missing even if the database recorded
+it. The node stops on restart if a referenced file is missing. Follow
+[Windows power-loss recovery](operator-recovery.md#windows-power-loss).
+
 ```bash
 # stop the node (see Graceful shutdown), then:
 cp -rp ./ergo-data /backup/ergo-data.$(date +%Y%m%d)
