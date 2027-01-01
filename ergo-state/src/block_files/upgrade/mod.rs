@@ -110,7 +110,7 @@ fn pending(tx: &impl Tables) -> Result<Option<Origin>> {
 }
 
 pub(super) fn has_source(tx: &impl Tables) -> Result<bool> {
-    Ok(pending(tx)?.is_some())
+    Ok(convert::state(tx)?.is_some())
 }
 
 /// The read transaction and its database share one lifetime. A missing
@@ -122,12 +122,9 @@ pub(super) struct Source {
 
 impl Source {
     pub(super) fn open(tx: &ReadTransaction, path: &Path) -> Result<Option<Arc<Self>>> {
-        let Some(origin) = pending(tx)? else {
+        let Some((origin, _, false)) = convert::state(tx)? else {
             return Ok(None);
         };
-        if catalog::meta(tx)?.is_none_or(|m| m.id != origin.store) {
-            return Err(bad("block store disagrees with attached source"));
-        }
         let previous = origin.previous(path);
         if !swap::regular(&previous)? {
             return Err(bad(&format!(

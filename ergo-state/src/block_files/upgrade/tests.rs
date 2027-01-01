@@ -367,3 +367,44 @@ fn recent_first_then_history_then_every_remaining_id_after_restart() -> Result<(
     crate::maintenance::inspect_block_files(&path, &read, || Ok(()))?;
     Ok(())
 }
+
+#[test]
+fn a_cursor_without_its_identity_cannot_make_unconverted_rows_disappear() -> Result<()> {
+    for fault in ["identity", "nonce", "premature", "conflict", "cursor"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        seed(&path)?;
+        split(&path, |_| Ok(()))?;
+        let (db, files, _) = live(&path)?;
+        let tx = crate::begin_write_qr(&db)?;
+        let origin = pending(&tx)?.unwrap();
+        let old = origin.previous(&path);
+        let mut t = tx.open_table(UPGRADE)?;
+        match fault {
+            "nonce" => {
+                tx.open_table(STATE_META)?.remove(NONCE)?;
+            }
+            "identity" => {
+                t.remove(PENDING)?;
+                t.insert("cursor", b"position".as_slice())?;
+            }
+            "premature" => {
+                t.remove(PENDING)?;
+                t.insert("verified", origin.encode().as_slice())?;
+            }
+            "conflict" => {
+                t.insert("verified", origin.encode().as_slice())?;
+            }
+            "cursor" => {
+                t.insert("cursor", b"bad".as_slice())?;
+            }
+            _ => unreachable!(),
+        }
+        drop(t);
+        tx.commit()?;
+        drop((files, db));
+        assert!(live(&path).is_err(), "{fault}");
+        assert!(old.is_file());
+    }
+    Ok(())
+}

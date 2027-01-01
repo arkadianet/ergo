@@ -212,28 +212,52 @@ fn transfer<'a>(
     Ok(batch)
 }
 
+/// Check all the conversion records together before serving any sections.
+/// The absence of a pending record alone does not prove completion.
+pub(super) fn state(tx: &impl Tables) -> Result<Option<(Origin, Cursor, bool)>> {
+    let (origin, draining) = match (pending(tx)?, verified(tx)?) {
+        (None, None) => {
+            if let Some(t) = tx.table(UPGRADE)? {
+                if !t.is_empty()? {
+                    return Err(bad("block conversion lost its source identity"));
+                }
+            }
+            return Ok(None);
+        }
+        (Some(o), None) => (o, false),
+        (None, Some(o)) => (o, true),
+        _ => return Err(bad("conflicting conversion records")),
+    };
+    let meta = tx
+        .table(STATE_META)?
+        .ok_or_else(|| bad("missing state metadata during block conversion"))?;
+    if meta.get(NONCE)?.is_none_or(|n| n.value() != origin.nonce) {
+        return Err(bad("wrong original nonce during block conversion"));
+    }
+    drop(meta);
+    if catalog::meta(tx)?.is_none_or(|m| m.id != origin.store) {
+        return Err(bad("block store disagrees with attached source"));
+    }
+    let cursor = Cursor::load(tx, origin)?;
+    if draining != (cursor.group == receipts::GROUPS)
+        || draining && (cursor.scanned != origin.sections || cursor.ordered != origin.height)
+    {
+        return Err(bad("source release before final verification"));
+    }
+    Ok(Some((origin, cursor, draining)))
+}
+
 impl Converter {
     /// Only a live, attached state store may run the converter.
     pub fn open(db: Arc<Database>, path: &Path) -> Result<Option<Self>> {
         let tx = db.begin_read()?;
-        let (origin, draining) = match (pending(&tx)?, verified(&tx)?) {
-            (None, None) => return Ok(None),
-            (Some(o), None) => (o, false),
-            (None, Some(o)) => (o, true),
-            _ => return Err(bad("conflicting conversion records")),
+        let Some((origin, cursor, draining)) = state(&tx)? else {
+            return Ok(None);
         };
         let files =
             super::super::of(&db).ok_or_else(|| bad("conversion needs the state file writer"))?;
         if files.id != origin.store || path.parent() != files.dir.parent() {
             return Err(bad("wrong state database for conversion"));
-        }
-        let cursor = Cursor::load(&tx, origin)?;
-        if draining
-            && (cursor.scanned != origin.sections
-                || cursor.group != receipts::GROUPS
-                || cursor.ordered != origin.height)
-        {
-            return Err(bad("source release before final verification"));
         }
         Ok(Some(Self {
             db,

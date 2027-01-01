@@ -107,12 +107,18 @@ pub fn recover(path: &Path) -> Result<bool> {
     if !live && !moved {
         return Err(bad("neither state database survived the block swap"));
     }
-    let original = if moved { &old } else { path };
-    // An interrupted copy may have left a dirty original. Open it
-    // exclusively for redb recovery before requiring a read-only handle.
-    let db = Database::builder().set_cache_size(CACHE).open(original)?;
-    origin.check(&db.begin_read()?)?;
-    drop(db);
+    if moved {
+        // The original was closed before the first rename. Never dirty
+        // the source when restarting after a later directory operation.
+        let db = Database::builder()
+            .set_cache_size(CACHE)
+            .open_read_only(&old)?;
+        origin.check(&db.begin_read()?)?;
+    } else {
+        // An interruption during copying can leave the original dirty.
+        let db = Database::builder().set_cache_size(CACHE).open(path)?;
+        origin.check(&db.begin_read()?)?;
+    }
     if live && moved {
         let db = Database::builder()
             .set_cache_size(CACHE)
