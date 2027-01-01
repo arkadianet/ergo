@@ -412,6 +412,73 @@ fn grouped_box_records_check_spending_identity_and_support_full_transaction_fall
 }
 
 #[test]
+fn variable_length_payouts_and_proofs_agree_with_point_reads_in_both_directions() -> Result<()> {
+    use ergo_ser::{
+        input::{ContextExtension, SpendingProof},
+        token::Token,
+    };
+    let k = token_id();
+    let payout = Transaction {
+        inputs: vec![input(k)],
+        data_inputs: vec![],
+        output_candidates: (0..9)
+            .map(|i| {
+                let tokens = if i % 2 == 0 {
+                    vec![Token {
+                        token_id: k,
+                        amount: 1 << i,
+                    }]
+                } else {
+                    vec![]
+                };
+                candidate(TREE_A, tokens)
+            })
+            .collect(),
+    };
+    let spend = Transaction {
+        inputs: (0..9)
+            .map(|i| {
+                let mut s = input(box_id(&payout, i));
+                s.spending_proof = SpendingProof::new(
+                    vec![i as u8; usize::from(i) * 33],
+                    ContextExtension::empty(),
+                )
+                .unwrap();
+                s
+            })
+            .collect(),
+        data_inputs: vec![],
+        output_candidates: vec![candidate(TREE_B, vec![]), candidate(TREE_A, vec![])],
+    };
+    let mut chain = Branch::default();
+    let block = make_block(Tip::default(), vec![payout, spend], 1);
+    let at = Anchor {
+        height: 1,
+        head: hash(&block.header),
+    };
+    chain.blocks.insert(at.head, block);
+    chain.anchors.push((at, k));
+    chain.durable = 1;
+    let dir = tempfile::tempdir()?;
+    let mut task = chain.follower(dir.path(), &Feed::new(0))?;
+    task.step(&chain, 1)?;
+    let view = task.publication().pin(&chain, 0)?.unwrap();
+    assert_eq!(view.tip().next_box, 11);
+    assert!(view.lookup().output(8)?.unwrap().direct.is_some());
+    assert!(view.lookup().spending_input(8)?.unwrap().direct.is_some());
+    let mut order: Vec<_> = (0..11).collect();
+    order.extend((0..11).rev());
+    order.extend([0, 7, 7, 8, 7, 3, 4, 6]);
+    let expected = order
+        .iter()
+        .map(|n| Ok(view.boxes(&chain, &[*n])?.pop().unwrap()))
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(view.boxes(&chain, &order)?, expected);
+    assert!(view.boxes(&chain, &[9, 10, 11]).is_err());
+    Ok(())
+}
+
+#[test]
 fn the_directory_cannot_bind_a_proof_from_a_different_box() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut chain = Branch::default();

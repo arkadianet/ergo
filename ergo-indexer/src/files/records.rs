@@ -198,10 +198,11 @@ impl View {
     ) -> Result<Vec<(Id, IndexedErgoBox)>> {
         let mut lookup = self.lookup();
         let mut ranges = Vec::new();
-        let mut rows = Vec::with_capacity(numbers.len());
+        let mut rows: Vec<Row> = Vec::with_capacity(numbers.len());
         for &n in numbers {
+            let prior = rows.last().map(|(out, _)| &out.source);
             let out = lookup
-                .output(n)?
+                .output_after(n, prior)?
                 .ok_or_else(|| invalid("unknown box number"))?;
             rows.push((plan_output(&mut lookup, &mut ranges, out)?, None));
         }
@@ -211,7 +212,11 @@ impl View {
         let split = ranges.len();
         if spent {
             self.visit_spends(numbers, |slot, tx, ordinal| {
-                let input = lookup.input_at(numbers[slot], tx, ordinal)?;
+                let prior = rows[..slot]
+                    .last()
+                    .and_then(|(_, s)| s.as_ref())
+                    .map(|s| &s.source);
+                let input = lookup.input_at(numbers[slot], tx, ordinal, prior)?;
                 rows[slot].1 = Some(plan_input(&mut lookup, &mut ranges, input)?);
                 Ok(())
             })?;

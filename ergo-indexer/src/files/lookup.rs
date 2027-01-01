@@ -72,6 +72,18 @@ impl View {
     }
 }
 
+// Transaction::positions checked the lengths of the entire transaction
+// for the preceding request. Walk one step in that same layout instead
+// of rescanning both lists for every output or spending input.
+fn adjacent(before: u16, bytes: &Range<u32>, now: u16, length: u32) -> Option<Range<u32>> {
+    match i32::from(now) - i32::from(before) {
+        -1 => Some(bytes.start.checked_sub(length)?..bytes.start),
+        0 => Some(bytes.clone()),
+        1 => Some(bytes.end..bytes.end.checked_add(length)?),
+        _ => None,
+    }
+}
+
 impl Lookup<'_> {
     fn numbered(&mut self, number: u64, boxes: bool) -> Result<Option<At<'_>>> {
         let limit = |t: super::Tip| if boxes { t.next_box } else { t.next_tx };
@@ -171,25 +183,44 @@ impl Lookup<'_> {
     }
 
     pub fn output(&mut self, number: u64) -> Result<Option<OutputLocation>> {
+        self.output_after(number, None)
+    }
+
+    /// The previous location must come from this page in the pinned view.
+    pub(super) fn output_after(
+        &mut self,
+        number: u64,
+        previous: Option<&OutputLocation>,
+    ) -> Result<Option<OutputLocation>> {
         let Some(at) = self.numbered(number, true)? else {
             return Ok(None);
         };
         let (i, ordinal) = at.block.output(relative(number, at.first_box)?)?;
         let (tx, bytes) = at.block.transaction(i)?;
-        let direct = match tx.positions(bytes.start)? {
-            Some(p) => Some((p.token_table.clone(), p.output(ordinal)?)),
-            None => None,
+        let transaction = at
+            .first_tx
+            .checked_add(i as u64)
+            .ok_or_else(|| invalid("transaction number overflow"))?;
+        let ordinal = u16::try_from(ordinal).map_err(|_| invalid("output ordinal overflow"))?;
+        let nearby = previous
+            .filter(|p| p.transaction == transaction && p.body == at.hint && p.id == tx.id)
+            .and_then(|p| {
+                let (table, range) = p.direct.as_ref()?;
+                let len = tx.outputs[usize::from(ordinal)];
+                Some((table.clone(), adjacent(p.ordinal, range, ordinal, len)?))
+            });
+        let direct = match nearby {
+            Some(pair) => Some(pair),
+            None => match tx.positions(bytes.start)? {
+                Some(p) => Some((p.token_table.clone(), p.output(usize::from(ordinal))?)),
+                None => None,
+            },
         };
         Ok(Some(OutputLocation {
             body: at.hint,
             number,
-            ordinal: ordinal
-                .try_into()
-                .map_err(|_| invalid("output ordinal overflow"))?,
-            transaction: at
-                .first_tx
-                .checked_add(i as u64)
-                .ok_or_else(|| invalid("transaction number overflow"))?,
+            ordinal,
+            transaction,
             id: tx.id,
             direct,
         }))
@@ -231,7 +262,7 @@ impl Lookup<'_> {
     pub fn spending_input(&mut self, number: u64) -> Result<Option<InputLocation>> {
         self.view
             .spent(number)?
-            .map(|(tx, ordinal)| self.input_at(number, tx, ordinal))
+            .map(|(tx, ordinal)| self.input_at(number, tx, ordinal, None))
             .transpose()
     }
 
@@ -240,6 +271,7 @@ impl Lookup<'_> {
         number: u64,
         transaction: u64,
         ordinal: u16,
+        previous: Option<&InputLocation>,
     ) -> Result<InputLocation> {
         let at = self
             .numbered(transaction, false)?
@@ -253,10 +285,16 @@ impl Lookup<'_> {
         if input.number != number {
             return Err(invalid("spending input refers to another box"));
         }
-        let direct = tx
-            .positions(bytes.start)?
-            .map(|p| p.input(usize::from(ordinal)))
-            .transpose()?;
+        let nearby = previous
+            .filter(|p| p.transaction == transaction && p.body == at.hint && p.id == tx.id)
+            .and_then(|p| adjacent(p.ordinal, p.direct.as_ref()?, ordinal, input.length));
+        let direct = match nearby {
+            Some(range) => Some(range),
+            None => tx
+                .positions(bytes.start)?
+                .map(|p| p.input(usize::from(ordinal)))
+                .transpose()?,
+        };
         Ok(InputLocation {
             body: at.hint,
             ordinal,
