@@ -87,6 +87,76 @@ const WIDE: SectionRemovalLimits = SectionRemovalLimits {
     ..ONE_HEIGHT
 };
 
+/// A peer supplied the proof while height one was the best header. The
+/// second header is available for selection before or after application.
+fn staged_proof(path: &std::path::Path) -> (StateStore, [u8; 32], [u8; 32]) {
+    use ergo_ser::modifier_id::{compute_section_id, TYPE_AD_PROOFS};
+    let mut store = StateStore::open(path).unwrap();
+    store.initialize_genesis(&[]).unwrap();
+    store.set_ad_proofs_suffix_length(Some(0), true);
+    for height in 1..=2 {
+        let (_, id, bytes) = header_at(height);
+        store.store_header(&id, &bytes).unwrap();
+        store
+            .promote_header_to_height_index_for_test(height, &id)
+            .unwrap();
+    }
+    let (_, first, _) = header_at(1);
+    store.chain_state.best_header_height = 1;
+    store.chain_state.best_header_id = first;
+    let proof = compute_section_id(TYPE_AD_PROOFS, &first, &[1; 32]);
+    let bytes = [first.as_slice(), &[7; 64]].concat();
+    store
+        .receive_block_section(proof, bytes.clone(), TYPE_AD_PROOFS)
+        .unwrap();
+    assert_eq!(store.block_files.pending(&proof), Some(bytes));
+    (store, first, proof)
+}
+
+#[test]
+fn an_expired_download_is_released_without_publishing_it() {
+    for pipeline in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, first, proof) = staged_proof(&dir.path().join("db"));
+        store.chain_state.best_header_height = 2;
+        store.chain_state.best_header_id = header_at(2).1;
+        if pipeline {
+            store.enable_persist_pipeline(4).unwrap();
+        }
+        let root = store.root_digest();
+        store.apply_block_unchecked(1, &first, &root, &[]).unwrap();
+        store.flush_persist_pipeline().unwrap();
+        assert!(store.block_files.pending(&proof).is_none());
+        assert!(store.get_block_section(&proof).unwrap().is_none());
+    }
+}
+
+#[test]
+fn a_proof_expiring_while_the_worker_is_delayed_is_swept_after_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, first, proof) = staged_proof(&dir.path().join("db"));
+    store.enable_persist_pipeline(4).unwrap();
+    let root = store.root_digest();
+    // Hold the writer to make the interleaving deterministic. The proof
+    // still qualifies at apply time but expires before publication.
+    let db = store.db_arc();
+    let guard = crate::begin_write_qr(&db).unwrap();
+    store.apply_block_unchecked(1, &first, &root, &[]).unwrap();
+    store.chain_state.best_header_height = 2;
+    store.chain_state.best_header_id = header_at(2).1;
+    assert_eq!(store.height(), 1);
+    assert_eq!(store.persistence_progress().unwrap().committed_jobs, 0);
+    assert_eq!(store.remove_expired_ad_proofs(WIDE).unwrap(), 0);
+    assert_eq!(store.ad_proof_scan_position(), 1);
+    guard.abort().unwrap();
+    store.flush_persist_pipeline().unwrap();
+    assert!(store.block_files.pending(&proof).is_none());
+    assert!(store.get_block_section(&proof).unwrap().is_some());
+    assert_eq!(store.remove_expired_ad_proofs(WIDE).unwrap(), 1);
+    assert_eq!(store.ad_proof_scan_position(), 2);
+    assert!(store.get_block_section(&proof).unwrap().is_none());
+}
+
 #[test]
 fn sections_below_the_floor_are_removed_in_steps() {
     let dir = tempfile::tempdir().unwrap();

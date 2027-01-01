@@ -369,8 +369,8 @@ pub(crate) struct PersistJob {
     /// is an epoch start). Computed in the sync layer (block_proc)
     /// before the job is queued.
     pub voted_params_row: Option<ergo_validation::ActiveProtocolParameters>,
-    /// Id and bytes of the block's AD proof section, if the store keeps it.
-    pub ad_proofs_section: Option<crate::store::AdProofsRow>,
+    /// Which AD proof was eligible for publication when the block was applied.
+    pub proof: crate::block_files::AppliedProof,
     /// Exact wire bytes, pinned until the worker finishes publication.
     pub downloads: crate::block_files::Downloads,
 }
@@ -1723,11 +1723,7 @@ impl PersistPipeline {
         // 9. Publish the batch's sections in the same transaction. Even
         // an empty batch of sections may make earlier light writes durable.
         let inputs = jobs.iter().flat_map(|job| {
-            crate::block_files::applied_inputs(
-                &job.downloads,
-                job.ad_proofs_section.as_ref(),
-                job.height,
-            )
+            crate::block_files::applied_inputs(&job.downloads, &job.proof, job.height)
         });
         let appended = crate::store::sections::publish(
             &write_txn,
@@ -1844,7 +1840,7 @@ mod tests {
             prune_below: None,
             parent_header_id: [0u8; 32],
             voted_params_row: None,
-            ad_proofs_section: None,
+            proof: crate::block_files::AppliedProof::Omit,
             downloads: vec![],
         }
     }

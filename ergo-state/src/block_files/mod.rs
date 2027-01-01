@@ -24,7 +24,7 @@ mod tests;
 pub(crate) use read::{Lookup, Request};
 pub mod upgrade;
 mod waiting;
-pub(crate) use waiting::{applied_inputs, Download, Downloads};
+pub(crate) use waiting::{applied_inputs, AppliedProof, Download, Downloads};
 mod write;
 pub(crate) use write::{Batch, Input};
 

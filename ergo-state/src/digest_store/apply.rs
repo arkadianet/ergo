@@ -164,7 +164,11 @@ impl DigestStateStore {
         let batch = crate::store::sections::publish(
             &write_txn,
             Some(&self.block_files),
-            crate::block_files::applied_inputs(&downloads, None, new_height),
+            crate::block_files::applied_inputs(
+                &downloads,
+                &crate::block_files::AppliedProof::Downloaded,
+                new_height,
+            ),
             true,
             durable,
         )?;

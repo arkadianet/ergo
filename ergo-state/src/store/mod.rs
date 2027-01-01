@@ -4230,6 +4230,7 @@ impl StateStore {
         };
         let undo_kb = undo_size as f64 / 1024.0;
         let downloads = self.block_files.downloads(header_id);
+        let proof = self.proof_for_publication(height, ad_proofs_section, &downloads);
 
         // --- Pipeline path: send to background thread ---
         if let Some(ref pipeline) = self.persist_pipeline {
@@ -4254,7 +4255,7 @@ impl StateStore {
                 prune_below,
                 parent_header_id,
                 voted_params_row,
-                ad_proofs_section,
+                proof,
                 downloads,
             };
 
@@ -4476,8 +4477,7 @@ impl StateStore {
             })?;
         }
 
-        let inputs =
-            crate::block_files::applied_inputs(&downloads, ad_proofs_section.as_ref(), height);
+        let inputs = crate::block_files::applied_inputs(&downloads, &proof, height);
         let appended = sections::publish(
             &write_txn,
             Some(&self.block_files),

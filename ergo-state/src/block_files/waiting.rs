@@ -235,19 +235,31 @@ impl BlockFiles {
     }
 }
 
-/// Return the exact delivered bytes, except when application itself
-/// generated the proof that the caller elected to keep.
+/// An absent generated proof can mean either that the node needs the
+/// downloaded proof (digest mode), or that no proof should be retained.
+pub(crate) enum AppliedProof {
+    Generated(crate::store::AdProofsRow),
+    Downloaded,
+    Omit,
+}
+
+/// Preserve all downloads until commit, including those left out of
+/// publication. The writer releases the entire batch together afterwards.
 pub(crate) fn applied_inputs<'a>(
     downloads: &'a Downloads,
-    proof: Option<&'a crate::store::AdProofsRow>,
+    proof: &'a AppliedProof,
     height: u32,
 ) -> impl Iterator<Item = Input<'a>> {
     use ergo_ser::modifier_id::TYPE_AD_PROOFS;
+    let generated = match proof {
+        AppliedProof::Generated(row) => Some(row),
+        AppliedProof::Downloaded | AppliedProof::Omit => None,
+    };
     downloads
         .iter()
-        .filter(move |s| s.kind != TYPE_AD_PROOFS || proof.is_none())
+        .filter(move |s| s.kind != TYPE_AD_PROOFS || matches!(proof, AppliedProof::Downloaded))
         .map(|s| s.input())
-        .chain(proof.map(move |(id, bytes)| Input {
+        .chain(generated.map(move |(id, bytes)| Input {
             id: *id,
             bytes,
             kind: TYPE_AD_PROOFS,
