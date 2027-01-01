@@ -314,6 +314,18 @@ pub enum ConnectionError {
     BudgetClosed,
 }
 
+// Grow geometrically only when the next admitted read no longer fits.
+// In particular, a one-byte read must not resize an already roomy buffer.
+fn reserve_body(buf: &mut Vec<u8>, chunk: usize, want: usize) {
+    let needed = buf.len().saturating_add(chunk);
+    if needed > buf.capacity() {
+        // Keep the existing wire and admission bounds, even for a peer
+        // that sends a large frame's header and nothing else.
+        let target = want.min(needed.saturating_mul(2));
+        buf.reserve_exact(target - buf.len());
+    }
+}
+
 impl Connection {
     /// Wrap a TcpStream for P2P communication.
     pub fn new(stream: TcpStream, magic: [u8; 4]) -> Self {
@@ -616,13 +628,7 @@ impl Connection {
                         }
                     }
 
-                    // Grow toward the frame, never past it and never more
-                    // than about twice what has been admitted: 13 wire
-                    // bytes must not be able to reserve 8 MB.
-                    let target = want.min(got.saturating_add(chunk).saturating_mul(2));
-                    if target > self.read_buf.capacity() {
-                        self.read_buf.reserve_exact(target - got);
-                    }
+                    reserve_body(&mut self.read_buf, chunk, want);
 
                     // Per-progress: the deadline restarts on every byte a
                     // slow-but-honest peer delivers. Until the first body
@@ -960,6 +966,28 @@ mod tests {
         let frame = server.read_frame_body().await.unwrap();
         assert_eq!(frame.code, 33);
         assert_eq!(frame.payload, payload);
+    }
+
+    #[test]
+    fn short_reads_use_existing_capacity_before_growing_the_frame() {
+        let want = framing::wire_len(MAX_PAYLOAD_SIZE);
+        let mut buf = vec![0; HEADER_LENGTH];
+        let mut grows = 0;
+        while buf.len() < want {
+            let chunk = (want - buf.len()).min(READ_BUF_SIZE);
+            let before = buf.capacity();
+            reserve_body(&mut buf, chunk, want);
+            assert!(buf.capacity() >= buf.len() + chunk);
+            if before >= buf.len() + chunk {
+                assert_eq!(buf.capacity(), before);
+            } else {
+                grows += 1;
+            }
+            // Fragment the first chunk, then deliver the remaining chunks.
+            let n = if buf.len() < READ_BUF_SIZE { 1 } else { chunk };
+            buf.resize(buf.len() + n, 0);
+        }
+        assert!(grows <= 8, "{grows} reservations for a single frame");
     }
 
     /// The body phase reserves for exactly the frame it is completing and
