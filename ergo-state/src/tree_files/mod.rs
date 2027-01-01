@@ -345,12 +345,22 @@ impl Layer {
     }
 }
 
+/// Captured with the redb writer held. A delayed notification cannot
+/// make later commits, or the same sequence in a new tree, durable.
+#[derive(Clone, Copy)]
+pub(crate) struct Committed {
+    store: StoreId,
+    tip: TreeTip,
+}
+
 struct Index {
     base: Arc<Base>,
     /// The journals after the checkpoint, oldest first. The last one grows.
     layers: Vec<Arc<Layer>>,
     /// The last record whose commit is done.
     tip: TreeTip,
+    /// Last successful durable tree commit or covered deferred commit.
+    durable: Option<TreeTip>,
     /// How many readers are at which record.
     readers: BTreeMap<u64, usize>,
 }
@@ -673,6 +683,7 @@ impl TreeFiles {
                     &row.store,
                 )?),
                 layers: Vec::new(),
+                durable: None,
                 tip: TreeTip {
                     seq: row.seq,
                     block: BlockState {
@@ -773,6 +784,7 @@ impl TreeFiles {
             }
         }
         index.tip = tip;
+        index.durable = Some(tip);
         drop(index);
         Ok(store)
     }
@@ -999,15 +1011,32 @@ impl TreeFiles {
 
     /// The last record whose commit is done. Read it with the write
     /// transaction open that makes everything before it durable.
-    pub(crate) fn committed(&self) -> u64 {
-        self.current().map_or(0, |store| store.index().tip.seq)
+    pub(crate) fn committed(&self) -> Option<Committed> {
+        self.current().map(|store| Committed {
+            store: store.id,
+            tip: store.index().tip,
+        })
     }
 
-    /// Call after a durable commit that covers record `seq`. Starts the next
-    /// checkpoint when it is due.
-    pub(crate) fn durable_up_to(self: &Arc<Self>, seq: u64) {
+    pub(crate) fn durable_block(&self) -> Option<BlockState> {
+        self.current()?.index().durable.map(|tip| tip.block)
+    }
+
+    /// Called after the covering transaction succeeds. Order updates
+    /// by journal sequence, including rollbacks to a lower height.
+    pub(crate) fn durable_up_to(self: &Arc<Self>, record: Option<Committed>) {
+        let Some(record) = record else { return };
         if let Ok(writer) = self.lock_writer() {
-            self.checkpoint_if_due(&writer, Some(seq));
+            let Some(store) = self.current().filter(|s| s.id == record.store) else {
+                return;
+            };
+            {
+                let mut index = store.index_mut();
+                if index.durable.is_none_or(|t| t.seq < record.tip.seq) {
+                    index.durable = Some(record.tip);
+                }
+            }
+            self.checkpoint_if_due(&writer, Some(record.tip.seq));
         }
     }
 
@@ -1151,6 +1180,7 @@ impl TreeFiles {
                 base: Arc::new(writer.finish()?),
                 layers: Vec::new(),
                 tip,
+                durable: Some(tip),
                 readers: BTreeMap::new(),
             }),
             checkpoints: Mutex::default(),
@@ -1271,6 +1301,9 @@ impl Pending<'_> {
         let first_reader = {
             let mut index = self.store.index_mut();
             index.tip = self.tip;
+            if durable {
+                index.durable = Some(self.tip);
+            }
             // Readers from before this journal do not look into it.
             let mut readers = index.readers.range(self.layer.after.seq..);
             readers.next().map(|(seq, _)| *seq)

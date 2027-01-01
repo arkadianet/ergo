@@ -99,7 +99,7 @@ pub(super) fn process_block_utxo(
     };
     let mut unproven = false;
     let result = run(store, Some(&mut unproven));
-    match result {
+    let mut processed = match result {
         // The block's proof was not looked at, and it is checked before all
         // that failed here: a block is refused only after its proof was built
         // from the parent state, and for the first reason that applies.
@@ -122,7 +122,14 @@ pub(super) fn process_block_utxo(
             result
         }
         result => result,
-    }
+    }?;
+    processed.source = Some(super::AppliedBlock {
+        header_id: processed.header_id,
+        height: processed.height,
+        header: block.header_bytes,
+        transactions: block.transaction_bytes,
+    });
+    Ok(processed)
 }
 
 /// Whether another validation of the block would end with this error. A failed
@@ -154,6 +161,7 @@ struct StoredBlock {
     header: Header,
     expected: ExpectedSections,
     transactions: BlockTransactions,
+    transaction_bytes: Vec<u8>,
     /// The curve points of each transaction, noted while it was read.
     group_elements: Vec<Vec<[u8; 33]>>,
     extension: Extension,
@@ -215,6 +223,7 @@ impl StoredBlock {
             header,
             expected,
             transactions,
+            transaction_bytes: bt_bytes,
             group_elements,
             extension,
             started,
@@ -276,6 +285,7 @@ fn run_block_utxo(
             header_id: *header_id,
             height,
             checked_header: None,
+            source: None,
         });
     }
 
@@ -689,6 +699,7 @@ fn run_block_utxo(
         header_id: *header_id,
         height,
         checked_header: Some(validated_header),
+        source: None,
     })
 }
 

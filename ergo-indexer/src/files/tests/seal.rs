@@ -12,18 +12,16 @@ pub(super) fn fill(index: &mut Index, end: u32, fork: bool) -> Result<Vec<Id>> {
     let mut heads = vec![index.window().tip().anchor.head];
     while index.window().tip().anchor.height < end {
         let tip = index.window().tip();
-        let input_id = match index.window().layers().back() {
-            None if tip.anchor.height == 0 => token_id(),
+        let input_id = match tip.anchor.height {
+            0 => token_id(),
             _ => {
                 let head = index.view();
-                let id = if let Some(layer) = head.layers().last() {
-                    layer.block.transactions[0].id
-                } else {
-                    let g = head.prefix().generation().unwrap();
-                    let d = *g.manifest().directories().last().unwrap();
-                    let directory = ergo_storage::index::Directory::open(g.read(d)?)?;
-                    directory.get(tip.anchor.height, 4096)?.block.transactions[0].id
-                };
+                let id = head
+                    .lookup()
+                    .transaction(tip.next_tx - 1)?
+                    .unwrap()
+                    .transaction
+                    .id;
                 let mut w = ergo_primitives::writer::VlqWriter::new();
                 let row = rows::balance(
                     crate::test_fixtures::tree_id(TREE_A).as_bytes(),
@@ -67,10 +65,8 @@ pub(super) fn fill(index: &mut Index, end: u32, fork: bool) -> Result<Vec<Id>> {
         };
         let output = box_id(&tx, 0);
         let block = make_block(tip, vec![tx], 1);
-        assert!(index.apply(&[*token_id().as_bytes()], block.source())?);
-        assert!(index.window().layers().back().unwrap().live
-            [&rows::key(rows::BOX, output.as_bytes())]
-            .is_some());
+        index.apply(&[*token_id().as_bytes()], block.source())?;
+        assert!(index.view().live_box(output.as_bytes())?.is_some());
         heads.push(hash(&block.header));
     }
     Ok(heads)
@@ -218,5 +214,79 @@ fn failed_build_or_second_manifest_never_discards_unsealed_changes() -> Result<(
         let recovered = Index::open(dir.path(), durable, 32 << 20, applied)?;
         assert_eq!(recovered.window().tip().anchor, durable);
     }
+    Ok(())
+}
+
+#[test]
+fn first_manifest_write_failure_can_release_the_entire_private_seal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut index = Index::open(dir.path(), Anchor::default(), 32 << 20, |_| Ok(None))?;
+    let ids = fill(&mut index, GROUP, false)?;
+    let durable = anchor(GROUP, &ids);
+    let applied = |h: u32| Ok(Some(ids[h as usize]));
+    let watch = Watch::start(dir.path());
+    watch.fail(Fault::Write("MANIFEST.new", 0));
+    assert!(index.seal(durable, 0, false, applied).is_err());
+    assert_eq!(watch.faults_left(), 0);
+    // No manifest may refer to these files, so recovery must not need
+    // another write to a full volume.
+    watch.fail(Fault::Write("MANIFEST.new", 0));
+    index.recover(durable, 0, applied)?;
+    assert_eq!(watch.faults_left(), 1);
+    assert_eq!(index.window().base(), Tip::default());
+    assert_eq!(index.view().tip().anchor, durable);
+    assert!(std::fs::read_dir(dir.path())?.all(|p| p.unwrap().file_name() == "LOCK"));
+    drop(watch);
+    assert_eq!(index.seal(durable, 0, false, applied)?, GROUP);
+    Ok(())
+}
+
+#[test]
+fn retry_and_merge_after_a_small_rollback_still_check_both_chain_ids() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut index = Index::open(dir.path(), Anchor::default(), 32 << 20, |_| Ok(None))?;
+    let end = 2 * GROUP + 200;
+    let ids = fill(&mut index, end, false)?;
+    let durable = anchor(end, &ids);
+    let applied = |h: u32| Ok(Some(ids[h as usize]));
+    assert_eq!(index.seal(durable, 200, false, applied)?, GROUP);
+    let watch = Watch::start(dir.path());
+    watch.fail(Fault::Write("MANIFEST.new", 1));
+    assert!(index.seal(durable, 200, false, applied).is_err());
+    assert_eq!(watch.faults_left(), 0);
+    let shorter = anchor(end - 10, &ids);
+    let wrong = |h: u32| {
+        if h == 2 * GROUP {
+            Ok(Some([99; 32]))
+        } else {
+            applied(h)
+        }
+    };
+    assert!(index.recover(shorter, 200, wrong).is_err());
+    let mut other = shorter;
+    other.head[0] ^= 1;
+    assert!(index.recover(other, 200, applied).is_err());
+    assert!(index
+        .recover(anchor(2 * GROUP - 1, &ids), 200, applied)
+        .is_err());
+    index.recover(shorter, 200, applied)?;
+    assert_eq!(index.window().base().anchor, anchor(2 * GROUP, &ids));
+    index.rollback(shorter)?;
+    let job = index.next_merge()?.unwrap().build()?;
+    assert!(index.publish_merge(job, shorter, 200, wrong).is_err());
+    index.recover(shorter, 200, applied)?;
+    let job = index.next_merge()?.unwrap().build()?;
+    index.publish_merge(job, shorter, 200, applied)?;
+    assert_eq!(
+        index
+            .view()
+            .prefix()
+            .generation()
+            .unwrap()
+            .manifest()
+            .runs()
+            .len(),
+        1
+    );
     Ok(())
 }

@@ -66,7 +66,7 @@ pub struct IndexerHandle {
     inner: Arc<HandleInner>,
     /// Only request handles pin a transaction. Constructing the handle does
     /// no I/O. The first database read opens the transaction.
-    request: Option<OnceLock<Result<RequestView, IndexerReadError>>>,
+    request: Option<OnceLock<RequestView>>,
 }
 
 #[derive(Clone, Debug)]
@@ -101,14 +101,15 @@ impl IndexerHandle {
         let Some(request) = &self.request else {
             return open();
         };
-        let view = request.get_or_init(|| {
-            let reader = open()?;
-            let height = reader.read_meta().map_err(read_error)?.indexed_height;
-            Ok(RequestView { reader, height })
-        });
-        view.as_ref()
-            .map(|view| view.reader.clone())
-            .map_err(Clone::clone)
+        if let Some(view) = request.get() {
+            return Ok(view.reader.clone());
+        }
+        // Migration can finish between the confirmed and pool lookups.
+        // Pin the first successful open, leaving failures retryable.
+        let reader = open()?;
+        let height = reader.read_meta().map_err(read_error)?.indexed_height;
+        let view = request.get_or_init(|| RequestView { reader, height });
+        Ok(view.reader.clone())
     }
 
     fn read<T>(
@@ -427,7 +428,7 @@ impl IndexerQuery for IndexerHandle {
     }
 
     fn indexed_height(&self) -> u64 {
-        if let Some(Ok(view)) = self.request.as_ref().and_then(OnceLock::get) {
+        if let Some(view) = self.request.as_ref().and_then(OnceLock::get) {
             return view.height;
         }
         // Recover from a poisoned lock rather than propagating the
@@ -827,6 +828,19 @@ impl IndexerQuery for IndexerHandle {
         })
     }
 
+    fn rent_candidates(
+        &self,
+        cutoff: u32,
+        after: Option<(u32, i64)>,
+        limit: u32,
+    ) -> Result<Vec<StorageRentEligibleDto>, IndexerReadError> {
+        self.read(|| {
+            self.reader()?
+                .read_storage_rent_eligible_after(cutoff, after, limit)
+                .map_err(read_error)
+        })
+    }
+
     fn storage_rent_after(
         &self,
         lo: u32,
@@ -1023,6 +1037,30 @@ mod tests {
     use super::*;
 
     // ----- happy path -----
+
+    #[test]
+    fn a_request_retries_a_transaction_after_the_store_opens() {
+        use crate::{apply::TemplateKey, test_fixtures as fixtures};
+        let dir = tempfile::tempdir().unwrap();
+        let txs = fixtures::blocks(false);
+        let tx = ergo_ser::transaction::transaction_id(&txs[0][0]).unwrap();
+        let store = fixtures::build(&dir.path().join("pending.redb"), &txs, TemplateKey::Current);
+        let handle = IndexerHandle::syncing(0);
+        handle.set_status(IndexerStatus::Migrating);
+        *handle.inner.pending_migration.write().unwrap() = Some(store);
+        let request = handle.request_view().unwrap();
+        assert!(request
+            .tx_by_id(tx.as_digest())
+            .unwrap_err()
+            .is_store_unavailable());
+        handle
+            .finish_boot_with(&std::sync::atomic::AtomicBool::new(false), Ok)
+            .unwrap();
+        handle.set_status(IndexerStatus::CaughtUp);
+        let record = request.tx_by_id(tx.as_digest()).unwrap().unwrap();
+        assert_eq!(&record.id, tx.as_digest());
+        assert_eq!(request.indexed_height(), txs.len() as u64);
+    }
 
     #[test]
     fn syncing_handle_reports_syncing() {

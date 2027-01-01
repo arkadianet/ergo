@@ -173,7 +173,7 @@ fn every_mainnet_position_resolves_its_full_id_and_proof() -> Result<()> {
     let mut index = Index::open(dir.path(), Anchor::default(), 64 << 20, |_| Ok(None))?;
     let blocks = blocks();
     for block in &blocks {
-        assert!(index.apply(&GENESIS, block.source())?);
+        index.apply(&GENESIS, block.source())?;
     }
     let view = index.view();
     let mut lookup = view.lookup();
@@ -249,7 +249,7 @@ fn mixed_unspent_and_rent_pages_apply_the_cursor_after_removals() -> Result<()> 
     let genesis = [*token_id().as_bytes()];
     for txs in &chain {
         let block = make_block(index.view().tip(), txs.clone(), 1);
-        assert!(index.apply(&genesis, block.source())?);
+        index.apply(&genesis, block.source())?;
     }
     let view = index.view();
     let owner = BoxOwner::Address(tree_id(TREE_A));
@@ -297,6 +297,24 @@ fn mixed_unspent_and_rent_pages_apply_the_cursor_after_removals() -> Result<()> 
         if dir == SortDir::Desc {
             all.reverse();
         }
+        if dir == SortDir::Asc {
+            let first = view.rent_candidates(1, None, 8)?;
+            assert_eq!(first, view.rent_candidates(1, Some((1, -1)), 8)?);
+            assert!(view.rent_candidates(0, None, 1)?.is_empty());
+            assert!(view.rent_candidates(1, None, 0)?.is_empty());
+            assert!(view.rent_candidates(1, Some((2, 0)), 9)?.is_empty());
+            let after = (1, first.last().unwrap().global_box_index);
+            let second = view.rent_candidates(1, Some(after), 14)?;
+            assert_eq!(
+                first
+                    .iter()
+                    .chain(&second)
+                    .map(|r| r.global_box_index as u64)
+                    .collect::<Vec<_>>(),
+                all[..22]
+            );
+            assert_eq!(view.rent_candidates(1, Some((1, 512)), 28)?[5..], rent);
+        }
         all.retain(|n| dir.follows(n, &512));
         assert_eq!(
             rent.iter()
@@ -329,5 +347,117 @@ fn nonminimal_encoding_requires_whole_transaction_positions() -> Result<()> {
         let bytes = take(&block.transactions, &tx.bytes);
         inspect_transaction(&bytes, tx.body.version, &tx.body.head, &tx.transaction)?;
     }
+    Ok(())
+}
+
+#[test]
+fn repeated_tokens_keep_every_history_position_but_only_one_live_box() -> Result<()> {
+    check_repeated_tokens(32 << 20)?;
+    check_repeated_tokens(0)
+}
+
+fn check_repeated_tokens(budget: usize) -> Result<()> {
+    use crate::test_fixtures::{box_id, candidate, input};
+    use ergo_ser::{token::Token, transaction::Transaction};
+    let root = tempfile::tempdir()?;
+    let mut index = Index::open(root.path(), Anchor::default(), budget, |_| Ok(None))?;
+    let k = token_id();
+    let token = |amount| Token {
+        token_id: k,
+        amount,
+    };
+    let mint = Transaction {
+        inputs: vec![input(k)],
+        data_inputs: vec![],
+        output_candidates: vec![
+            candidate(TREE_A, vec![token(2)]),
+            candidate(TREE_A, vec![token(3), token(5)]),
+            candidate(TREE_A, vec![token(7), token(11)]),
+        ],
+    };
+    let spent = box_id(&mint, 1);
+    let spend = Transaction {
+        inputs: vec![input(spent)],
+        data_inputs: vec![],
+        output_candidates: vec![candidate(TREE_A, vec![token(8)])],
+    };
+    let mut prior = box_id(&spend, 0);
+    let fixture = make_block(Tip::default(), vec![mint, spend], 1);
+    index.apply(&[*k.as_bytes()], fixture.source())?;
+    let owner = BoxOwner::Token(k);
+    let list = List::Boxes(owner);
+    let view = index.view();
+    assert_eq!(view.count(list)?, 6);
+    let spent_key = rows::list(rows::LIVE_TOKEN, k.as_bytes(), 1);
+    if let Some(spill) = &view.spill {
+        assert_eq!(spill.latest(&spent_key)?, None);
+    } else {
+        assert!(!view.layers()[0].live.contains_key(&spent_key));
+    }
+    for (dir, all, live) in [
+        (SortDir::Asc, [0, 1, 1, 2, 2, 3], [0, 2, 3]),
+        (SortDir::Desc, [3, 2, 2, 1, 1, 0], [3, 2, 0]),
+    ] {
+        assert_eq!(view.numbers(list, selection(dir, 0, 8, None))?.rows, all);
+        assert_eq!(
+            view.numbers(list, selection(dir, 2, 3, None))?.rows,
+            all[2..5]
+        );
+        assert_eq!(view.unspent(owner, selection(dir, 0, 8, None))?.rows, live);
+        let first = view.cursor_numbers(list, selection(dir, 0, 2, None))?;
+        assert!(first.more);
+        assert_eq!(first.rows, [all[0], all[1]]);
+        let next = view.cursor_numbers(list, selection(dir, 0, 2, Some(all[1])))?;
+        assert_eq!(next.rows, [all[4], all[5]]);
+        assert!(!next.more);
+        let single = view.cursor_numbers(list, selection(dir, 0, 1, Some(all[0])))?;
+        assert_eq!(single.rows, [all[1]]);
+        assert!(single.more);
+    }
+    let mut heads = vec![[0; 32], index.window().tip().anchor.head];
+    for h in 2..=GROUP * 2 {
+        let tx = Transaction {
+            inputs: vec![input(prior)],
+            data_inputs: vec![],
+            output_candidates: vec![candidate(TREE_A, vec![token(2), token(6)])],
+        };
+        prior = box_id(&tx, 0);
+        let block = make_block(index.window().tip(), vec![tx], 1);
+        index.apply(&[*k.as_bytes()], block.source())?;
+        heads.push(index.window().tip().anchor.head);
+        if h.is_multiple_of(GROUP) {
+            assert_eq!(
+                index.seal(anchor(h, &heads), 0, false, |i| Ok(Some(heads[i as usize])))?,
+                GROUP
+            );
+        }
+    }
+    let check = |view: &View| -> Result<()> {
+        let last = u64::from(GROUP * 2) + 2;
+        assert_eq!(view.count(list)?, 2 * last);
+        assert_eq!(
+            view.numbers(list, selection(SortDir::Desc, 1, 3, None))?
+                .rows,
+            [last, last - 1, last - 1]
+        );
+        assert_eq!(
+            view.cursor_numbers(list, selection(SortDir::Desc, 0, 3, None))?
+                .rows,
+            [last, last - 1, last - 2]
+        );
+        assert_eq!(
+            view.unspent(owner, selection(SortDir::Desc, 0, 5, None))?
+                .rows,
+            [last, 2, 0]
+        );
+        Ok(())
+    };
+    check(&index.view())?;
+    let merged = index.next_merge()?.unwrap().build()?;
+    index.publish_merge(merged, anchor(GROUP * 2, &heads), 0, |i| {
+        Ok(Some(heads[i as usize]))
+    })?;
+    check(&index.view())?;
+    assert_eq!(view.count(list)?, 6);
     Ok(())
 }

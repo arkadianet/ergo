@@ -220,11 +220,28 @@ pub struct IndexerWorker {
 }
 
 impl IndexerWorker {
+    pub(crate) fn spawn(
+        cancel: Arc<AtomicBool>,
+        run: impl FnOnce(Arc<AtomicBool>) + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let worker_cancel = Arc::clone(&cancel);
+        let thread = std::thread::Builder::new()
+            .name("extra-indexer".into())
+            .stack_size(ergo_ser::decode_stack::DECODE_THREAD_STACK_BYTES)
+            .spawn(move || run(worker_cancel))?;
+        Ok(Self {
+            cancel,
+            thread: Some(thread),
+        })
+    }
+
     /// Request cancellation and wait for the worker. This blocks, so async
     /// callers must join through `spawn_blocking`, not on a runtime worker.
     pub fn join(mut self) -> std::thread::Result<()> {
         self.cancel.store(true, Ordering::Release);
-        self.thread.take().expect("owned indexer thread").join()
+        let thread = self.thread.take().expect("owned indexer thread");
+        thread.thread().unpark();
+        thread.join()
     }
 }
 
@@ -282,15 +299,7 @@ impl<C: IndexerChainSource> IndexerTask<C> {
     where
         C: 'static,
     {
-        let worker_cancel = Arc::clone(&cancel);
-        let thread = std::thread::Builder::new()
-            .name("extra-indexer".into())
-            .stack_size(ergo_ser::decode_stack::DECODE_THREAD_STACK_BYTES)
-            .spawn(move || self.run(worker_cancel, poll_idle))?;
-        Ok(IndexerWorker {
-            cancel,
-            thread: Some(thread),
-        })
+        IndexerWorker::spawn(cancel, move |stop| self.run(stop, poll_idle))
     }
 
     /// One poll iteration. Synchronous — does no sleeping itself.

@@ -203,7 +203,7 @@ pub(super) async fn bind(
     snapshot_publisher: &SnapshotPublisher,
     read_state: Arc<dyn ergo_api::NodeReadState>,
     submit_bridge: Arc<dyn ergo_api::NodeSubmit>,
-    indexer_handle: Option<ergo_indexer::IndexerHandle>,
+    indexer_handle: Option<Arc<dyn ergo_indexer::IndexerQuery>>,
     indexer_event_observer: Option<Arc<crate::realtime_indexer_bridge::RealtimeIndexerObserver>>,
     mempool: &mut ergo_mempool::Mempool,
     mining_bridge: Option<Arc<dyn ergo_api::NodeMining>>,
@@ -234,7 +234,6 @@ pub(super) async fn bind(
 
     let indexer_probe = indexer_handle.clone();
     runtime_control.set_dependencies(Arc::new(move |require_indexer| {
-        use ergo_indexer::IndexerQuery;
         let indexer_height = require_indexer
             .then(|| indexer_probe.as_ref().map(|handle| handle.indexed_height()))
             .flatten();
@@ -354,9 +353,7 @@ pub(super) async fn bind(
     // Disabled) rather than from a route-level gate.
     info!("api submission enabled; POST /api/v1/mempool/{{submit,check}} and POST /transactions[/bytes][/check[Bytes]], POST /blocks are live");
     let mounted_submit = Some(submit_bridge.clone());
-    let indexer_for_api: Option<Arc<dyn ergo_indexer::IndexerQuery>> = indexer_handle
-        .clone()
-        .map(|h| Arc::new(h) as Arc<dyn ergo_indexer::IndexerQuery>);
+    let indexer_for_api = indexer_handle;
     // Restore admitted delivery obligations before node-owned realtime observers
     // and the API listener start. An unavailable store disables webhooks rather
     // than acknowledging registrations that would disappear at restart.

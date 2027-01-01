@@ -1,7 +1,7 @@
 //! Single-writer publication over the immutable file store. A merge reads
 //! only its own generation and builds one private file. The follower
 //! checks both inputs again before installing the result.
-use super::{invalid, merge, Applied, Id, Layer, Live, Tip, Window};
+use super::{invalid, merge, spill::Spill, Applied, Id, Layer, Live, Tip, Window};
 use ergo_storage::{
     fs,
     index::{
@@ -82,19 +82,67 @@ impl Live for Prefix {
 pub struct View {
     pub(super) prefix: Arc<Prefix>,
     pub(super) layers: Vec<Arc<Layer>>,
+    pub(super) spill: Option<Arc<Spill>>,
 }
 
 impl View {
+    /// Reconstruct just the unsealed part needed for offline revalidation.
+    /// Never advance a manifest, repair a file or announce an event here.
+    pub fn offline(
+        dir: &Path,
+        chain: &impl super::Snapshot,
+        through: u32,
+        genesis: &[Id],
+        memory: usize,
+        mut interrupted: impl FnMut() -> bool,
+    ) -> Result<Self> {
+        if through > chain.durable().height {
+            return Err(invalid("offline range extends beyond durable state"));
+        }
+        let generation = Store::open_offline(dir, chain.durable(), |h| chain.applied(h))?;
+        let prefix = Arc::new(Prefix::open(generation)?);
+        let mut window = Window::new(prefix.tip(), memory);
+        while window.tip().anchor.height < through {
+            if interrupted() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "offline index replay interrupted",
+                ));
+            }
+            let height = window.tip().anchor.height + 1;
+            let head = chain
+                .applied(height)?
+                .ok_or_else(|| invalid("missing offline applied header"))?;
+            let expected = Anchor { height, head };
+            let block = chain.block(expected)?;
+            window.apply(&*prefix, genesis, block.source())?;
+            if window.tip().anchor != expected {
+                return Err(invalid("offline replay left the applied branch"));
+            }
+        }
+        Ok(Self {
+            prefix,
+            spill: window.spill.clone(),
+            layers: window.layers().iter().cloned().collect(),
+        })
+    }
+
     pub fn tip(&self) -> Tip {
-        self.layers
-            .last()
-            .map_or_else(|| self.prefix.tip(), |b| b.tip)
+        self.layers.last().map_or_else(
+            || {
+                self.spill
+                    .as_ref()
+                    .map_or_else(|| self.prefix.tip(), |s| s.tip())
+            },
+            |b| b.tip,
+        )
     }
 
     pub fn prefix(&self) -> &Prefix {
         &self.prefix
     }
 
+    /// Resident tail, after any private file-backed layers.
     pub fn layers(&self) -> &[Arc<Layer>] {
         &self.layers
     }
@@ -105,6 +153,11 @@ impl Live for View {
         for layer in self.layers.iter().rev() {
             if let Some(value) = layer.live.get(key) {
                 return Ok(value.clone());
+            }
+        }
+        if let Some(spill) = &self.spill {
+            if let Some(v) = spill.latest(key)? {
+                return Ok(v);
             }
         }
         self.prefix.live(key)
@@ -129,7 +182,7 @@ impl Index {
     ) -> Result<Self> {
         let files = Store::open(dir, durable, applied)?;
         let prefix = Arc::new(Prefix::open(files.current())?);
-        let window = Window::new(prefix.tip(), memory);
+        let window = Window::new(prefix.tip(), memory).in_dir(dir);
         Ok(Self {
             files,
             prefix,
@@ -141,6 +194,7 @@ impl Index {
     pub fn view(&self) -> View {
         View {
             prefix: self.prefix.clone(),
+            spill: self.window.spill.clone(),
             layers: self.window.layers().iter().cloned().collect(),
         }
     }
@@ -149,7 +203,7 @@ impl Index {
         &self.window
     }
 
-    pub fn apply(&mut self, genesis: &[Id], source: Applied<'_>) -> Result<bool> {
+    pub fn apply(&mut self, genesis: &[Id], source: Applied<'_>) -> Result<()> {
         self.ready()?;
         self.window.apply(&*self.prefix, genesis, source)
     }
@@ -194,6 +248,9 @@ impl Index {
         applied: impl FnMut(u32) -> Result<Option<Id>>,
     ) -> Result<()> {
         if let Some(m) = self.files.pending().cloned() {
+            // A reader may have released a retired run since the disk
+            // filled. Keep everything named by either manifest.
+            self.files.collect()?;
             self.files.publish(m, durable, keep, applied)?;
         }
         if self.needs_refresh() {
@@ -233,22 +290,14 @@ impl Index {
             .ok_or_else(|| invalid("missing index layer"))?;
         let mut m = self.prefix.successor(tip)?;
         m.check_anchor(durable, keep, &mut applied)?;
-        let layers = self
-            .window
-            .layers()
-            .iter()
-            .take(count as usize)
-            .cloned()
-            .collect::<Vec<_>>();
+        self.window.prepare(base + count)?;
+        let spill = self.window.spill.as_deref();
         let n = m.directories().len();
         let mut span = None;
-        for (i, group) in layers
-            .as_chunks::<{ GROUP as usize }>()
-            .0
-            .iter()
-            .enumerate()
-        {
-            let part = combined(group)?;
+        for i in 0..(count / GROUP) as usize {
+            let before = base + i as u32 * GROUP;
+            let end = before + GROUP;
+            let part = combined(&self.window, before, end)?;
             span = Some(match span {
                 None => part,
                 Some(previous) => Span::join(previous, part)?,
@@ -256,8 +305,12 @@ impl Index {
             let slot = i as u64;
             let path = Temporary(self.files.temporary(slot));
             let mut writer = DirectoryWriter::create(&path.0, part)?;
-            for b in group {
-                writer.push(&b.block)?;
+            for height in before + 1..=end {
+                if let Some(spill) = spill {
+                    writer.push(&spill.located(height)?.block)?;
+                } else {
+                    writer.push(&self.window.layers()[(height - base - 1) as usize].block)?;
+                }
             }
             let d = writer.finish()?;
             self.files.install(slot, d)?;
@@ -265,7 +318,18 @@ impl Index {
         }
         let path = Temporary(self.files.temporary(RUN_TEMP));
         let mut run = RunWriter::create(&path.0, span.ok_or_else(|| invalid("empty seal"))?)?;
-        merge::layers(&mut run, &layers)?;
+        if let Some(spill) = spill {
+            merge::spilled(&mut run, spill.changes(base + count)?, base == 0)?;
+        } else {
+            let layers = self
+                .window
+                .layers()
+                .iter()
+                .take(count as usize)
+                .cloned()
+                .collect::<Vec<_>>();
+            merge::layers(&mut run, &layers)?;
+        }
         let descriptor = run.finish()?;
         self.files.install(RUN_TEMP, descriptor)?;
         m.files.push(descriptor);
@@ -328,12 +392,19 @@ impl Index {
     }
 }
 
-fn combined(layers: &[Arc<Layer>]) -> Result<Span> {
-    let (first, rest) = layers
-        .split_first()
-        .ok_or_else(|| invalid("empty directory group"))?;
-    rest.iter()
-        .try_fold(first.span(), |span, b| span.join(b.span()))
+fn combined(window: &Window, before: u32, end: u32) -> Result<Span> {
+    let missing = || invalid("missing directory boundary");
+    let a = window.at(before).ok_or_else(missing)?;
+    let b = window.at(end).ok_or_else(missing)?;
+    Ok(Span {
+        first: before + 1,
+        last: end,
+        head: b.anchor.head,
+        first_tx: a.next_tx,
+        tx_count: b.next_tx.checked_sub(a.next_tx).ok_or_else(missing)?,
+        first_box: a.next_box,
+        box_count: b.next_box.checked_sub(a.next_box).ok_or_else(missing)?,
+    })
 }
 
 /// Only these private staging paths may be removed on failure. Installed
@@ -365,11 +436,15 @@ pub struct Merged {
 
 impl Merge {
     pub fn build(self) -> Result<Merged> {
+        self.build_while(|| false)
+    }
+
+    pub(super) fn build_while(self, cancelled: impl Fn() -> bool) -> Result<Merged> {
         let left = &self.prefix.runs[self.index];
         let right = &self.prefix.runs[self.index + 1];
         let span = left.header().span.join(right.header().span)?;
         let mut run = RunWriter::create(&self.tmp.0, span)?;
-        merge::runs(&mut run, left, right)?;
+        merge::runs(&mut run, left, right, cancelled)?;
         let merged = run.finish()?;
         Ok(Merged { job: self, merged })
     }

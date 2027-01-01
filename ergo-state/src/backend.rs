@@ -470,7 +470,7 @@ impl StateBackendKind {
         }
     }
 
-    /// Read independently committed section tables without consuming apply's
+    /// Serve queued or committed sections without consuming apply's
     /// persist-result channel. Availability is not a durability claim.
     pub fn read_section_for_serving(
         &self,

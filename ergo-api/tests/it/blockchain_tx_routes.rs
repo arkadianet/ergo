@@ -218,6 +218,24 @@ async fn tx_by_index_200_emits_positive_confirmation_count() {
     assert_eq!(body["inclusionHeight"], 1000);
 }
 
+#[tokio::test]
+async fn one_unavailable_frame_refuses_the_entire_transaction_in_both_apis() {
+    let mut tx = fixture_tx(700_000);
+    tx.input_nums = vec![17, 19];
+    tx.output_nums = vec![23];
+    let id = hex::encode(tx.id.as_bytes());
+    for prefix in ["/blockchain/transaction/byId", "/api/v1/transactions"] {
+        let app = build_app_with_indexer(
+            Arc::new(StubIndexer::with_tx(tx.clone(), IndexerStatus::CaughtUp)),
+            Some(stub_chain_at_height(700_000, HEX_64_BB, 1_700_000_000_000)),
+        );
+        let (status, body) = json_get(app, &format!("{prefix}/{id}")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(!body.to_string().contains("broken-frame"));
+        assert!(body.get("inputs").is_none());
+    }
+}
+
 // ---------- consistency failure: missing chain header → 500 ---------------
 
 #[tokio::test]
@@ -287,12 +305,7 @@ fn syncing_handle(indexed_height: u64) -> IndexerHandle {
 }
 
 fn caught_up_handle() -> (tempfile::TempDir, IndexerHandle) {
-    let directory = tempfile::tempdir().unwrap();
-    let (store, _) =
-        ergo_indexer::IndexerStore::open(&directory.path().join("indexer.redb")).unwrap();
-    let handle = IndexerHandle::with_store(store, 700_000);
-    handle.set_status(IndexerStatus::CaughtUp);
-    (directory, handle)
+    crate::empty_index_at(1234)
 }
 
 fn fixture_tx(height: i32) -> IndexedErgoTransaction {
@@ -373,6 +386,16 @@ impl IndexerQuery for StubIndexer {
     }
     fn box_by_global_index(&self, _n: u64) -> Result<Option<IndexedBoxDto>, IndexerReadError> {
         Ok(None)
+    }
+    fn transaction_boxes(
+        &self,
+        numbers: &[u64],
+    ) -> Result<Vec<Option<IndexedBoxDto>>, IndexerReadError> {
+        if numbers.is_empty() {
+            return Ok(vec![]);
+        }
+        assert_eq!(numbers, [17, 19, 23]);
+        Err(IndexerReadError::temporary("broken-frame"))
     }
     fn boxes_by_global_range(
         &self,

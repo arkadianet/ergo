@@ -33,6 +33,15 @@ pub(crate) const BLOCK_SECTIONS: TableDefinition<&[u8], &[u8]> =
 /// `back_fill_modifier_type_index`.
 const MODIFIER_TYPE_INDEX: TableDefinition<&[u8], u8> = TableDefinition::new("modifier_type_index");
 
+/// A transactions section derived from a pinned header. The range is
+/// absolute within its original wire bytes. None requests the entire section.
+#[derive(Debug, Clone)]
+pub struct TransactionRead {
+    pub id: [u8; 32],
+    pub height: u32,
+    pub range: Option<std::ops::Range<u32>>,
+}
+
 /// The caller chooses the snapshot. Keep the old table open while it still
 /// supplies rows. A deletion in the file catalog takes precedence.
 pub(crate) struct Sections<'a, Tx, T> {
@@ -95,20 +104,80 @@ impl std::ops::Deref for SectionBytes<'_> {
 }
 
 impl<Tx: Tables, T: ReadableTable<&'static [u8], &'static [u8]>> Sections<'_, Tx, T> {
+    pub(crate) fn transactions(
+        &self,
+        requests: &[TransactionRead],
+    ) -> Result<Vec<Option<Vec<u8>>>, StateError> {
+        let answers = match self.files {
+            Some(files) => {
+                let queries: Vec<_> = requests
+                    .iter()
+                    .map(|q| crate::block_files::Request {
+                        id: q.id,
+                        expected: Some((q.height, ergo_ser::modifier_id::TYPE_BLOCK_TRANSACTIONS)),
+                        range: q.range.clone(),
+                    })
+                    .collect();
+                files.read_many(self.txn, &queries, false)?
+            }
+            None => {
+                crate::block_files::require_legacy(self.txn)?;
+                requests.iter().map(|_| Lookup::Legacy).collect()
+            }
+        };
+        let mut old = std::collections::BTreeMap::new();
+        let mut out = Vec::with_capacity(answers.len());
+        for (q, answer) in requests.iter().zip(answers) {
+            let bytes = match answer {
+                Lookup::Deleted => None,
+                Lookup::Stored(_, bytes) => Some(bytes),
+                Lookup::Legacy => {
+                    let row = match old.entry(q.id) {
+                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            e.insert(self.previous(&q.id)?)
+                        }
+                    };
+                    match (row.as_deref(), &q.range) {
+                        (None, _) => None,
+                        (Some(bytes), None) => Some(bytes.to_vec()),
+                        (Some(bytes), Some(range)) => Some(
+                            bytes
+                                .get(range.start as usize..range.end as usize)
+                                .ok_or_else(|| StateError::DbCorruption {
+                                    table: "block_sections",
+                                    key: hex::encode(q.id),
+                                    reason: "transaction range exceeds original section".into(),
+                                })?
+                                .to_vec(),
+                        ),
+                    }
+                }
+            };
+            out.push(bytes);
+        }
+        Ok(out)
+    }
+
     pub(crate) fn get(&self, id: &[u8; 32]) -> Result<Option<SectionBytes<'_>>, StateError> {
         if let Some(files) = self.files {
             match files.read(self.txn, id)? {
-                Lookup::Legacy => {
-                    if let Some(bytes) = files.previous(id)? {
-                        return Ok(Some(SectionBytes::File(bytes)));
-                    }
-                }
+                Lookup::Legacy => {}
                 Lookup::Deleted => return Ok(None),
                 Lookup::Stored(_, bytes) => return Ok(Some(SectionBytes::File(bytes))),
             }
         }
         if self.files.is_none() {
             crate::block_files::require_legacy(self.txn)?;
+        }
+        self.previous(id)
+    }
+
+    fn previous(&self, id: &[u8; 32]) -> Result<Option<SectionBytes<'_>>, StateError> {
+        if let Some(files) = self.files {
+            if let Some(bytes) = files.previous(id)? {
+                return Ok(Some(SectionBytes::File(bytes)));
+            }
         }
         let Some(legacy) = &self.legacy else {
             return Ok(None);

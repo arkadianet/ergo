@@ -149,8 +149,9 @@ def tokens(head):
     a, k, box = h(b"address"), h(b"token"), h(b"box")
     number = (2).to_bytes(8, "big")
     rows = {
-        b"\x13" + k + number: b"",
-        b"\x20" + box: fields(2, 1000000, 2, 1, 150) + a + fields(0, 1) + k + v(300),
+        b"\x13" + k + number + b"\x00": b"",
+        b"\x13" + k + number + b"\x01": b"",
+        b"\x20" + box: fields(2, 1000000, 2, 1, 150) + a + fields(0, 2) + k + v(100) + k + v(200),
         b"\x23" + k + number: b"",
         b"\x26" + a + k: v(300) + number + bytes(4),
     }

@@ -23,7 +23,64 @@ fn signed(n: u64) -> Result<i64> {
         .map_err(|_| invalid("index value exceeds signed range"))
 }
 
+fn rent_key(key: &[u8], next_box: u64) -> Result<(u32, i64)> {
+    let mut c = Cursor::new(&key[1..]);
+    let height = u32::from_be_bytes(c.array()?);
+    let n = u64::from_be_bytes(c.array()?);
+    c.end()?;
+    if n >= next_box {
+        return Err(invalid("rent row outside view"));
+    }
+    let number = signed(n)?;
+    Ok((height, number))
+}
+
+fn rent_value(height: u32, number: i64, value: &[u8]) -> Result<StorageRentEligibleDto> {
+    let mut c = Cursor::new(value);
+    let id = c.array()?;
+    let amount = c.var()?;
+    let len = c
+        .var()?
+        .try_into()
+        .map_err(|_| invalid("rent box too large"))?;
+    c.end()?;
+    if len == 0 {
+        return Err(invalid("zero rent size"));
+    }
+    Ok(StorageRentEligibleDto {
+        creation_height: height,
+        global_box_index: number,
+        box_id: BoxId::from_bytes(id),
+        box_value: amount,
+        box_bytes_len: len,
+    })
+}
+
 impl View {
+    /// Seek past the last key. Miners never need a total and a small
+    /// candidate limit must bound the work even with millions of old boxes.
+    pub fn rent_candidates(
+        &self,
+        cutoff: u32,
+        after: Option<(u32, i64)>,
+        limit: u32,
+    ) -> Result<Vec<StorageRentEligibleDto>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut bounds = Bounds::prefix(rows::rent(cutoff, u64::MAX));
+        let (height, first) =
+            after.map_or((0, 0), |(h, n)| (h, u64::try_from(n).map_or(0, |i| i + 1)));
+        bounds.lo = rows::rent(height, first);
+        let mut rows = Vec::new();
+        self.live_rows(&bounds, SortDir::Asc, |key, value| {
+            let (height, number) = rent_key(key, self.tip().next_box)?;
+            rows.push(rent_value(height, number, value)?);
+            Ok(rows.len() < limit as usize)
+        })?;
+        Ok(rows)
+    }
+
     pub(super) fn live_rows(
         &self,
         bounds: &Bounds,
@@ -40,6 +97,9 @@ impl View {
             if !range.is_empty() {
                 sources.push(Box::new(run.ranks(range, desc)?));
             }
+        }
+        if let Some(spill) = &self.spill {
+            sources.push(Box::new(spill.range(bounds, desc)?));
         }
         for layer in self.layers() {
             let iter = layer.live.range::<[u8], _>(bounds.keys());
@@ -188,6 +248,21 @@ impl View {
         dir: SortDir,
         max_rows: u64,
     ) -> Result<Option<(Vec<StorageRentEligibleDto>, u64)>> {
+        self.rent_rows(heights, after, page, dir, Some(max_rows))
+    }
+
+    /// Offset pages without a total can stop on the final requested row.
+    pub(super) fn rent_rows(
+        &self,
+        heights: std::ops::RangeInclusive<u32>,
+        after: Option<(u32, i64)>,
+        page: Page,
+        dir: SortDir,
+        max_rows: Option<u64>,
+    ) -> Result<Option<(Vec<StorageRentEligibleDto>, u64)>> {
+        if max_rows.is_none() && page.limit == 0 {
+            return Ok(Some((Vec::new(), 0)));
+        }
         let mut bounds = Bounds::prefix(rows::rent(*heights.end(), u64::MAX));
         bounds.lo = rows::rent(*heights.start(), 0);
         let mut total = 0u64;
@@ -198,43 +273,21 @@ impl View {
             total = total
                 .checked_add(1)
                 .ok_or_else(|| invalid("rent count overflow"))?;
-            if total > max_rows {
+            if max_rows.is_some_and(|limit| total > limit) {
                 return Ok(false);
             }
-            let mut c = Cursor::new(&key[1..]);
-            let height = u32::from_be_bytes(c.array()?);
-            let n = u64::from_be_bytes(c.array()?);
-            c.end()?;
-            if n >= self.tip().next_box {
-                return Err(invalid("rent row outside view"));
-            }
-            let number = signed(n)?;
+            let (height, number) = rent_key(key, self.tip().next_box)?;
             if after.is_some_and(|a| !dir.follows(&(height, number), &a)) {
                 return Ok(true);
             }
             if wanted.contains(&following) {
-                let mut c = Cursor::new(value);
-                let id = c.array()?;
-                let amount = c.var()?;
-                let len = c
-                    .var()?
-                    .try_into()
-                    .map_err(|_| invalid("rent box too large"))?;
-                c.end()?;
-                if len == 0 {
-                    return Err(invalid("zero rent size"));
-                }
-                result.push(StorageRentEligibleDto {
-                    creation_height: height,
-                    global_box_index: number,
-                    box_id: BoxId::from_bytes(id),
-                    box_value: amount,
-                    box_bytes_len: len,
-                });
+                result.push(rent_value(height, number, value)?);
             }
             following += 1;
-            Ok(true)
+            Ok(max_rows.is_some() || following < wanted.end)
         })?;
-        Ok((total <= max_rows).then_some((result, total)))
+        Ok(max_rows
+            .is_none_or(|limit| total <= limit)
+            .then_some((result, total)))
     }
 }

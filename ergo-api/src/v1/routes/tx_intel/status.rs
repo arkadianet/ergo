@@ -14,7 +14,7 @@ use super::super::dto::unix_ms_to_iso;
 use super::super::V1State;
 use super::invalid_tx_id;
 use crate::v1::blocking::ReadLane;
-use crate::v1::error::{v1_error, Reason, V1Error};
+use crate::v1::error::V1Error;
 
 // ==========================================================================
 //  GET /transactions/{tx_id}/status
@@ -115,11 +115,7 @@ pub async fn status(State(state): State<V1State>, Path(tx_id_hex): Path<String>)
                                 header_id: Some(resp.block_id),
                             })
                             .into_response(),
-                            Err(detail) => v1_error(
-                                Reason::InternalError,
-                                "failed to assemble the confirmed transaction status",
-                                detail,
-                            ),
+                            Err(error) => crate::v1::routes::indexer_read_failed(error),
                         };
                     }
                 }

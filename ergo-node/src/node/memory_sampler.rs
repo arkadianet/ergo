@@ -52,15 +52,15 @@ pub(super) fn sample_memory(
     let (indexer_indexed_height, indexer_lag, indexer_status, redb_indexer_evictions) =
         match state.indexer_handle.as_ref() {
             Some(h) => {
-                let height = ergo_indexer::IndexerQuery::indexed_height(h);
+                let height = h.indexed_height();
                 let lag = (bf as u64).saturating_sub(height);
-                let status = match ergo_indexer::IndexerQuery::status(h) {
+                let status = match h.status() {
                     ergo_indexer::IndexerStatus::Migrating => "Migrating",
                     ergo_indexer::IndexerStatus::Syncing => "Syncing",
                     ergo_indexer::IndexerStatus::CaughtUp => "CaughtUp",
                     ergo_indexer::IndexerStatus::Halted(_) => "Halted",
                 };
-                let evictions = h.store().map(|s| s.redb_cache_evictions()).unwrap_or(0);
+                let evictions = 0;
                 (height, lag, status, evictions)
             }
             None => (0, 0, "Disabled", 0),
@@ -72,12 +72,8 @@ pub(super) fn sample_memory(
         ergo_state::StateBackendKind::Digest(s) => s.metrics(),
     };
     let (peers_cache_bytes, peers_evictions) = state.peer_manager.address_book_cache_metrics();
-    let indexer_cache_bytes = state
-        .indexer_handle
-        .as_ref()
-        .and_then(|h| h.store())
-        .map(|s| s.redb_cache_capacity_bytes())
-        .unwrap_or(0);
+    // The file index does not own a redb page cache.
+    let indexer_cache_bytes = 0;
 
     let sample = crate::mem_csv::MemSample {
         ts_ms: crate::mem_csv::now_ms(),

@@ -21,7 +21,7 @@ mod references;
 pub(crate) mod repair;
 #[cfg(test)]
 mod tests;
-pub(crate) use read::Lookup;
+pub(crate) use read::{Lookup, Request};
 pub mod upgrade;
 mod waiting;
 pub(crate) use waiting::{applied_inputs, Download, Downloads};

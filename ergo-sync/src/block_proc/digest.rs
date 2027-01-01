@@ -255,6 +255,7 @@ pub(super) fn process_block_digest(
             header_id: header_id_computed,
             height,
             checked_header: None,
+            source: None,
         });
     }
 
@@ -572,5 +573,6 @@ pub(super) fn process_block_digest(
         header_id: header_id_computed,
         height,
         checked_header: Some(validated_header),
+        source: None,
     })
 }

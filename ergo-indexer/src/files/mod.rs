@@ -3,24 +3,38 @@
 //! sealed prefix. A reader may retain the old prefix and its layers.
 mod apply;
 mod block;
+mod changes;
+mod feed;
+mod follow;
 mod history;
 mod lists;
 mod live;
 mod lookup;
 mod merge;
+mod query;
+mod records;
 pub mod rows;
 mod seal;
+mod service;
+mod source;
+mod spill;
+mod transactions;
 pub mod upgrade;
 mod window;
 
-use ergo_storage::index::Anchor;
+pub use ergo_storage::index::Anchor;
 use std::io::{self, Result};
 
 pub use apply::{output_record, project, Layer};
 pub use block::{inspect_transaction, Applied};
+pub use feed::{Feed, FeedCounts, Wire};
+pub use follow::{Follower, Publication, Step};
 pub use lists::{List, Numbers, Selection};
 pub use lookup::{Body, InputLocation, Lookup, OutputLocation, TransactionLocation};
+pub use query::Queries;
 pub use seal::{Index, Merge, Merged, Prefix, View};
+pub use service::Service;
+pub use source::{Chain, Offline, Piece, Snapshot};
 pub use window::Window;
 
 pub type Id = [u8; 32];

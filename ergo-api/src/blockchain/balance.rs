@@ -94,9 +94,7 @@ fn render_balance(state: &BlockchainState, address: &str) -> Response {
     };
     let confirmed = match state.indexer.address_balance(&tree_hash) {
         Ok(value) => value,
-        Err(error) => {
-            return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
-        }
+        Err(error) => return super::index_error(&error),
     }
     .map(balance_dto_to_entry)
     .unwrap_or_default();

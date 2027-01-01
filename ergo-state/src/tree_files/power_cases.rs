@@ -806,6 +806,44 @@ fn a_pipeline_file_failure_never_publishes_the_applied_height() {
     }
 }
 
+/// The number of visible jobs alone cannot identify a durable branch.
+#[test]
+fn derived_files_observe_only_durable_block_identities_across_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.redb");
+    let chain = Chain { fork: 3 };
+    let mut store = open(&path);
+    let reader = store.reader_handle();
+    store.set_ibd_mode(true, 100).unwrap();
+    apply(&mut store, chain, 0, 1..=3).unwrap();
+    let earlier = files(&store).committed();
+    store.set_ibd_mode(false, 0).unwrap();
+    store.set_ibd_mode(true, 100).unwrap();
+    assert_eq!(reader.durable_applied_tip(), Some((3, header_id(3, 0))));
+    apply(&mut store, chain, 0, 4..=6).unwrap();
+    assert_eq!(reader.committed_tip().unwrap(), Some((6, header_id(6, 0))));
+    assert_eq!(reader.durable_applied_tip(), Some((3, header_id(3, 0))));
+    store.set_ibd_mode(false, 0).unwrap();
+    store.set_ibd_mode(true, 100).unwrap();
+    let old_branch = files(&store).committed();
+    assert_eq!(reader.durable_applied_tip(), Some((6, header_id(6, 0))));
+    files(&store).durable_up_to(earlier);
+    assert_eq!(reader.durable_applied_tip(), Some((6, header_id(6, 0))));
+    store.rollback_to(3).unwrap();
+    files(&store).durable_up_to(old_branch);
+    assert_eq!(reader.durable_applied_tip(), Some((3, header_id(3, 0))));
+    add_headers(&store, chain, 4..=6);
+    apply(&mut store, chain, 1, 4..=6).unwrap();
+    store.set_ibd_mode(false, 0).unwrap();
+    store.set_ibd_mode(true, 100).unwrap();
+    assert_eq!(reader.durable_applied_tip(), Some((6, header_id(6, 1))));
+    drop((reader, store));
+    assert_eq!(
+        open(&path).reader_handle().durable_applied_tip(),
+        Some((6, header_id(6, 1)))
+    );
+}
+
 /// A cut between unlink and directory sync may bring the file back.
 /// It must never remove a file from a state that still promises it.
 #[test]

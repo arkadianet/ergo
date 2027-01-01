@@ -38,9 +38,9 @@ All three block files carry the catalog store ID
   token rows. The middle row's description occupies 4,200 bytes. Its
   value spans pages 2 and 3. Page 5 is the root. Its artificial interval
   starts at 3 so a removal can mask a value from a previous interval.
-* [tokens.idx](tokens.idx) is a separate structural fixture for a token
-  history entry, a live box with one token, its unspent listing and
-  its balance position. The synthetic rows exercise the encodings.
+* [tokens.idx](tokens.idx) uses global box 2 with the same token ID at
+  positions 0 and 1. Its amounts 100 and 200 yield two history keys,
+  a single unspent key and a balance of 300 at position 0.
 * [two-lanes.blk](two-lanes.blk) is a separate sealed file numbered 3.
   It has 65 data pages, 260 checksum bytes and two parity pages. The
   first frame contains 63 pages of repeating byte values 0 through 255.

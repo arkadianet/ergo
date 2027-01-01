@@ -286,7 +286,16 @@ impl<L: Live> Changes<'_, L> {
         let n = change(old, b.value, credit)?;
         self.live.insert(k, (n != 0).then(|| amount(n)));
         for (i, (token, count)) in b.tokens.iter().enumerate() {
-            self.listing(TOKEN, LIVE_TOKEN, token, b.number, credit);
+            // History counts token entries. The live set has exactly one
+            // membership per box, even for an intra-block spend.
+            if credit {
+                let mut position = list(TOKEN, token, b.number);
+                position.push(u8::try_from(i).map_err(decode)?);
+                self.history.insert(position, vec![]);
+            }
+            if !b.tokens[..i].iter().any(|(earlier, _)| earlier == token) {
+                self.entry(list(LIVE_TOKEN, token, b.number), credit, Vec::new);
+            }
             let k = balance(&b.address, token);
             let mut value = self
                 .read(&k)?

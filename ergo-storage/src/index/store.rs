@@ -85,7 +85,7 @@ pub struct Store {
     current: Option<Arc<Generation>>,
     retired: Vec<Weak<Generation>>,
     /// A failed rename or sync can leave either manifest ahead on disk.
-    /// Allow a retry of that exact generation but no reclamation yet.
+    /// Retry only that generation and protect both sets of files.
     pending: Option<Manifest>,
     installed: HashSet<Descriptor>,
 }
@@ -112,14 +112,20 @@ fn read_copy(path: &Path) -> Result<Option<Manifest>> {
     Manifest::decode(&bytes).map(Some)
 }
 
-fn publish_copy(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+fn stage_copy(dir: &Path, bytes: &[u8]) -> Result<()> {
     let temp = dir.join(STAGING);
     discard(&temp)?;
     let file = fs::create_new(&temp)?;
-    fs::write_all_at(&file, &temp, bytes, 0)?;
-    fs::sync(&file, &temp)?;
+    let result = fs::write_all_at(&file, &temp, bytes, 0).and_then(|_| fs::sync(&file, &temp));
     drop(file);
-    fs::rename(&temp, &dir.join(name))?;
+    if result.is_err() {
+        let _ = discard(&temp);
+    }
+    result
+}
+
+fn install_copy(dir: &Path, name: &str) -> Result<()> {
+    fs::rename(&dir.join(STAGING), &dir.join(name))?;
     fs::sync_dir(dir)
 }
 
@@ -151,7 +157,7 @@ impl Store {
     pub fn open(
         dir: &Path,
         durable: Anchor,
-        mut applied: impl FnMut(u32) -> Result<Option<[u8; 32]>>,
+        applied: impl FnMut(u32) -> Result<Option<[u8; 32]>>,
     ) -> Result<Self> {
         if !dir.try_exists()? {
             fs::create_dir(dir)?;
@@ -171,17 +177,49 @@ impl Store {
             Err(e) => return Err(e),
         };
         file.try_lock().map_err(io::Error::from)?;
+        let mut store = Self::claimed(file, dir);
+        store.select(durable, applied, true)?;
+        store.reclaim(true, &[])?;
+        Ok(store)
+    }
+
+    /// A stopped node can revalidate historical blocks without opening
+    /// the index for writing. No repair, manifest rewrite or reclamation.
+    /// A returned generation keeps the shared lock while its files are used.
+    pub fn open_offline(
+        dir: &Path,
+        durable: Anchor,
+        applied: impl FnMut(u32) -> Result<Option<[u8; 32]>>,
+    ) -> Result<Option<Arc<Generation>>> {
+        let file = File::open(dir.join("LOCK"))?;
+        file.try_lock_shared().map_err(io::Error::from)?;
+        let mut store = Self::claimed(file, dir);
+        store.select(durable, applied, false)?;
+        Ok(store.current)
+    }
+
+    fn claimed(file: File, dir: &Path) -> Self {
         let claim = Arc::new(Claim {
             _file: file,
             dir: dir.into(),
         });
-        let mut store = Self {
+        Self {
             claim,
             current: None,
             retired: vec![],
             pending: None,
             installed: HashSet::new(),
-        };
+        }
+    }
+
+    fn select(
+        &mut self,
+        durable: Anchor,
+        mut applied: impl FnMut(u32) -> Result<Option<[u8; 32]>>,
+        repair: bool,
+    ) -> Result<()> {
+        let claim = self.claim.clone();
+        let dir = &claim.dir;
         let mut copies = [None, None];
         let mut present = false;
         for (i, name) in COPIES.iter().enumerate() {
@@ -204,12 +242,18 @@ impl Store {
         candidates.sort_by_key(|m| std::cmp::Reverse(m.generation));
         candidates.dedup();
         for m in candidates {
-            if !store.matches(m, durable, &mut applied)? {
+            if !self.matches(m, durable, &mut applied)? {
                 continue;
             }
             let mut headers = BTreeMap::new();
             match m.check_headers(|d| {
-                let h = recover_file(dir, d)?;
+                let h = if repair {
+                    recover_file(dir, d)?
+                } else {
+                    let reader = Reader::open(dir, d)?;
+                    reader.verify()?;
+                    reader.header()
+                };
                 headers.insert((d.kind, d.first), h);
                 Ok(h)
             }) {
@@ -218,24 +262,28 @@ impl Store {
                 Err(e) => return Err(e),
             }
             for (i, copy) in copies.iter().enumerate() {
-                if copy.as_ref() != Some(m) {
-                    publish_copy(dir, COPIES[i], &m.encode()?)?;
+                if repair && copy.as_ref() != Some(m) {
+                    // Free abandoned builds before trying to write on a
+                    // full volume. The other copy may still be the only
+                    // durable reference to its files until this succeeds.
+                    self.reclaim(true, &copies)?;
+                    stage_copy(dir, &m.encode()?)?;
+                    install_copy(dir, COPIES[i])?;
                 }
             }
-            store.current = Some(Arc::new(Generation {
-                claim: store.claim.clone(),
+            self.current = Some(Arc::new(Generation {
+                claim: self.claim.clone(),
                 manifest: m.clone(),
                 headers,
             }));
             break;
         }
-        if present && store.current.is_none() {
+        if present && self.current.is_none() {
             return Err(invalid(
                 "no complete index generation on the recovered applied chain",
             ));
         }
-        store.reclaim(true)?;
-        Ok(store)
+        Ok(())
     }
 
     fn matches(
@@ -306,8 +354,13 @@ impl Store {
         mut applied: impl FnMut(u32) -> Result<Option<[u8; 32]>>,
     ) -> Result<Arc<Generation>> {
         let bytes = m.encode()?;
-        m.check_anchor(durable, keep, &mut applied)?;
         let old = self.current.as_ref().map(|g| g.manifest());
+        // A retry may already be durable, and a merge adds no heights.
+        // A small rollback can put their anchor inside the margin.
+        // Both the durable ID and the sealed ID must still match.
+        let advances =
+            self.pending.is_none() && old.is_none_or(|o| o.anchor.height < m.anchor.height);
+        m.check_anchor(durable, if advances { keep } else { 0 }, &mut applied)?;
         if let Some(previous) = old {
             // A run merge may change the runs alone. A seal may append
             // directories only if their predecessor is still on this chain.
@@ -337,9 +390,12 @@ impl Store {
             Ok(h)
         })?;
         fs::sync_dir(dir)?;
-        self.pending = Some(m.clone());
         for copy in COPIES {
-            publish_copy(dir, copy, &bytes)?;
+            stage_copy(dir, &bytes)?;
+            // Only a rename can expose this generation. Keep an
+            // existing pending publication through any failed retry.
+            self.pending.get_or_insert_with(|| m.clone());
+            install_copy(dir, copy)?;
         }
         self.pending = None;
         for d in &m.files {
@@ -359,13 +415,10 @@ impl Store {
     /// Drop abandoned temporary files during recovery, and old immutable
     /// files only when neither a live reader nor a manifest references them.
     pub fn collect(&mut self) -> Result<()> {
-        self.reclaim(false)
+        self.reclaim(false, &[])
     }
 
-    fn reclaim(&mut self, startup: bool) -> Result<()> {
-        if self.pending.is_some() {
-            return Err(invalid("incomplete index manifest publication"));
-        }
+    fn reclaim(&mut self, startup: bool, copies: &[Option<Manifest>]) -> Result<()> {
         let mut live = HashSet::new();
         let mut keep = |g: &Generation| live.extend(g.manifest.files.iter().map(|d| d.name()));
         if let Some(g) = &self.current {
@@ -377,6 +430,9 @@ impl Store {
                 true
             })
         });
+        for m in copies.iter().flatten().chain(&self.pending) {
+            live.extend(m.files.iter().map(|d| d.name()));
+        }
         live.extend(self.installed.iter().map(|d| d.name()));
         let dir = &self.claim.dir;
         let mut changed = false;
