@@ -210,6 +210,29 @@ async fn block_by_header_id_200_handles_empty_tx_list() {
 // ---------- 404 indexer missing inner tx --------------------------------
 
 #[tokio::test]
+async fn transaction_lookup_preserves_the_first_error_or_miss_in_chain_order() {
+    for (ids, expected) in [
+        ([TX_HEX_BB, "malformed"], StatusCode::SERVICE_UNAVAILABLE),
+        (["malformed", TX_HEX_BB], StatusCode::NOT_FOUND),
+        ([TX_HEX_AA, TX_HEX_BB], StatusCode::NOT_FOUND),
+        ([TX_HEX_BB, TX_HEX_AA], StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let block = fixture_full_block(
+            HEX_64_AA,
+            700_000,
+            ids.iter().map(|id| scala_tx(id, 100)).collect(),
+            true,
+        );
+        let mut indexer = StubIndexer::caught_up();
+        indexer.unreadable = Some(TxId::from_bytes([0x22; 32]));
+        let chain = stub_chain(vec![(HEX_64_AA.to_string(), block)]);
+        let app = build_app_with_indexer(Arc::new(indexer), Some(chain));
+        let (status, _) = json_get(app, &format!("/blockchain/block/byHeaderId/{HEX_64_AA}")).await;
+        assert_eq!(status, expected);
+    }
+}
+
+#[tokio::test]
 async fn block_by_header_id_404_when_indexer_missing_tx() {
     // Chain has the block, but indexer doesn't have one of its txs —
     // surfaces to the client as a clean miss.
@@ -553,6 +576,7 @@ async fn json_post(
 
 struct StubIndexer {
     txs: HashMap<TxId, IndexedErgoTransaction>,
+    unreadable: Option<TxId>,
     status: IndexerStatus,
 }
 
@@ -560,6 +584,7 @@ impl StubIndexer {
     fn caught_up() -> Self {
         Self {
             txs: HashMap::new(),
+            unreadable: None,
             status: IndexerStatus::CaughtUp,
         }
     }
@@ -593,6 +618,9 @@ impl IndexerQuery for StubIndexer {
     }
 
     fn tx_by_id(&self, tx_id: &TxId) -> Result<Option<IndexedTxDto>, IndexerReadError> {
+        if self.unreadable == Some(*tx_id) {
+            return Err(IndexerReadError::temporary("failed transaction read"));
+        }
         Ok(self.txs.get(tx_id).cloned())
     }
     fn tx_by_global_index(&self, _n: u64) -> Result<Option<IndexedTxDto>, IndexerReadError> {

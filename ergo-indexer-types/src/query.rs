@@ -214,6 +214,13 @@ pub trait IndexerQuery: Send + Sync + 'static {
     }
 
     fn tx_by_id(&self, tx_id: &TxId) -> Result<Option<IndexedTxDto>, IndexerReadError>;
+
+    /// Resolve all IDs in chain order, including repeats. Stop at the
+    /// first error or missing transaction, just like repeated `tx_by_id`.
+    fn txs_by_ids(&self, ids: &[TxId]) -> Result<Option<Vec<IndexedTxDto>>, IndexerReadError> {
+        ids.iter().map(|id| self.tx_by_id(id)).collect()
+    }
+
     fn tx_by_global_index(&self, n: u64) -> Result<Option<IndexedTxDto>, IndexerReadError>;
     fn txs_by_global_range(&self, lo: u64, hi: u64) -> Result<Vec<IndexedTxDto>, IndexerReadError>;
 

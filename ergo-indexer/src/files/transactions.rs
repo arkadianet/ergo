@@ -2,7 +2,7 @@
 //! transaction fields except the data input IDs. Coalesce just those
 //! ranges across a page, keeping the full fallback for older encodings.
 use super::{
-    decode, inspect_transaction, invalid, lookup::Row, Anchor, Id, Piece, Snapshot,
+    decode, inspect_transaction, invalid, lookup::Row, Anchor, Id, Lookup, Piece, Snapshot,
     TransactionLocation, View,
 };
 use ergo_indexer_types::{BoxId, IndexedTxDto, TxId};
@@ -88,6 +88,14 @@ impl Page {
             rows: Vec::with_capacity(count),
             pieces: Vec::new(),
         }
+    }
+
+    fn find(lookup: &mut Lookup<'_>, next_box: u64, id: &Id) -> Result<Option<Self>> {
+        lookup.match_transaction(id, |row| {
+            let mut page = Self::new(next_box, 1);
+            page.push(row)?;
+            Ok(page)
+        })
     }
 
     fn push(&mut self, row: Row<'_>) -> Result<()> {
@@ -190,15 +198,34 @@ impl View {
         snapshot: &impl Snapshot,
         id: &Id,
     ) -> Result<Option<IndexedTxDto>> {
-        let Some(page) = self.lookup().match_transaction(id, |row| {
-            let mut page = Page::new(self.tip().next_box, 1);
-            page.push(row)?;
-            Ok(page)
-        })?
-        else {
+        let Some(page) = Page::find(&mut self.lookup(), self.tip().next_box, id)? else {
             return Ok(None);
         };
         Ok(page.finish(snapshot)?.pop())
+    }
+
+    /// Reassemble a block in caller order. Keep one directory lookup,
+    /// but resolve each full ID and its bytes before trying the next
+    /// one. A miss must not mask an earlier read failure or vice versa.
+    pub fn transactions_by_id(
+        &self,
+        snapshot: &impl Snapshot,
+        ids: &[TxId],
+    ) -> Result<Option<Vec<IndexedTxDto>>> {
+        let next_box = self.tip().next_box;
+        let mut lookup = self.lookup();
+        let mut rows = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(page) = Page::find(&mut lookup, next_box, id.as_bytes())? else {
+                return Ok(None);
+            };
+            if !page.pieces.is_empty() {
+                // Don't retain the directory record over a block read.
+                lookup = self.lookup();
+            }
+            rows.extend(page.finish(snapshot)?);
+        }
+        Ok(Some(rows))
     }
 }
 

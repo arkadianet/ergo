@@ -587,12 +587,25 @@ fn transaction_page_keeps_mixed_layouts_in_order_and_checks_the_full_read() -> R
             Some(row)
         );
     }
+    let ids = rows.iter().map(|row| row.id).collect::<Vec<_>>();
+    assert_eq!(view.transactions_by_id(&chain, &[])?, Some(Vec::new()));
+    assert_eq!(view.transactions_by_id(&chain, &ids)?.unwrap(), rows);
+    let mut alias = *ids[0].as_bytes();
+    alias[31] ^= 1; // Same index prefix, different full ID.
+    let alias = Digest32::from_bytes(alias);
+    assert!(view
+        .transactions_by_id(&chain, &[ids[0], alias, ids[1]])?
+        .is_none());
+
     // A changed input ID must fail the independent whole-transaction check.
     chain.blocks.get_mut(&head).unwrap().transactions[35] ^= 1;
     assert!(view.transactions(&chain, &numbers).is_err());
     assert!(view
         .transaction_by_id(&chain, rows[1].id.as_bytes())
         .is_err());
+    // A miss before the corrupt row must still stop the search.
+    assert!(view.transactions_by_id(&chain, &[alias, ids[1]])?.is_none());
+    assert!(view.transactions_by_id(&chain, &[ids[1], alias]).is_err());
     Ok(())
 }
 
