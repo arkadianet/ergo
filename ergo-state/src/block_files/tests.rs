@@ -96,6 +96,28 @@ fn one_snapshot_resolves_ranges_across_frames_by_height_and_by_id() -> Result<()
                     Some(big[65_529..131_087].to_vec())
                 ]
             );
+            // The middle range alone needs the last frame. A neighbouring
+            // bad range or conflicting expected height must still fail.
+            assert_eq!(
+                sections.transactions(&[range(2..4), range(200_120..200_123), range(2..4)])?,
+                [
+                    Some(big[2..4].to_vec()),
+                    Some(big[200_120..].to_vec()),
+                    Some(big[2..4].to_vec()),
+                ]
+            );
+            assert!(sections
+                .transactions(&[range(1..2), range(200_123..200_124)])
+                .is_err());
+            assert!(sections
+                .transactions(&[
+                    range(1..2),
+                    TransactionRead {
+                        height: 3,
+                        ..range(2..3)
+                    }
+                ])
+                .is_err());
             assert!(sections.transactions(&[range(200_123..200_124)]).is_err());
             assert!(sections.transactions(&[range(200_124..200_124)]).is_err());
             assert!(sections

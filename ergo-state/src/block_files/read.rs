@@ -95,7 +95,13 @@ enum Mode {
 
 enum Source {
     Id(Section),
-    Height(Applied, u32),
+    // The frame map already owns the physical location.
+    Height {
+        stream: Stream,
+        first: u32,
+        last: u32,
+        height: u32,
+    },
 }
 
 impl BlockFiles {
@@ -129,23 +135,33 @@ impl BlockFiles {
 
     fn resolve(&self, tx: &impl Tables, queries: &[Request], mode: Mode) -> Result<Vec<Answer>> {
         let mut answers: Vec<_> = queries.iter().map(|_| Answer::default()).collect();
-        let mut frames: BTreeMap<Location, Vec<(usize, Source)>> = BTreeMap::new();
+        let mut frames: BTreeMap<Location, Vec<(Range<usize>, Source)>> = BTreeMap::new();
         let mut rows = BTreeMap::new();
         let removed = prune::intervals(tx)?;
         let hidden = |height| removed.iter().any(|r| r.contains(&height));
-        for (i, q) in queries.iter().enumerate() {
+        // A transaction page often needs many pieces of one section.
+        // Resolve its catalogue entry once in this snapshot. Each piece
+        // still checks its own range, assembly and complete coverage.
+        let mut start = 0;
+        for group in queries.chunk_by(|a, b| a.id == b.id && a.expected == b.expected) {
+            let slots = start..start + group.len();
+            start = slots.end;
+            let q = &group[0];
             match catalog::by_id(tx, &q.id)? {
-                Some(ById::Deleted) => answers[i] = Answer::Deleted,
+                Some(ById::Deleted) => answers[slots].fill_with(|| Answer::Deleted),
                 Some(ById::Present {
                     section,
                     frames: refs,
                 }) => {
                     if hidden(section.height) {
-                        answers[i] = Answer::Deleted;
+                        answers[slots].fill_with(|| Answer::Deleted);
                         continue;
                     }
                     for at in refs {
-                        frames.entry(at).or_default().push((i, Source::Id(section)));
+                        frames
+                            .entry(at)
+                            .or_default()
+                            .push((slots.clone(), Source::Id(section)));
                     }
                 }
                 None => {
@@ -160,7 +176,7 @@ impl BlockFiles {
                         continue;
                     }
                     if hidden(height) {
-                        answers[i] = Answer::Deleted;
+                        answers[slots].fill_with(|| Answer::Deleted);
                         continue;
                     }
                     if q.expected.is_some_and(|(expected, _)| expected != height) {
@@ -183,10 +199,15 @@ impl BlockFiles {
                             }
                         };
                         for row in entries {
-                            frames
-                                .entry(row.at)
-                                .or_default()
-                                .push((i, Source::Height(*row, height)));
+                            frames.entry(row.at).or_default().push((
+                                slots.clone(),
+                                Source::Height {
+                                    stream: row.stream,
+                                    first: row.first,
+                                    last: row.last,
+                                    height,
+                                },
+                            ));
                         }
                     }
                 }
@@ -206,12 +227,12 @@ impl BlockFiles {
                 // writer itself. Only enqueue a hint here. Maintenance
                 // must recheck a current reference before any repair.
                 let damage = |info: FileInfo, e: &std::io::Error| {
-                    let (i, source) = &targets[0];
+                    let (slots, source) = &targets[0];
                     let height = match source {
                         Source::Id(s) => s.height,
-                        Source::Height(_, h) => *h,
+                        Source::Height { height, .. } => *height,
                     };
-                    self.note_damage(at, info, height, queries[*i].id, e);
+                    self.note_damage(at, info, height, queries[slots.start].id, e);
                 };
                 if file.as_ref().is_none_or(|(num, _, _)| *num != at.number) {
                     let info = catalog::info(tx, at.number)?;
@@ -229,20 +250,22 @@ impl BlockFiles {
                         .read(*info, at, decoder, true)
                         .map(ReadFrame::Decoded),
                     Some((decoder, false)) => reader.read_if(*info, at, decoder, |parts| {
-                        targets.iter().any(|(i, _)| {
-                            let q = &queries[*i];
-                            let Some(r) = &q.range else {
-                                return true;
-                            };
-                            // An empty range still needs proof that a section
-                            // exists. Assembly validates both bounds.
-                            r.is_empty()
-                                || parts.iter().any(|p| {
-                                    p.section.id == q.id
-                                        && p.offset < r.end
-                                        && r.start < p.offset + p.length
-                                })
-                        })
+                        targets
+                            .iter()
+                            .flat_map(|(slots, _)| &queries[slots.clone()])
+                            .any(|q| {
+                                let Some(r) = &q.range else {
+                                    return true;
+                                };
+                                // An empty range still needs proof that a section
+                                // exists. Assembly validates both bounds.
+                                r.is_empty()
+                                    || parts.iter().any(|p| {
+                                        p.section.id == q.id
+                                            && p.offset < r.end
+                                            && r.start < p.offset + p.length
+                                    })
+                            })
                     }),
                     None => reader.read_parts(*info, at).map(ReadFrame::Parts),
                 }
@@ -251,8 +274,8 @@ impl BlockFiles {
                 let parts = frame.parts();
                 let low = parts.iter().map(|p| p.section.height).min().unwrap();
                 let high = parts.iter().map(|p| p.section.height).max().unwrap();
-                for (i, source) in targets {
-                    let q = &queries[i];
+                for (slots, source) in targets {
+                    let q = &queries[slots.start];
                     let found = parts.iter().find(|p| p.section.id == q.id);
                     let section = match source {
                         Source::Id(s) => {
@@ -261,8 +284,13 @@ impl BlockFiles {
                             }
                             s
                         }
-                        Source::Height(row, height) => {
-                            if row.stream != info.stream || low > row.first || high < row.last {
+                        Source::Height {
+                            stream,
+                            first,
+                            last,
+                            height,
+                        } => {
+                            if stream != info.stream || low > first || high < last {
                                 return Err(bad("applied row outside physical frame interval"));
                             }
                             let Some(p) = found else { continue };
@@ -277,7 +305,10 @@ impl BlockFiles {
                     {
                         return Err(bad("block does not own requested section"));
                     }
-                    answers[i].cover(found.expect("checked by source"), &frame, q)?;
+                    let part = found.expect("checked by source");
+                    for i in slots {
+                        answers[i].cover(part, &frame, &queries[i])?;
+                    }
                 }
             }
         }
