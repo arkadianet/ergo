@@ -169,6 +169,51 @@ const ARRIVING_BYTES: u64 = 32 * 1024;
 pub(super) fn handle_sync_tick_at(state: &mut NodeState, now: Instant) {
     let tick_started = Instant::now();
     maybe_emit_gauges(state, now);
+    match state.store.repair_block_files(now) {
+        Ok(sections) if !sections.is_empty() => {
+            let requests = state.executor.request_block_repair(
+                &mut state.coordinator,
+                &sections,
+                &state.peer_manager,
+                now,
+            );
+            flush_actions(state, requests);
+        }
+        Ok(_) => {}
+        Err(error) => warn!(%error, "could not restore a damaged block frame"),
+    }
+    if let Err(error) = state.store.collect_block_files(now) {
+        let chain = state.store.chain_state_meta();
+        ergo_state::storage_observability::report_storage_failure(
+            &ergo_state::storage_observability::StorageFailureContext {
+                subsystem: "sync",
+                component: "section_retention",
+                database_path: Some(state.store.database_path()),
+                operation: "collect_block_files",
+                best_full_block_height: Some(chain.best_full_block_height),
+                best_header_height: Some(chain.best_header_height),
+                attempted_height: None,
+            },
+            &error,
+        );
+    }
+    if let ergo_state::StateBackendKind::Digest(store) = &mut state.store {
+        if let Err(error) = store.flush_if_due() {
+            let chain = store.chain_state();
+            ergo_state::storage_observability::report_storage_failure(
+                &ergo_state::storage_observability::StorageFailureContext {
+                    subsystem: "sync",
+                    component: "digest",
+                    database_path: Some(store.database_path()),
+                    operation: "flush_deferred",
+                    best_full_block_height: Some(chain.best_full_block_height),
+                    best_header_height: Some(chain.best_header_height),
+                    attempted_height: None,
+                },
+                &error,
+            );
+        }
+    }
 
     // 0-pre. NiPoPoW bootstrap. Runs BEFORE Mode 2 discovery so the
     // proof apply can complete before snapshot manifest verification

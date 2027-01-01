@@ -1,4 +1,6 @@
 use super::*;
+
+const STORE: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 use crate::{
     hash,
     power::{combinations, Disk, Fault, Op, Watch},
@@ -38,7 +40,7 @@ fn published_pages_are_never_touched_again_and_old_views_remain_readable() -> Re
     let watch = Watch::start(dir.path());
     let dict = dict();
     let mut decoder = Decoder::new(&dict)?;
-    let mut w = ActiveFile::create(dir.path(), 1, Stream::Proof, &dict)?;
+    let mut w = ActiveFile::create(dir.path(), STORE, 1, Stream::Proof, &dict)?;
     let r = w.reader();
     let first = w.append(&frame(&dict, 1))?.unwrap();
     let second = w.append(&frame(&dict, 2))?.unwrap();
@@ -69,8 +71,8 @@ fn published_pages_are_never_touched_again_and_old_views_remain_readable() -> Re
         Ok(())
     })?;
     assert_eq!(locations, [first, second, next]);
-    assert!(ActiveFile::resume(dir.path(), 1, sealed, &dict).is_err());
-    assert!(ActiveFile::create(dir.path(), 1, Stream::Proof, &dict).is_err());
+    assert!(ActiveFile::resume(dir.path(), STORE, 1, sealed, &dict).is_err());
+    assert!(ActiveFile::create(dir.path(), STORE, 1, Stream::Proof, &dict).is_err());
     Ok(())
 }
 
@@ -79,7 +81,7 @@ fn restart_keeps_only_the_recovered_page_boundary_including_after_an_uncommitted
 {
     let dir = tempdir()?;
     let dict = dict();
-    let mut w = ActiveFile::create(dir.path(), 1, Stream::Proof, &dict)?;
+    let mut w = ActiveFile::create(dir.path(), STORE, 1, Stream::Proof, &dict)?;
     let original = w.append(&frame(&dict, 1))?.unwrap();
     let old = w.info();
     w.sync()?;
@@ -87,7 +89,7 @@ fn restart_keeps_only_the_recovered_page_boundary_including_after_an_uncommitted
     let durable = std::fs::read(&path)?;
     let lost = w.append(&frame(&dict, 2))?.unwrap();
     w.seal()?;
-    let mut resumed = ActiveFile::resume(dir.path(), 1, old, &dict)?;
+    let mut resumed = ActiveFile::resume(dir.path(), STORE, 1, old, &dict)?;
     assert_eq!(std::fs::read(&path)?, durable);
     let other = resumed.append(&frame(&dict, 3))?.unwrap();
     assert_eq!(other.offset, lost.offset);
@@ -117,11 +119,11 @@ fn short_or_nonzero_durable_padding_is_corruption_even_with_a_valid_last_frame()
     wrong[4230] = 9;
     for damaged in [&bytes[..4229], &bytes[..8191], &wrong] {
         std::fs::write(&path, damaged)?;
-        assert!(ActiveFile::resume(dir.path(), 2, info, &dict).is_err());
+        assert!(ActiveFile::resume(dir.path(), STORE, 2, info, &dict).is_err());
         assert_eq!(std::fs::read(&path)?, damaged);
     }
     std::fs::write(&path, bytes)?;
-    let mut w = ActiveFile::resume(dir.path(), 2, info, &dict)?;
+    let mut w = ActiveFile::resume(dir.path(), STORE, 2, info, &dict)?;
     assert_eq!(w.append(&frame(&dict, 3))?.unwrap().offset, 8192);
     Ok(())
 }
@@ -137,7 +139,7 @@ fn failed_sync_or_short_write_stops_the_file_even_if_the_device_recovers() -> Re
         let dir = tempdir()?;
         let dict = dict();
         let watch = Watch::start(dir.path());
-        let mut w = ActiveFile::create(dir.path(), 2, Stream::Proof, &dict)?;
+        let mut w = ActiveFile::create(dir.path(), STORE, 2, Stream::Proof, &dict)?;
         watch.fail(fault);
         let packed = frame(&dict, 1);
         assert!(w.append(&packed).and_then(|_| w.sync()).is_err());
@@ -159,7 +161,7 @@ fn at_every_cut_the_last_promised_prefix_can_be_reopened() -> Result<()> {
     let dict = dict();
     let before = tempdir()?;
     let watch = Watch::start(root);
-    let mut w = ActiveFile::create(root, 1, Stream::Proof, &dict)?;
+    let mut w = ActiveFile::create(root, STORE, 1, Stream::Proof, &dict)?;
     let mut commits = vec![];
     for height in [1, 2, 3] {
         w.append(&frame(&dict, height))?;
@@ -193,9 +195,9 @@ fn at_every_cut_the_last_promised_prefix_can_be_reopened() -> Result<()> {
                 let copy = tempdir()?;
                 crate::power::write_files(root, copy.path(), &files);
                 if info.seal.is_none() {
-                    ActiveFile::resume(copy.path(), 1, *info, &dict)?;
+                    ActiveFile::resume(copy.path(), STORE, 1, *info, &dict)?;
                 }
-                let file = BlockFile::open(copy.path(), 1, Stream::Proof, &dict)?;
+                let file = BlockFile::open(copy.path(), STORE, 1, Stream::Proof, &dict)?;
                 file.check_recovered(*info)?;
                 file.inspect(*info, &mut Decoder::new(&dict)?, |_, _| Ok(()))?;
                 assert_eq!(std::fs::read(file.path())?, *data);
@@ -210,11 +212,29 @@ fn at_every_cut_the_last_promised_prefix_can_be_reopened() -> Result<()> {
 }
 
 #[test]
+fn a_failed_prefix_write_does_not_reserve_the_number() -> Result<()> {
+    let dir = tempdir()?;
+    let watch = Watch::start(dir.path());
+    let dict = dict();
+    let path = dir.path().join(Stream::Proof.name(1));
+    watch.fail(Fault::Write(".blk", 0));
+    assert!(ActiveFile::create(dir.path(), STORE, 1, Stream::Proof, &dict).is_err());
+    assert_eq!(watch.faults_left(), 0);
+    assert!(!path.try_exists()?);
+    let file = ActiveFile::create(dir.path(), STORE, 1, Stream::Proof, &dict)?;
+    let bytes = std::fs::read(&path)?;
+    assert!(ActiveFile::create(dir.path(), STORE, 1, Stream::Proof, &dict).is_err());
+    assert_eq!(std::fs::read(&path)?, bytes);
+    drop(file);
+    Ok(())
+}
+
+#[test]
 fn selecting_by_part_checks_the_crc_before_omitting_decompression() -> Result<()> {
     let root = tempdir()?;
     let dict = dict();
     let mut decoder = Decoder::new(&dict)?;
-    let mut w = ActiveFile::create(root.path(), 1, Stream::Proof, &dict)?;
+    let mut w = ActiveFile::create(root.path(), STORE, 1, Stream::Proof, &dict)?;
     let packed = frame(&dict, 7);
     let location = w.append(&packed)?.unwrap();
     w.sync()?;

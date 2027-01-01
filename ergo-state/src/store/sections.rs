@@ -162,7 +162,11 @@ impl<Tx: Tables, T: ReadableTable<&'static [u8], &'static [u8]>> Sections<'_, Tx
     pub(crate) fn get(&self, id: &[u8; 32]) -> Result<Option<SectionBytes<'_>>, StateError> {
         if let Some(files) = self.files {
             match files.read(self.txn, id)? {
-                Lookup::Legacy => {}
+                Lookup::Legacy => {
+                    if let Some(bytes) = files.previous(id)? {
+                        return Ok(Some(SectionBytes::File(bytes)));
+                    }
+                }
                 Lookup::Deleted => return Ok(None),
                 Lookup::Stored(_, bytes) => return Ok(Some(SectionBytes::File(bytes))),
             }
@@ -197,6 +201,11 @@ impl<Tx: Tables, T: ReadableTable<&'static [u8], &'static [u8]>> Sections<'_, Tx
                 Some(true) => continue,
                 Some(false) => return Ok(false),
                 None => {
+                    if let Some(files) = self.files {
+                        if files.previously_present(id)? {
+                            continue;
+                        }
+                    }
                     let Some(legacy) = &self.legacy else {
                         return Ok(false);
                     };
@@ -263,6 +272,12 @@ pub(crate) fn insert_untagged(
     txn.open_table(BLOCK_SECTIONS)?
         .insert(id.as_slice(), bytes)?;
     Ok(())
+}
+
+pub(crate) fn remove_legacy(txn: &WriteTransaction, id: &[u8; 32]) -> Result<bool, StateError> {
+    let mut table = txn.open_table(BLOCK_SECTIONS)?;
+    let found = table.remove(id.as_slice())?.is_some();
+    Ok(found)
 }
 
 /// Height eviction retains the modifier tag and the section's height

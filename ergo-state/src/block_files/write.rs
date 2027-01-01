@@ -56,14 +56,15 @@ impl Batch<'_> {
             .parent()
             .ok_or_else(|| bad("missing block store parent"))?;
         fs::sync_dir(parent).at(parent, "sync block directory entry")?;
-        let active =
-            ActiveFile::create(dir, number, stream, &files.dictionary).at(dir, "create file")?;
+        let active = ActiveFile::create(dir, files.id, number, stream, &files.dictionary)
+            .at(dir, "create file")?;
         tx.open_table(STATE_META)?
             .insert(META, decode(meta.encode())?.as_slice())?;
-        let mut handles = files.readers.write().unwrap_or_else(|e| e.into_inner());
-        if handles.insert(number, active.reader()).is_some() {
-            return Err(bad("reused block file number"));
-        }
+        files
+            .readers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .add(&active.reader())?;
         self.writer.active.insert(stream, active);
         Ok(())
     }
@@ -84,11 +85,12 @@ impl Batch<'_> {
             if !rollover {
                 if let Some(location) = active.append(packed).at(reader.path(), "append")? {
                     Self::save(tx, location.number, active.info())?;
+                    active::record(tx, location, decode(packed.recovery_prefix())?)?;
                     return Ok(location);
                 }
             }
             let full = self.writer.active.remove(&stream).expect("full file");
-            let info = full.seal().at(reader.path(), "seal")?;
+            let info = active::seal(tx, full, self.files.id, &self.files.dictionary)?;
             Self::save(tx, reader.number(), info)?;
         }
     }
@@ -261,7 +263,8 @@ impl BlockFiles {
         match catalog::by_id(tx, id)? {
             Some(ById::Deleted) => return Ok(false),
             None => match self.presence(tx, &[*id])?[0] {
-                None => return Ok(legacy),
+                None if !self.previously_present(id)? => return Ok(legacy),
+                None => {}
                 Some(false) => return Ok(false),
                 Some(true) => {}
             },

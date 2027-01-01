@@ -1844,11 +1844,8 @@ impl MiningHandle {
         self.network
     }
 
-    /// Borrow the configured mainnet/testnet DifficultyParams the handle
-    /// was built with. Mining's submit path forwards this to
-    /// `process_header_cfg_with_genesis` so block-version-aware difficulty
-    /// validation runs against the right network (mainnet uses
-    /// EIP-37 / 1024-block epochs, testnet uses 128-block epochs).
+    /// Network difficulty parameters used for candidate construction.
+    /// The executor validates submitted blocks under the same chain spec.
     pub fn chain_config(&self) -> &ergo_crypto::difficulty::DifficultyParams {
         &self.chain_config
     }
@@ -2526,10 +2523,8 @@ mod tests {
     fn verify_solution_offered_template_behind_same_parent_rebuild_accepts_its_solution() {
         // A newer template on the same parent does not hide an offered older
         // one: at a real target, a nonce that solves only the older template
-        // is accepted for it. A mined header whose section write failed is
-        // the best header without a body, so a tip build publishes such a
-        // newer template, not a clean job since the full tip did not move,
-        // before the miner resubmits the same solution; the resubmission must
+        // is accepted for it. A peer can supply the header without its
+        // body before a refresh on the same parent. A resubmission must
         // still reach the template it was found on.
         use ergo_crypto::autolykos::common::calc_n;
         use ergo_crypto::autolykos::v2::hit_for_v2;

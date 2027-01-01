@@ -41,7 +41,10 @@ fn check_interrupted() -> Result<()> {
 fn requires_interruption_cleanup(command: &crate::config::Command) -> bool {
     use crate::config::Command;
     match command {
-        Command::Backup { .. } | Command::Restore { .. } | Command::UpgradeData { .. } => true,
+        Command::Backup { .. }
+        | Command::Restore { .. }
+        | Command::UpgradeData { .. }
+        | Command::RepairBlocks { .. } => true,
         Command::Init(_)
         | Command::ApiKey { .. }
         | Command::MigrateRedb { .. }
@@ -230,6 +233,17 @@ fn run_with_status(command: &crate::config::Command) -> Result<(String, i32)> {
             *keep_pending_work,
         )?)?,
         Command::Doctor { data_dir } => serde_json::to_value(doctor(data_dir)?)?,
+        Command::RepairBlocks { data_dir } => {
+            let files = inventory(data_dir)?;
+            let databases = lock_databases(data_dir, &files)?;
+            let repaired = ergo_state::maintenance::repair_block_files(
+                &data_dir.join("state.redb"),
+                &databases["state.redb"].begin_read()?,
+                block_progress,
+            )?;
+            let report = inspect(data_dir, &databases)?;
+            serde_json::json!({"repaired": repaired, "inspection": report})
+        }
         Command::Revalidate {
             data_dir,
             network,
@@ -716,6 +730,8 @@ pub struct RestoreReport {
 
 #[derive(Debug, Serialize)]
 pub struct DoctorReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_files: Option<ergo_state::maintenance::BlockFilesReport>,
     pub repair: Option<ergo_state::maintenance::RepairReport>,
     pub tip: MaintenanceTip,
     pub utxo: Option<UtxoStats>,
@@ -842,6 +858,10 @@ fn lock_databases(root: &Path, files: &[PathBuf]) -> Result<BTreeMap<String, Rea
     Ok(databases)
 }
 
+fn block_progress() -> std::result::Result<(), ergo_state::store::StateError> {
+    check_interrupted().map_err(|_| ergo_state::store::StateError::OperatorInterrupted)
+}
+
 fn inspect(root: &Path, databases: &BTreeMap<String, ReadOnlyDatabase>) -> Result<DoctorReport> {
     let txn = databases["state.redb"].begin_read()?;
     let tip = inspect_tip(&txn)?;
@@ -889,7 +909,13 @@ fn inspect(root: &Path, databases: &BTreeMap<String, ReadOnlyDatabase>) -> Resul
         .map_err(|error| fail(format!("{name}: {error}")))?;
         counts.insert(name.clone(), tables);
     }
+    let block_files = ergo_state::maintenance::inspect_block_files(
+        &root.join("state.redb"),
+        &txn,
+        block_progress,
+    )?;
     Ok(DoctorReport {
+        block_files,
         repair: None,
         tip,
         utxo,
@@ -1641,6 +1667,82 @@ mod tests {
             fs::read(wallet.path().join("wallet/encrypted-seed")).unwrap(),
             b"opaque external secret"
         );
+    }
+
+    #[test]
+    fn backup_during_conversion_keeps_both_sources_and_the_verified_tree() {
+        let data = seeded_directory();
+        let parent = tempfile::tempdir().unwrap();
+        let state = data.path().join("state.redb");
+        let id = [5; 32];
+        {
+            let db = redb::Database::open(&state).unwrap();
+            let tx = ergo_state::begin_write_qr(&db).unwrap();
+            let table = redb::TableDefinition::<&[u8], &[u8]>::new("block_sections");
+            tx.open_table(table)
+                .unwrap()
+                .insert(id.as_slice(), b"legacy".as_slice())
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        assert!(ergo_state::maintenance::upgrade::split(&state, |_| Ok(())).unwrap());
+        {
+            let store = StateStore::open(&state).unwrap();
+            store
+                .store_block_section_typed(&[6; 32], b"new", 102)
+                .unwrap();
+        }
+        let backup_dir = parent.path().join("backup");
+        let saved = backup(data.path(), &backup_dir).unwrap();
+        assert!(saved
+            .files
+            .iter()
+            .any(|f| f.path.starts_with("old-blocks-")));
+        let restored = parent.path().join("restored");
+        restore(&backup_dir, &restored).unwrap();
+        assert!(doctor(&restored).unwrap().utxo.unwrap().state_root_verified);
+        let store = StateStore::open(&restored.join("state.redb")).unwrap();
+        assert_eq!(store.get_block_section(&id).unwrap().unwrap(), b"legacy");
+        assert_eq!(store.get_block_section(&[6; 32]).unwrap().unwrap(), b"new");
+    }
+
+    #[test]
+    fn backup_checks_block_files_before_copy_and_restores_their_exact_bytes() {
+        let data = seeded_directory();
+        let parent = tempfile::tempdir().unwrap();
+        let state = data.path().join("state.redb");
+        let store = StateStore::open(&state).unwrap();
+        let original = vec![17; 200_123];
+        store
+            .store_block_section_typed(&[6; 32], &original, 102)
+            .unwrap();
+        drop(store);
+        let report = doctor(data.path()).unwrap().block_files.unwrap();
+        assert_eq!((report.by_id, report.frames), (1, 4));
+        let dest = parent.path().join("copy");
+        let backup_files = backup(data.path(), &dest).unwrap().files;
+        let block = backup_files
+            .iter()
+            .find(|f| f.path.ends_with(".blk"))
+            .unwrap();
+        let restored = parent.path().join("restored");
+        restore(&dest, &restored).unwrap();
+        let reader = StateStore::open(&restored.join("state.redb")).unwrap();
+        assert_eq!(
+            reader.get_block_section(&[6; 32]).unwrap().unwrap(),
+            original
+        );
+        let corrupt = data.path().join(&block.path);
+        let mut bytes = fs::read(&corrupt).unwrap();
+        let end = bytes.len();
+        bytes[end - 1] = 1;
+        fs::write(&corrupt, &bytes).unwrap();
+        assert!(doctor(data.path()).is_err());
+        let refused = parent.path().join("refused");
+        assert!(backup(data.path(), &refused).is_err());
+        assert!(!refused.exists());
+        assert_eq!(fs::read(&corrupt).unwrap(), bytes);
+        assert!(verify_backup(&dest).is_ok());
     }
 
     #[test]

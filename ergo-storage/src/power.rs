@@ -12,6 +12,9 @@ use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
+#[cfg(unix)]
+pub mod unreadable;
+
 #[derive(Clone, Debug, Hash)]
 pub enum Op {
     Create(PathBuf),

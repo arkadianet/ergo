@@ -366,6 +366,34 @@ pub enum StateBackendKind {
 pub type SectionRef<'a> = (&'a [u8; 32], &'a [u8], u8);
 
 impl StateBackendKind {
+    fn block_files(&self) -> &crate::block_files::BlockFiles {
+        match self {
+            Self::Utxo(s) => &s.block_files,
+            Self::Digest(d) => &d.block_files,
+        }
+    }
+
+    /// Recheck the failed read, try parity, or return a bounded list
+    /// of missing sections to recover a still-referenced active frame.
+    pub fn repair_block_files(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Result<Vec<(u8, [u8; 32])>, StateError> {
+        self.block_files().repair_tick(&self.db_arc(), now)
+    }
+
+    /// Offer an admitted reply to an outstanding repair. The inbox
+    /// cannot add a reference or expose data below the pruning floor.
+    pub fn accept_block_repair(&self, kind: u8, id: [u8; 32], bytes: &[u8]) -> bool {
+        self.block_files().repair_delivery(kind, id, bytes)
+    }
+
+    /// Retire block files whose last reference has been removed. This
+    /// also runs during catch-up, when the optional expiry scans are off.
+    pub fn collect_block_files(&mut self, now: std::time::Instant) -> Result<usize, StateError> {
+        self.block_files().collect_due(&self.db_arc(), now)
+    }
+
     pub fn database_path(&self) -> &Path {
         match self {
             Self::Utxo(store) => store.database_path(),
@@ -421,10 +449,7 @@ impl StateBackendKind {
     ) -> Result<Vec<(u8, [u8; 32])>, StateError> {
         match self {
             Self::Utxo(s) => s.receive_block_section(id, bytes, kind),
-            Self::Digest(d) => {
-                d.store_block_section_typed(&id, &bytes, kind)?;
-                Ok(vec![])
-            }
+            Self::Digest(d) => d.receive_block_section(id, bytes, kind),
         }
     }
 
@@ -432,7 +457,7 @@ impl StateBackendKind {
     pub fn preserve_side_block(&self, header: &[u8; 32]) -> Result<(), StateError> {
         match self {
             Self::Utxo(s) => s.preserve_side_block(header),
-            Self::Digest(_) => Ok(()),
+            Self::Digest(d) => d.preserve_side_block(header),
         }
     }
 
@@ -445,7 +470,7 @@ impl StateBackendKind {
         }
     }
 
-    /// Read independently committed section tables without consuming apply's
+    /// Serve queued or committed sections without consuming apply's
     /// persist-result channel. Availability is not a durability claim.
     pub fn read_section_for_serving(
         &self,

@@ -1,4 +1,6 @@
 use super::*;
+
+const STORE: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 use crate::{hash, seal::Seal, PAGE};
 use std::io::{Result, Write};
 use tempfile::tempfile;
@@ -19,12 +21,12 @@ fn decoder_bytes(bytes: &[u8]) -> Result<std::fs::File> {
 #[test]
 fn independent_mainnet_examples_cross_a_frame_inside_a_box() -> Result<()> {
     let file = decoder_bytes(BODY)?;
-    let dict = Dictionary::load(&file, Stream::Body, 1, dictionary().hash())?;
-    assert_eq!(dict.prefix(Stream::Body, 1)?, BODY[..PAGE]);
+    let dict = Dictionary::load(&file, STORE, Stream::Body, 1, dictionary().hash())?;
+    assert_eq!(dict.prefix(STORE, Stream::Body, 1)?, BODY[..PAGE]);
     Seal::new(2, hash(BODY))?.verify(&file)?;
     let proof_file = decoder_bytes(PROOF)?;
-    dict.verify_copy(&proof_file, Stream::Proof, 2)?;
-    assert_eq!(dict.prefix(Stream::Proof, 2)?, PROOF[..PAGE]);
+    dict.verify_copy(&proof_file, STORE, Stream::Proof, 2)?;
+    assert_eq!(dict.prefix(STORE, Stream::Proof, 2)?, PROOF[..PAGE]);
     let mut reader = Decoder::new(&dict)?;
     let first = reader.decode(Stream::Body, &BODY[4096..4328])?;
     let second = reader.decode(Stream::Body, &BODY[4328..4732])?;
@@ -60,28 +62,33 @@ fn dictionary_always_checks_the_copy_in_the_open_file() -> Result<()> {
     let dict = dictionary();
     let file = decoder_bytes(BODY)?;
     for (stream, n) in [(Stream::Proof, 1), (Stream::Body, 0), (Stream::Body, 2)] {
-        assert!(dict.verify_copy(&file, stream, n).is_err());
+        assert!(dict.verify_copy(&file, STORE, stream, n).is_err());
     }
-    assert!(Dictionary::load(&file, Stream::Body, 1, [0; 32]).is_err());
-    for i in (0..64).chain([64, 191, 192, PAGE - 1]) {
+    assert!(Dictionary::load(&file, STORE, Stream::Body, 1, [0; 32]).is_err());
+    assert!(Dictionary::load(&file, [9; 16], Stream::Body, 1, dict.hash()).is_err());
+    assert!(dict.verify_copy(&file, [9; 16], Stream::Body, 1).is_err());
+    for i in (0..80).chain([80, 207, 208, PAGE - 1]) {
         let mut copy = BODY[..PAGE].to_vec();
         copy[i] ^= 1;
         let damaged = decoder_bytes(&copy)?;
-        assert!(dict.verify_copy(&damaged, Stream::Body, 1).is_err(), "{i}");
         assert!(
-            Dictionary::load(&damaged, Stream::Body, 1, dict.hash()).is_err(),
+            dict.verify_copy(&damaged, STORE, Stream::Body, 1).is_err(),
+            "{i}"
+        );
+        assert!(
+            Dictionary::load(&damaged, STORE, Stream::Body, 1, dict.hash()).is_err(),
             "{i}"
         );
     }
-    for n in [1, PAGE - 64, PAGE - 63, MAX_DICTIONARY] {
+    for n in [1, PAGE - 80, PAGE - 79, MAX_DICTIONARY] {
         let d = Dictionary::new(vec![1; n].into_boxed_slice())?;
-        let prefix = d.prefix(Stream::Proof, u64::MAX)?;
-        assert_eq!(prefix.len(), (64 + n).next_multiple_of(PAGE));
-        d.verify_copy(&decoder_bytes(&prefix)?, Stream::Proof, u64::MAX)?;
+        let prefix = d.prefix(STORE, Stream::Proof, u64::MAX)?;
+        assert_eq!(prefix.len(), (80 + n).next_multiple_of(PAGE));
+        d.verify_copy(&decoder_bytes(&prefix)?, STORE, Stream::Proof, u64::MAX)?;
     }
     assert!(Dictionary::new(Box::default()).is_err());
     assert!(Dictionary::new(vec![2; MAX_DICTIONARY + 1].into_boxed_slice()).is_err());
-    assert!(dict.prefix(Stream::Proof, 0).is_err());
+    assert!(dict.prefix(STORE, Stream::Proof, 0).is_err());
     Ok(())
 }
 
@@ -313,6 +320,13 @@ fn independent_catalog_pins_both_streams_and_their_exact_frame_hashes() -> Resul
             assert_eq!(seal.hash(), hash(source));
         } else {
             assert_eq!(f.offset + f.length, file.end);
+            let layout = binary(&data["block_active_v1"][hex::encode(&key[5..])]);
+            let prefix = layout.strip_prefix(f.hash.as_slice()).unwrap();
+            assert!(bytes.starts_with(prefix));
+            let plan = RecoveryPlan::parse(applied.stream, prefix)?;
+            assert_eq!(plan.encoded_len(), bytes.len());
+            let frame = Decoder::new(&dictionary())?.decode(applied.stream, bytes)?;
+            assert_eq!(plan.parts(), frame.parts());
         }
         for end in 0..key.len() {
             assert!(Applied::decode(&key[..end], &val).is_err());
@@ -409,17 +423,17 @@ fn bad_catalog_rows_cannot_drive_allocation_or_read_past_a_pinned_end() -> Resul
 fn decoder_needs_the_embedded_dictionary_and_validates_every_copy() -> Result<()> {
     let data = include_bytes!("../../../test-vectors/storage-v1/two-lanes.blk");
     let file = decoder_bytes(data)?;
-    let dict = Dictionary::load(&file, Stream::Body, 3, dictionary().hash())?;
+    let dict = Dictionary::load(&file, STORE, Stream::Body, 3, dictionary().hash())?;
     Seal::new(65, hash(data))?.verify(&file)?;
     let mut decoder = Decoder::new(&dict)?;
     let start = 4096 + Frame::encoded_len(Stream::Body, &data[4096..])?;
     assert_eq!(start, 262228);
     let frame = &data[start..start + 100];
     let parsed = decoder.decode(Stream::Body, frame)?;
-    assert_eq!(parsed.pieces().next().unwrap().1, &data[64..192]);
+    assert_eq!(parsed.pieces().next().unwrap().1, &data[80..208]);
     let wrong = Dictionary::new(vec![0; 128].into_boxed_slice())?;
     assert!(Decoder::new(&wrong)?.decode(Stream::Body, frame).is_err());
-    assert!(wrong.verify_copy(&file, Stream::Body, 3).is_err());
+    assert!(wrong.verify_copy(&file, STORE, Stream::Body, 3).is_err());
     Ok(())
 }
 
@@ -437,5 +451,28 @@ fn one_reference_per_section_in_a_frame() -> Result<()> {
     assert!(Decoder::new(&dict)?
         .decode(Stream::Body, &duplicate)
         .is_err());
+    Ok(())
+}
+
+#[test]
+fn recovery_reproduces_each_original_frame_and_requires_the_catalog_hash() -> Result<()> {
+    let dict = dictionary();
+    let bytes = (0..240_001).map(|n| (n % 197) as u8).collect::<Vec<_>>();
+    for size in [31, 32_768, 65_537, MAX_RAW] {
+        for packed in pack(&dict, size, &bytes)? {
+            let prefix = packed.recovery_prefix()?;
+            let plan = || RecoveryPlan::parse(Stream::Body, prefix);
+            let original = plan()?;
+            assert_eq!(original.parts(), packed.parts);
+            assert_eq!(original.encoded_len(), packed.bytes.len());
+            let p = packed.parts[0];
+            let raw = bytes[p.offset as usize..][..p.length as usize].to_vec();
+            assert_eq!(original.raw_size(), raw.len());
+            assert!(plan()?.rebuild(&dict, raw.clone(), [0; 32]).is_err());
+            assert_eq!(original.rebuild(&dict, raw, packed.hash)?, packed.bytes);
+            assert!(RecoveryPlan::parse(Stream::Body, &prefix[..prefix.len() - 1]).is_err());
+            assert!(RecoveryPlan::parse(Stream::Proof, prefix).is_err());
+        }
+    }
     Ok(())
 }

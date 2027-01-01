@@ -74,8 +74,8 @@ pub(crate) struct HeaderSectionTables {
     /// How many buffered headers each height has.
     batch_heights: HashMap<u32, usize>,
     pub(crate) batching: bool,
-    /// Set once a background writer makes deferred commits durable. Until
-    /// then every header commit is durable by itself.
+    /// Set when the background writer or the digest sync loop bounds
+    /// the age of deferred commits. Otherwise each header is durable.
     pub(crate) deferred: Option<Arc<crate::persist::DeferredCommits>>,
 }
 
@@ -369,12 +369,10 @@ impl HeaderSectionTables {
         &self,
         modifier_id: &[u8; 32],
     ) -> Result<Option<Vec<u8>>, StateError> {
+        let files = crate::block_files::of(&self.db);
+        let _pin = files.as_ref().map(|f| f.pin());
         let read_txn = self.db.begin_read()?;
-        sections::read_with(
-            &read_txn,
-            crate::block_files::of(&self.db).as_deref(),
-            modifier_id,
-        )
+        sections::read_with(&read_txn, files.as_deref(), modifier_id)
     }
 
     /// Retrieve header metadata by header ID. Checks the batch buffer first.

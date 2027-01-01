@@ -333,20 +333,23 @@ pub(super) fn setup(
     }
     executor.set_reemission_rules(reemission_rules);
 
-    // 6. IBD durability mode (opt-in via --ibd-flush-interval). The
-    // IBD batch-flush window and the background persist pipeline are
-    // both AVL+-arena write-path concerns on the UTXO backend; the
-    // digest backend commits each block's root inside one redb txn in
-    // `apply_block_digest` (no batched AVL replay), so neither applies.
-    if let Some(s) = store.as_utxo_mut() {
-        if config.ibd_flush_interval > 0 {
-            s.set_ibd_mode(true, config.ibd_flush_interval)?;
-            info!(
-                flush_interval = config.ibd_flush_interval,
-                "IBD durability enabled",
-            );
+    // 6. Both backends recover the newest unflushed blocks from peers.
+    // Only UTXO nodes need a separate worker for the state tree.
+    if config.ibd_flush_interval > 0 {
+        match &mut *store {
+            ergo_state::StateBackendKind::Utxo(s) => {
+                s.set_ibd_mode(true, config.ibd_flush_interval)?
+            }
+            ergo_state::StateBackendKind::Digest(s) => {
+                s.set_ibd_mode(true, config.ibd_flush_interval)?
+            }
         }
-
+        info!(
+            flush_interval = config.ibd_flush_interval,
+            "IBD durability enabled"
+        );
+    }
+    if let Some(s) = store.as_utxo_mut() {
         // 6b. Background persist pipeline — decouples redb writes from the
         // block processing hot path. Queue depth 64 lets the persist thread
         // coalesce up to MAX_BATCH_BLOCKS (50) jobs into a single redb txn

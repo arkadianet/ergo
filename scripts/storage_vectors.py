@@ -55,10 +55,13 @@ def seal(pages):
     return b"".join(pages) + checks + b"".join(p.to_bytes(PAGE, "little") for p in parity)
 
 
+STORE_ID = bytes(range(16))
+
+
 def block_header(stream, number):
-    prefix = le("8sHBBQI32sI", b"ERGOBLK1", 1, stream, 0, number,
-                len(DICTIONARY), h(DICTIONARY), 0)
-    assert len(prefix) == 60
+    prefix = le("8sHBBQI32s16sI", b"ERGOBLK1", 1, stream, 0, number,
+                len(DICTIONARY), h(DICTIONARY), STORE_ID, 0)
+    assert len(prefix) == 76
     return (prefix + crc(prefix) + DICTIONARY).ljust(PAGE, b"\0")
 
 
@@ -250,10 +253,14 @@ def examples():
     part_p = part(104, 2, head, h(proof), proof_data)
     p_frames = [(2, frame(2, [part_p], zstd=True))]
     catalog = {
-        "state_meta": {"block_files": (le("H", 1) + bytes(range(16))
+        "state_meta": {"block_files": (le("H", 1) + STORE_ID
                                        + h(DICTIONARY) + le("Q", 3)).hex()},
         "block_files_v1": {}, "block_frames_v1": {},
         "block_by_id_v1": {"ff" * 32: "00"},
+        "block_removed_v1": {"3": 6, "8": 9},
+        "block_links_v1": {"1": len(body_frames) + 2, "2": len(p_frames)},
+        "block_side_height_v1": {(struct.pack(">I", 1) + first[0][:32]).hex(): ""},
+        "block_active_v1": {},
     }
     # A by-ID override of the split transaction, as during a fork.
     refs = b""
@@ -269,6 +276,11 @@ def examples():
             locator = struct.pack(">BIQI", number, height, number, len(data))
             value = le("II", height, len(raw)) + h(raw)
             catalog["block_frames_v1"][locator.hex()] = value.hex()
+            if number == 2:
+                key = struct.pack(">QI", number, len(data))
+                count, = struct.unpack_from("<H", raw, 6)
+                prefix = raw[:32 + count * 52]
+                catalog["block_active_v1"][key.hex()] = (h(raw) + prefix).hex()
             data += raw
         if number == 1:
             data = seal([data[:PAGE], data[PAGE:].ljust(PAGE, b"\0")])

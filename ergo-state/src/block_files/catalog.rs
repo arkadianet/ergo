@@ -79,8 +79,26 @@ pub(super) fn by_id(tx: &impl Tables, id: &Id) -> Result<Option<ById>> {
 
 pub(super) fn put_id(tx: &WriteTransaction, id: &Id, entry: &ById) -> Result<()> {
     let bytes = decode(entry.encode())?;
-    tx.open_table(BY_ID)?
-        .insert(id.as_slice(), bytes.as_slice())?;
+    let old = tx
+        .open_table(BY_ID)?
+        .insert(id.as_slice(), bytes.as_slice())?
+        .map(|v| decode(ById::decode(*id, v.value())))
+        .transpose()?;
+    if let Some(old) = old {
+        references::by_id(tx, &old, false)?;
+    }
+    references::by_id(tx, entry, true)
+}
+
+pub(super) fn erase_id(tx: &WriteTransaction, id: &Id) -> Result<()> {
+    let old = tx
+        .open_table(BY_ID)?
+        .remove(id.as_slice())?
+        .map(|v| decode(ById::decode(*id, v.value())))
+        .transpose()?;
+    if let Some(entry) = old {
+        references::by_id(tx, &entry, false)?;
+    }
     Ok(())
 }
 
@@ -110,5 +128,17 @@ pub(super) fn put_applied(tx: &WriteTransaction, entry: Applied) -> Result<()> {
     {
         return Err(bad("duplicate physical applied frame"));
     }
-    Ok(())
+    references::link(tx, entry.at.number, true)
+}
+
+pub(super) fn erase_applied(tx: &WriteTransaction, entry: Applied) -> Result<()> {
+    let (key, expected) = decode(entry.encode())?;
+    if tx
+        .open_table(FRAMES)?
+        .remove(key.as_slice())?
+        .is_none_or(|v| v.value() != expected)
+    {
+        return Err(bad("applied frame changed during removal"));
+    }
+    references::link(tx, entry.at.number, false)
 }

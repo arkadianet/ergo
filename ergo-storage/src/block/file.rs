@@ -26,12 +26,19 @@ pub struct BlockFile {
 
 impl BlockFile {
     /// Open read-only, validating this file's entire dictionary copy.
-    pub fn open(dir: &Path, number: u64, stream: Stream, dict: &Dictionary) -> Result<Self> {
-        Self::access(dir, number, stream, dict, false)
+    pub fn open(
+        dir: &Path,
+        store: [u8; 16],
+        number: u64,
+        stream: Stream,
+        dict: &Dictionary,
+    ) -> Result<Self> {
+        Self::access(dir, store, number, stream, dict, false)
     }
 
     fn access(
         dir: &Path,
+        store: [u8; 16],
         number: u64,
         stream: Stream,
         dict: &Dictionary,
@@ -39,7 +46,7 @@ impl BlockFile {
     ) -> Result<Self> {
         let path = dir.join(stream.name(number));
         let file = OpenOptions::new().read(true).write(write).open(&path)?;
-        dict.verify_copy(&file, stream, number)?;
+        dict.verify_copy(&file, store, stream, number)?;
         Ok(Self {
             file,
             path,
@@ -145,6 +152,17 @@ impl BlockFile {
         decoder: &mut Decoder<'_>,
         mut visit: impl FnMut(Location, &Frame) -> Result<()>,
     ) -> Result<()> {
+        self.inspect_with_prefix(info, decoder, |at, frame, _| visit(at, frame))
+    }
+
+    /// Supply the exact header and descriptors for an active recovery
+    /// record, reusing the bytes that were already read for inspection.
+    pub fn inspect_with_prefix(
+        &self,
+        info: FileInfo,
+        decoder: &mut Decoder<'_>,
+        mut visit: impl FnMut(Location, &Frame, &[u8]) -> Result<()>,
+    ) -> Result<()> {
         self.check(info)?;
         if let Some(seal) = info.seal {
             seal.verify(&self.file)?;
@@ -182,7 +200,11 @@ impl BlockFile {
                 length,
                 hash: hash(&bytes),
             };
-            visit(location, &frame)?;
+            visit(
+                location,
+                &frame,
+                super::frame::recovery_prefix(self.stream, &bytes)?,
+            )?;
             offset += length;
         }
         Ok(())
@@ -203,12 +225,25 @@ pub struct ActiveFile {
 impl ActiveFile {
     /// The directory itself must already be durable. Refuse to overwrite
     /// an existing file, including one left by an abandoned transaction.
-    pub fn create(dir: &Path, number: u64, stream: Stream, dict: &Dictionary) -> Result<Self> {
-        let prefix = dict.prefix(stream, number)?;
+    pub fn create(
+        dir: &Path,
+        store: [u8; 16],
+        number: u64,
+        stream: Stream,
+        dict: &Dictionary,
+    ) -> Result<Self> {
+        let prefix = dict.prefix(store, stream, number)?;
         let path = dir.join(stream.name(number));
         let file = fs::create_new(&path)?;
-        fs::write_all_at(&file, &path, &prefix, 0)?;
-        dict.verify_copy(&file, stream, number)?;
+        if let Err(e) = fs::write_all_at(&file, &path, &prefix, 0)
+            .and_then(|_| dict.verify_copy(&file, store, stream, number))
+        {
+            // Only this successful create_new owns the path. If cleanup
+            // also fails, startup reclaims the uncommitted file.
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
         let start = dict.first_frame();
         let handle = Arc::new(BlockFile {
             file,
@@ -230,11 +265,24 @@ impl ActiveFile {
     /// Only on exclusive recovery, before a store starts serving requests.
     /// Discard a possible later append or abandoned seal, leaving the full
     /// final page of the committed version untouched.
-    pub fn resume(dir: &Path, number: u64, info: FileInfo, dict: &Dictionary) -> Result<Self> {
+    pub fn resume(
+        dir: &Path,
+        store: [u8; 16],
+        number: u64,
+        info: FileInfo,
+        dict: &Dictionary,
+    ) -> Result<Self> {
         if info.seal.is_some() {
             return Err(invalid("attempt to append to a sealed block file"));
         }
-        let handle = Arc::new(BlockFile::access(dir, number, info.stream, dict, true)?);
+        let handle = Arc::new(BlockFile::access(
+            dir,
+            store,
+            number,
+            info.stream,
+            dict,
+            true,
+        )?);
         handle.check_recovered(info)?;
         let cursor = info.end.next_multiple_of(PAGE_LEN);
         let dirty = handle.file.metadata()?.len() > u64::from(cursor);
@@ -341,11 +389,17 @@ impl ActiveFile {
 
     /// Finish this file once. Even when an enclosing transaction is light,
     /// its next durable successor need only sync the new active file.
-    pub fn seal(mut self) -> Result<FileInfo> {
+    #[cfg(test)]
+    pub(super) fn seal(self) -> Result<FileInfo> {
+        self.seal_checked(|_| Ok(()))
+    }
+
+    /// Validate active frame hashes in the same pass that computes parity.
+    pub fn seal_checked(mut self, check: impl FnMut(&[u8]) -> Result<()>) -> Result<FileInfo> {
         self.ensure_writable()?;
         self.pad()?;
         let h = &self.handle;
-        let seal = Seal::append(&h.file, &h.path, self.cursor / PAGE_LEN)?;
+        let seal = Seal::append_checked(&h.file, &h.path, self.cursor / PAGE_LEN, check)?;
         self.persist()?;
         Ok(FileInfo {
             stream: self.handle.stream,

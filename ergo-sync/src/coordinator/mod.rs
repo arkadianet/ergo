@@ -90,6 +90,10 @@ pub trait ChainView {
     fn best_header_id(&self) -> [u8; 32];
     fn best_header_height(&self) -> u32;
     fn best_full_block_height(&self) -> u32;
+    /// An inclusive, temporary ceiling from the bounded section buffer.
+    fn section_download_limit(&self) -> u32 {
+        u32::MAX
+    }
     /// Check if a header ID is on our best chain.
     fn is_on_best_chain(&self, header_id: &[u8; 32]) -> bool;
     /// Check if a header is known (validated, in our store).

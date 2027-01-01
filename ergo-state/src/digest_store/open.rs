@@ -94,6 +94,7 @@ impl DigestStateStore {
         genesis_state_digest: [u8; 33],
         redb_cache_bytes: usize,
     ) -> Result<Self, StateError> {
+        crate::block_files::upgrade::require_settled(path)?;
         let db = Arc::new(crate::redb_util::open_with_repair_logging_and_cache(
             path,
             "digest_state_store",
@@ -186,6 +187,8 @@ impl DigestStateStore {
 
         Ok(Self {
             block_files: crate::block_files::BlockFiles::attach(&db, path)?,
+            commits: Default::default(),
+            submitted_blocks: Default::default(),
             db,
             redb_cache_bytes,
             db_path: path.to_path_buf(),

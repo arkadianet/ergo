@@ -34,6 +34,11 @@ impl DigestStateStore {
             Some(sections),
         )?;
         self.chain_state = chain;
+        self.submitted_blocks.note(id);
+        for (section, _, _) in sections {
+            self.block_files.discard(section);
+        }
+        self.commits.durable();
         Ok(())
     }
 
@@ -103,7 +108,16 @@ impl DigestStateStore {
         let prev_chain_state_bytes = self.chain_state.serialize();
         let new_chain_state_bytes = new_chain_state.serialize();
 
-        let write_txn = crate::begin_write_qr(&self.db)?;
+        let head = &new_chain_state.best_full_block_id;
+        let durable = self.commits.due(new_height) || self.submitted_blocks.contains(head);
+        let downloads = self.block_files.downloads(head);
+        // The batch below syncs the old tail and these sections together
+        // under the redb writer lock, including when downloads is empty.
+        let write_txn = if durable {
+            crate::redb_util::begin_write_deferred(&self.db)?
+        } else {
+            crate::redb_util::begin_write_light(&self.db)?
+        };
         {
             // 1. Record the digest we're moving AWAY from at its
             //    height — rollback_to(prev_height) restores from
@@ -147,7 +161,21 @@ impl DigestStateStore {
                 })?;
             }
         }
+        let batch = crate::store::sections::publish(
+            &write_txn,
+            Some(&self.block_files),
+            crate::block_files::applied_inputs(&downloads, None, new_height),
+            true,
+            durable,
+        )?;
+        if !durable {
+            self.commits.mark();
+        }
         write_txn.commit()?;
+        batch.expect("digest store has block files").committed();
+        self.block_files.published(&downloads);
+        self.submitted_blocks.take(head);
+        self.commits.applied(durable);
 
         self.root_digest = new_root_digest;
         self.chain_state = new_chain_state;
@@ -208,10 +236,7 @@ impl crate::backend::HeaderSectionStore for DigestStateStore {
         self.headers.popow_chain_id_at_height(height)
     }
     fn get_block_section(&self, modifier_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
-        // No persist pipeline to drain — the digest store commits header
-        // and section writes synchronously, unlike the UTXO backend's
-        // batched async commit, so the read sees committed state directly.
-        self.headers.get_block_section(modifier_id)
+        self.visible_section(modifier_id)
     }
     fn get_section_height(&self, section_id: &[u8; 32]) -> Result<Option<u32>, StateError> {
         self.headers.get_section_height(section_id)
@@ -260,11 +285,15 @@ impl crate::backend::HeaderSectionStore for DigestStateStore {
     }
     fn store_block_sections_durable(
         &self,
-        // Every block of this backend is on disk at once.
-        _header_id: &[u8; 32],
+        header_id: &[u8; 32],
         sections: &[(&[u8; 32], &[u8], u8)],
     ) -> Result<(), StateError> {
-        self.headers.store_block_sections_durable(sections)
+        self.headers.store_block_sections_durable(sections)?;
+        self.submitted_blocks.note(header_id);
+        for (id, _, _) in sections {
+            self.block_files.discard(id);
+        }
+        Ok(())
     }
     fn begin_header_batch(&mut self) {
         self.headers.begin_header_batch()
@@ -343,10 +372,7 @@ impl crate::backend::HeaderSectionStore for DigestStateStore {
         crate::reader::ChainStoreReader::new(self.db.clone())
     }
     fn shutdown_cleanly(&mut self) -> Result<(), StateError> {
-        // Even without a persist worker, light section writes can
-        // still be unsynced. Surface a failed barrier to the caller.
-        crate::begin_write_qr(&self.db)?.commit()?;
-        Ok(())
+        self.flush_digest()
     }
 }
 
@@ -409,13 +435,12 @@ impl crate::backend::BlockApply for DigestStateStore {
         // Fetch the persisted ADProofs section. Absence is
         // data-availability (the proof has not been downloaded/stored
         // yet), NOT block invalidity — do not mark session-invalid.
-        let section_bytes = self
-            .headers
-            .get_block_section(&ad_proofs_id)?
-            .ok_or_else(|| StateError::DigestAdProofsSectionMissing {
+        let section_bytes = self.visible_section(&ad_proofs_id)?.ok_or_else(|| {
+            StateError::DigestAdProofsSectionMissing {
                 header_id: header_id_hex.clone(),
                 ad_proofs_id: hex::encode(ad_proofs_id),
-            })?;
+            }
+        })?;
 
         // Parse the section envelope and re-enforce the trailing-byte
         // and inner-header-id checks ingress performs, so a persisted

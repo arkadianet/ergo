@@ -4,14 +4,25 @@
 //! pinned redb snapshot and need no writer lock. Publication cannot resume
 //! after an I/O failure until recovery checks the last durable catalog.
 
+mod active;
 mod branch;
 mod catalog;
+mod handles;
+use handles::Readers;
+pub(crate) mod check;
+mod collect;
+pub(crate) use collect::Pin;
 #[cfg(test)]
 pub(crate) mod power;
+mod prune;
 mod read;
+mod recover;
+mod references;
+pub(crate) mod repair;
 #[cfg(test)]
 mod tests;
 pub(crate) use read::{Lookup, Request};
+pub mod upgrade;
 mod waiting;
 pub(crate) use waiting::{applied_inputs, Download, Downloads};
 mod write;
@@ -90,9 +101,12 @@ pub(crate) struct BlockFiles {
     id: [u8; 16],
     dir: PathBuf,
     dictionary: Arc<Dictionary>,
-    readers: RwLock<BTreeMap<u64, Arc<BlockFile>>>,
+    readers: RwLock<Readers>,
     writer: Mutex<Writer>,
     waiting: Mutex<waiting::Waiting>,
+    pins: Arc<Mutex<collect::Pins>>,
+    repairs: Option<Mutex<recover::Repairs>>,
+    source: RwLock<Option<Arc<upgrade::Source>>>,
 }
 
 impl std::fmt::Debug for BlockFiles {
@@ -134,7 +148,7 @@ fn load_dictionary(
             let name = dir.join(info.stream.name(number));
             let file = std::fs::File::open(&name).at(&name, "open")?;
             Arc::new(
-                Dictionary::load(&file, info.stream, number, meta.dictionary)
+                Dictionary::load(&file, meta.id, info.stream, number, meta.dictionary)
                     .at(&name, "read dictionary")?,
             )
         }
@@ -146,6 +160,12 @@ fn load_dictionary(
 /// A database handle on its own has no parent path. It cannot distinguish
 /// a missing section from a file-backed override or a deletion.
 pub(crate) fn require_legacy(tx: &impl Tables) -> Result<()> {
+    if upgrade::has_source(tx)? {
+        return Err(bad("section reader needs the previous block database"));
+    }
+    if !prune::intervals(tx)?.is_empty() {
+        return Err(bad("section reader needs the block removal intervals"));
+    }
     if let Some(files) = tx.table(FILES)? {
         if files.first()?.is_some() {
             return Err(bad("section reader needs the database's block directory"));
@@ -175,7 +195,7 @@ impl BlockFiles {
             .join(format!("blocks-{}", hex::encode(meta.id)));
         let infos = file_table(tx)?;
         let dictionary = load_dictionary(&dir, &meta, &infos)?;
-        let mut readers = BTreeMap::new();
+        let mut readers = Readers::default();
         let mut streams = std::collections::BTreeSet::new();
         for (number, info) in infos {
             if number == 0 || number >= meta.next {
@@ -185,10 +205,10 @@ impl BlockFiles {
                 return Err(bad("two active files for one block stream"));
             }
             let name = dir.join(info.stream.name(number));
-            let f = BlockFile::open(&dir, number, info.stream, &dictionary)
+            let f = BlockFile::open(&dir, meta.id, number, info.stream, &dictionary)
                 .at(&name, "open offline")?;
             f.check_recovered(info).at(&name, "check durable length")?;
-            readers.insert(number, Arc::new(f));
+            readers.add(&Arc::new(f))?;
         }
         Ok(Some(Arc::new(Self {
             id: meta.id,
@@ -200,6 +220,9 @@ impl BlockFiles {
                 ..Default::default()
             }),
             waiting: Mutex::default(),
+            pins: Arc::default(),
+            repairs: None,
+            source: RwLock::new(upgrade::Source::open(tx, path)?),
         })))
     }
 
@@ -208,6 +231,7 @@ impl BlockFiles {
     pub(crate) fn attach(db: &Arc<Database>, path: &Path) -> Result<Arc<Self>> {
         let snapshot = db.begin_read()?;
         let existing = catalog::meta(&snapshot)?;
+        let source = upgrade::Source::open(&snapshot, path)?;
         let infos = file_table(&snapshot)?;
         drop(snapshot);
         let parent = path
@@ -227,6 +251,7 @@ impl BlockFiles {
             return Err(bad("block store name already exists"));
         }
         let files = Self::recover(dir, meta, &infos)?;
+        *files.source.write().unwrap_or_else(|e| e.into_inner()) = source;
         if existing.is_none() || meta.dictionary != files.dictionary.hash() {
             meta.dictionary = files.dictionary.hash();
             let txn = crate::begin_write_qr(db)?;
@@ -234,6 +259,8 @@ impl BlockFiles {
                 .insert(META, decode(meta.encode())?.as_slice())?;
             txn.commit()?;
         }
+        references::initialize(db, &infos)?;
+        active::initialize(db, &infos, &files)?;
         let mut open = OPEN.write().unwrap_or_else(|e| e.into_inner());
         open.retain(|(d, f)| d.strong_count() != 0 && f.strong_count() != 0);
         open.push((Arc::downgrade(db), Arc::downgrade(&files)));
@@ -248,28 +275,28 @@ impl BlockFiles {
             writer.claim(&dir)?;
         }
         let dictionary = load_dictionary(&dir, &meta, infos)?;
-        let mut readers = BTreeMap::new();
+        let mut readers = Readers::default();
         for (&number, &info) in infos {
             if number == 0 || number >= meta.next {
                 return Err(bad("block file number outside reserved range"));
             }
             let name = dir.join(info.stream.name(number));
             let reader = if info.seal.is_some() {
-                let f =
-                    BlockFile::open(&dir, number, info.stream, &dictionary).at(&name, "open")?;
+                let f = BlockFile::open(&dir, meta.id, number, info.stream, &dictionary)
+                    .at(&name, "open")?;
                 f.check_recovered(info).at(&name, "check sealed length")?;
                 Arc::new(f)
             } else {
                 if writer.active.contains_key(&info.stream) {
                     return Err(bad("two active files for one block stream"));
                 }
-                let active =
-                    ActiveFile::resume(&dir, number, info, &dictionary).at(&name, "recover")?;
+                let active = ActiveFile::resume(&dir, meta.id, number, info, &dictionary)
+                    .at(&name, "recover")?;
                 let f = active.reader();
                 writer.active.insert(info.stream, active);
                 f
             };
-            readers.insert(number, reader);
+            readers.add(&reader)?;
         }
         let claimed = writer.claim.is_some();
         let files = Arc::new(Self {
@@ -279,6 +306,9 @@ impl BlockFiles {
             readers: RwLock::new(readers),
             writer: Mutex::new(writer),
             waiting: Mutex::default(),
+            pins: Arc::default(),
+            repairs: Some(Mutex::default()),
+            source: RwLock::default(),
         });
         if claimed {
             files.remove_abandoned(infos)?;
@@ -298,6 +328,11 @@ impl BlockFiles {
             let Some(name) = entry.file_name().to_str().map(String::from) else {
                 continue;
             };
+            if repair::is_staging_name(&name) {
+                fs::remove_file(&entry.path()).at(&entry.path(), "remove abandoned repair")?;
+                removed = true;
+                continue;
+            }
             let Some(n) = name
                 .get(2..18)
                 .and_then(|key| u64::from_str_radix(key, 16).ok())
@@ -319,15 +354,6 @@ impl BlockFiles {
             fs::sync_dir(dir).at(dir, "sync removals")?;
         }
         Ok(())
-    }
-
-    fn reader(&self, number: u64) -> Result<Arc<BlockFile>> {
-        self.readers
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&number)
-            .cloned()
-            .ok_or_else(|| bad("pinned block file is unavailable"))
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Writer>> {

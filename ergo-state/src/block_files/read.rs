@@ -131,6 +131,8 @@ impl BlockFiles {
         let mut answers: Vec<_> = queries.iter().map(|_| Answer::default()).collect();
         let mut frames: BTreeMap<Location, Vec<(usize, Source)>> = BTreeMap::new();
         let mut rows = BTreeMap::new();
+        let removed = prune::intervals(tx)?;
+        let hidden = |height| removed.iter().any(|r| r.contains(&height));
         for (i, q) in queries.iter().enumerate() {
             match catalog::by_id(tx, &q.id)? {
                 Some(ById::Deleted) => answers[i] = Answer::Deleted,
@@ -138,6 +140,10 @@ impl BlockFiles {
                     section,
                     frames: refs,
                 }) => {
+                    if hidden(section.height) {
+                        answers[i] = Answer::Deleted;
+                        continue;
+                    }
                     for at in refs {
                         frames.entry(at).or_default().push((i, Source::Id(section)));
                     }
@@ -151,6 +157,10 @@ impl BlockFiles {
                     };
                     let height = h.value();
                     if height == 0 {
+                        continue;
+                    }
+                    if hidden(height) {
+                        answers[i] = Answer::Deleted;
                         continue;
                     }
                     if q.expected.is_some_and(|(expected, _)| expected != height) {
@@ -192,14 +202,28 @@ impl BlockFiles {
             };
             let mut file = None;
             for (at, targets) in frames {
+                // This may be a pinned, old view or a call by the
+                // writer itself. Only enqueue a hint here. Maintenance
+                // must recheck a current reference before any repair.
+                let damage = |info: FileInfo, e: &std::io::Error| {
+                    let (i, source) = &targets[0];
+                    let height = match source {
+                        Source::Id(s) => s.height,
+                        Source::Height(_, h) => *h,
+                    };
+                    self.note_damage(at, info, height, queries[*i].id, e);
+                };
                 if file.as_ref().is_none_or(|(num, _, _)| *num != at.number) {
-                    file = Some((
-                        at.number,
-                        self.reader(at.number)?,
-                        catalog::info(tx, at.number)?,
-                    ));
+                    let info = catalog::info(tx, at.number)?;
+                    let reader = self.reader(at.number).inspect_err(|e| {
+                        if let StateError::BlockFilesIo { error, .. } = e {
+                            damage(info, error);
+                        }
+                    })?;
+                    file = Some((at.number, reader, info));
                 }
                 let (_, reader, info) = file.as_ref().unwrap();
+                let damage = |e: &std::io::Error| damage(*info, e);
                 let frame = match &mut decoder {
                     Some((decoder, true)) => reader
                         .read(*info, at, decoder, true)
@@ -222,6 +246,7 @@ impl BlockFiles {
                     }),
                     None => reader.read_parts(*info, at).map(ReadFrame::Parts),
                 }
+                .inspect_err(damage)
                 .at(reader.path(), "read frame")?;
                 let parts = frame.parts();
                 let low = parts.iter().map(|p| p.section.height).min().unwrap();

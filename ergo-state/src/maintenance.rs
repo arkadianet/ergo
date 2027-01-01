@@ -1,5 +1,5 @@
-//! Operator reads over one committed database transaction. These functions do
-//! not repair metadata, select a chain, or alter block-validation rules.
+//! Operator tools over a committed database transaction. File repairs are
+//! explicit and preserve the catalog, chain selection and validation rules.
 
 use std::collections::BTreeMap;
 
@@ -22,6 +22,9 @@ use crate::store::{
     NODE_FORMAT_VERSION_KEY, STATE_META,
 };
 
+pub use crate::block_files::check::{inspect_block_files, BlockFilesReport};
+pub use crate::block_files::repair::repair_block_files;
+pub use crate::block_files::upgrade;
 pub use crate::tree_files::NodeReader;
 
 pub use crate::header_store::repair::{

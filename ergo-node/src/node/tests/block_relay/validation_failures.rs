@@ -46,15 +46,13 @@ fn locally_mined_block_header_rejected_stores_no_sections() {
 }
 
 #[test]
-fn locally_mined_block_section_store_failure_after_header_sends_no_inventory() {
-    // The header is stored before the sections. Starting the serving
-    // window above the mined height makes the prune guard refuse the
-    // section write that follows, which production reaches only on a
-    // storage failure: the header stays stored without its sections, and
-    // nothing is announced.
+fn locally_mined_block_section_failure_aborts_the_header_and_sends_no_inventory() {
+    // Force the prune guard to fail after staging the header and
+    // section-height rows, then retry the same solution.
     let dir = tempfile::tempdir().unwrap();
     let (mut state, handle) = devnet_node(dir.path());
-    mine_and_apply(&mut state, &handle);
+    let parent = mine_and_apply(&mut state, &handle);
+    let window = state.store.read_minimal_full_block_height().unwrap();
     state
         .store
         .as_utxo()
@@ -78,18 +76,35 @@ fn locally_mined_block_section_store_failure_after_header_sends_no_inventory() {
         ergo_state::storage_observability::storage_error_totals().0 > storage_errors,
         "the failure is reported to storage health"
     );
-    // The best header now has no body.
+    // The failed section write must also abort every header change.
     let chain = state.store.chain_state_meta();
     assert_eq!(
         (chain.best_header_id, chain.best_full_block_height),
-        (mined.id, 1)
+        (parent, 1)
     );
-    // Resubmitting the solution retries the section write, which the
-    // guard refuses again.
+    assert!(state.store.get_header(&mined.id).unwrap().is_none());
+    let ids = ExpectedSections::from_header(
+        &mined.id,
+        mined.header.transactions_root.as_bytes(),
+        mined.header.extension_root.as_bytes(),
+        mined.header.ad_proofs_root.as_bytes(),
+    );
+    for id in [ids.transactions_id, ids.extension_id, ids.ad_proofs_id] {
+        assert!(state.store.get_block_section(&id).unwrap().is_none());
+        assert_eq!(state.store.get_section_height(&id).unwrap(), None);
+    }
     let resubmitted = submit_solution(&mut state, &handle, mined.nonce);
     assert!(persist_failed(&resubmitted), "{resubmitted:?}");
     flush_actions(&mut state, vec![]);
     assert!(inventories(&mut rx).is_empty());
+    state
+        .store
+        .as_utxo()
+        .unwrap()
+        .test_force_set_minimal_full_block_height_unsafe(window)
+        .unwrap();
+    submit_solution(&mut state, &handle, mined.nonce).unwrap();
+    assert_eq!(state.store.chain_state_meta().best_full_block_id, mined.id);
 }
 
 #[test]
@@ -106,6 +121,7 @@ fn locally_mined_block_stored_sections_then_tip_build_accepts_newest() {
         .unwrap();
     publish_candidate(&state, &handle);
     let older = solve(&state, &handle, 0);
+    process_header(&mut state, &serialize_header(&older.header).unwrap().0);
     let failed = submit_solution(&mut state, &handle, older.nonce);
     assert!(
         matches!(failed, Err(ergo_api::MiningApiError::Internal(ref reason))
@@ -151,7 +167,7 @@ fn locally_mined_block_stored_sections_then_tip_build_accepts_newest() {
 }
 
 #[test]
-fn locally_mined_block_section_write_failure_then_same_parent_refresh_recovers_original() {
+fn locally_mined_block_known_header_section_failure_then_same_parent_refresh_recovers_original() {
     // A serving window above the mined height stands in for a section
     // storage fault. The original template remains offered for recovery.
     use super::super::mining_dispatch::{
@@ -170,6 +186,8 @@ fn locally_mined_block_section_write_failure_then_same_parent_refresh_recovers_o
     let queue = register_shared_peer(&mut state);
     publish_candidate(&state, &handle);
     let mined = solve(&state, &handle, 0);
+    // A peer may supply just the header while the miner is working.
+    process_header(&mut state, &serialize_header(&mined.header).unwrap().0);
     let mut serve = handle.subscribe_serve_changes();
     serve.borrow_and_update();
     let tip_before = MiningTipSnapshot::capture(&state);

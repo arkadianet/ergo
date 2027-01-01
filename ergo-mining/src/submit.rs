@@ -8,8 +8,8 @@
 //! `mpsc::Sender<MiningSubmitRequest>` on the API task side, drain it
 //! once per tick in the main loop just like `submit_rx` for
 //! `SubmitRequest`, and inside the drain arm call
-//! [`prepare_mined_block`], run the header pipeline on its header, then
-//! call [`store_mined_sections`].
+//! [`prepare_mined_block`] and pass the header and [`MinedBlock::sections`]
+//! to the local block pipeline in one submission.
 
 use ergo_primitives::writer::VlqWriter;
 use ergo_ser::block_transactions::{write_block_transactions_with_version, BlockTransactions};
@@ -25,8 +25,8 @@ use tokio::sync::oneshot;
 use crate::solution::SubmittedBlock;
 
 /// Request shipped from the API task to the main loop. The main loop
-/// drains it, stores the block through [`prepare_mined_block`], the header
-/// pipeline and [`store_mined_sections`], and replies through `reply`.
+/// prepares the block, submits it through the local block pipeline and
+/// replies through `reply`.
 #[derive(Debug)]
 pub struct MiningSubmitRequest {
     /// Block-application payload, packaged by the API-side pre-check.
@@ -58,9 +58,7 @@ pub enum MiningSubmitError {
     Apply(String),
 }
 
-/// An accepted mining solution in its stored form: the canonical header
-/// the caller drives through the header pipeline, and the three sections
-/// [`store_mined_sections`] writes once that header is stored.
+/// The canonical header and three sections of an accepted solution.
 #[derive(Debug)]
 pub struct MinedBlock {
     /// `blake2b256` of [`MinedBlock::header_bytes`].
@@ -81,6 +79,13 @@ struct MinedSection {
 }
 
 impl MinedBlock {
+    /// Borrow the canonical IDs, bytes and type tags for atomic submission.
+    pub fn sections(&self) -> [ergo_state::SectionRef<'_>; 3] {
+        self.sections
+            .each_ref()
+            .map(|s| (&s.id, s.bytes.as_slice(), s.type_id))
+    }
+
     /// Modifier id of the block's transactions section.
     pub fn transactions_section_id(&self) -> [u8; 32] {
         self.sections
@@ -118,23 +123,9 @@ impl MinedBlock {
 /// nothing. The parent recheck (v12 §6 step 6) is the consensus-bearing
 /// TOCTOU close: the block must still extend the applied tip.
 ///
-/// The caller then drives [`MinedBlock::header_bytes`] through
-/// `ergo_sync::header_proc` (PoW re-verify, chain linkage, difficulty,
-/// persistence into HEADERS + HEADER_META + SECTION_HEIGHT_INDEX) and only
-/// after it is stored calls [`store_mined_sections`], then validates and
-/// applies the block through the executor. Header before sections is the
-/// order every block reaches this store in: peers only deliver sections
-/// of known headers, and Scala's `CandidateGenerator.sendToNodeView` hands
-/// the header to its view holder before the sections.
-///
-/// ```ignore
-/// let mined = prepare_mined_block(&store, block)?;
-/// let processed = header_proc::process_header_cfg_with_genesis(&mut store, &mined.header_bytes, ..)?;
-/// store_mined_sections(&store, &mined)?;
-/// // A resubmission whose header is known stores the sections only when
-/// // `mined.sections_stored(&store)?` is false.
-/// executor.execute(Action::AssembleBlock { header_id: mined.header_id }, ..);
-/// ```
+/// Submit the header and [`MinedBlock::sections`] together through
+/// `SyncExecutor::process_local_block`. If a peer already supplied the
+/// header alone, [`store_mined_sections`] can complete it before apply.
 pub fn prepare_mined_block(
     state: &StateStore,
     block: SubmittedBlock,
@@ -232,12 +223,8 @@ pub fn store_mined_sections(
     state: &StateStore,
     mined: &MinedBlock,
 ) -> Result<(), MiningSubmitError> {
-    let sections = mined
-        .sections
-        .each_ref()
-        .map(|section| (&section.id, section.bytes.as_slice(), section.type_id));
     state
-        .store_block_sections_durable(&mined.header_id, &sections)
+        .store_block_sections_durable(&mined.header_id, &mined.sections())
         .map_err(MiningSubmitError::PersistSection)
 }
 

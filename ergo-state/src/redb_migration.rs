@@ -156,6 +156,8 @@ macro_rules! supported_schemas {
     };
 }
 
+pub(crate) use supported_schemas;
+
 // Sharing the enumeration keeps the cross-version verification symmetric.
 // Iteration and Value::as_bytes are supplied by each real dependency version.
 macro_rules! inventory_reader {

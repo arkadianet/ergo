@@ -375,6 +375,43 @@ fn competing_fixture() -> (
 }
 
 #[test]
+fn a_complete_replacement_leaves_the_download_buffer_before_the_fork_wins() {
+    let (_dir, mut store, ids, old3) = competing_fixture();
+    let mut executor = SyncExecutor::new(
+        ProtocolParams::mainnet_default(),
+        DifficultyParams::mainnet(),
+    );
+    let mut coordinator = SyncCoordinator::new(3);
+    assert_eq!(store.get_header_id_at_height(2).unwrap(), Some(ids[1]));
+    let parent = executor.expected_sections(&store, ids[1]).unwrap().unwrap();
+    let tip = executor.expected_sections(&store, ids[2]).unwrap().unwrap();
+    let withheld = store
+        .get_block_section(&tip.transactions_id)
+        .unwrap()
+        .unwrap();
+    withhold_transactions(&store, tip.transactions_id);
+    let tx = parent.transactions_id;
+    let bytes = store.get_block_section(&tx).unwrap().unwrap();
+    withhold_transactions(&store, tx);
+    assert!(store
+        .receive_block_section(tx, bytes.clone(), 102)
+        .unwrap()
+        .is_empty());
+    let reader = store.reader_handle();
+    assert!(!reader.block_sections_exist(&[tx]).unwrap());
+    executor.handle_assemble_block(&ids[1], &mut store, &mut coordinator);
+    assert_eq!(store.chain_state_meta().best_full_block_id, old3);
+    assert!(reader.block_sections_exist(&[tx]).unwrap());
+    assert_eq!(reader.get_block_section(&tx).unwrap(), Some(bytes));
+    assert!(store
+        .receive_block_section(tip.transactions_id, withheld, 102)
+        .unwrap()
+        .is_empty());
+    executor.handle_assemble_block(&ids[2], &mut store, &mut coordinator);
+    assert_eq!(store.chain_state_meta().best_full_block_id, ids[2]);
+}
+
+#[test]
 fn missing_replacement_sections_preserve_tip_until_complete_better_chain() {
     let (_dir, mut store, ids, old3) = competing_fixture();
     let raw = store.get_header(&ids[2]).unwrap().unwrap();
