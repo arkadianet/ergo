@@ -234,6 +234,52 @@ fn pieces(bytes: &mut [Vec<u8>]) -> impl FnMut() -> Result<Vec<u8>> + '_ {
     }
 }
 
+// A single box never shares a token table or a spending lookup with
+// another row. Keep its only request inline.
+struct SingleBox {
+    ranges: Vec<Piece>,
+    split: usize,
+    row: Row,
+}
+
+impl SingleBox {
+    fn plan(lookup: &mut Lookup<'_>, out: OutputLocation, spent: bool) -> Result<Self> {
+        let number = out.number;
+        // At most a token table, one output and one spending input.
+        let mut ranges = Vec::with_capacity(3);
+        let output = plan_output(lookup, &mut ranges, out, None)?;
+        let split = ranges.len();
+        let input = if spent {
+            lookup
+                .spending_input(number)?
+                .map(|i| plan_input(lookup, &mut ranges, i))
+                .transpose()?
+        } else {
+            None
+        };
+        Ok(Self {
+            ranges,
+            split,
+            row: (output, input),
+        })
+    }
+
+    fn read(self, snapshot: &impl Snapshot) -> Result<(Id, IndexedErgoBox)> {
+        let mut bytes = fetch(snapshot, &self.ranges)?;
+        drop(self.ranges);
+        let (outputs, inputs) = bytes.split_at_mut(self.split);
+        let mut next_output = pieces(outputs);
+        let mut next_input = pieces(inputs);
+        resolve(
+            self.row,
+            &mut Vec::new(),
+            &mut VlqWriter::new(),
+            &mut next_output,
+            &mut next_input,
+        )
+    }
+}
+
 impl View {
     pub(super) fn outputs(
         &self,
@@ -254,6 +300,14 @@ impl View {
         project: impl Fn((Id, IndexedErgoBox)) -> T,
     ) -> Result<Vec<T>> {
         let mut lookup = self.lookup();
+        if let &[n] = numbers {
+            let out = lookup
+                .output(n)?
+                .ok_or_else(|| invalid("unknown box number"))?;
+            let request = SingleBox::plan(&mut lookup, out, spent)?;
+            drop(lookup);
+            return Ok(vec![project(request.read(snapshot)?)]);
+        }
         let mut ranges = Vec::new();
         let mut rows: Vec<Row> = Vec::with_capacity(numbers.len());
         for &n in numbers {
@@ -309,28 +363,7 @@ impl View {
     pub fn box_by_id(&self, snapshot: &impl Snapshot, id: &Id) -> Result<Option<IndexedErgoBox>> {
         self.lookup().match_output(
             id,
-            |lookup, out| {
-                let number = out.number;
-                // At most a token table, one output and one spending input.
-                let mut ranges = Vec::with_capacity(3);
-                let output = plan_output(lookup, &mut ranges, out, None)?;
-                let split = ranges.len();
-                let input = lookup
-                    .spending_input(number)?
-                    .map(|i| plan_input(lookup, &mut ranges, i))
-                    .transpose()?;
-                let mut bytes = fetch(snapshot, &ranges)?;
-                let (outputs, inputs) = bytes.split_at_mut(split);
-                let mut next_output = pieces(outputs);
-                let mut next_input = pieces(inputs);
-                resolve(
-                    (output, input),
-                    &mut Vec::new(),
-                    &mut VlqWriter::new(),
-                    &mut next_output,
-                    &mut next_input,
-                )
-            },
+            |lookup, out| SingleBox::plan(lookup, out, true)?.read(snapshot),
             |record| Ok(record.is_spent()),
         )
     }

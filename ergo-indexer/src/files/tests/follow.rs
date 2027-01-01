@@ -399,9 +399,19 @@ fn grouped_box_records_check_spending_identity_and_support_full_transaction_fall
             view.boxes(&chain, &page)?,
             slots.map(|i| records[i].clone())
         );
+        assert!(view.boxes(&chain, &[])?.is_empty());
         for (n, row) in numbers.into_iter().zip(records) {
             let id = row.box_data.box_id().unwrap();
             assert_eq!(row.global_index, n as i64);
+            assert_eq!(view.boxes(&chain, &[n])?, std::slice::from_ref(&row));
+            let mut created = row.clone();
+            created.spending_tx_id = None;
+            created.spending_height = None;
+            created.spending_proof = None;
+            assert_eq!(
+                view.outputs(&chain, &[n], false)?,
+                [(*id.as_bytes(), created)]
+            );
             assert_eq!(view.box_by_id(&chain, id.as_bytes())?, Some(row));
             let mut alias = *id.as_bytes();
             alias[15] ^= 1;
