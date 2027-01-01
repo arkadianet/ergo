@@ -17,7 +17,7 @@ struct Pinned<S> {
 pub struct Queries<S = Chain> {
     publication: Publication,
     open: Arc<dyn Fn() -> std::io::Result<S> + Send + Sync>,
-    request: Option<OnceLock<Answer<Arc<Pinned<S>>>>>,
+    request: Option<OnceLock<Arc<Pinned<S>>>>,
 }
 
 fn failed(error: std::io::Error) -> IndexerReadError {
@@ -67,10 +67,16 @@ impl<S: Snapshot> Queries<S> {
                 .ok_or_else(IndexerReadError::store_unavailable)?;
             Ok(Arc::new(Pinned { chain, view }))
         };
-        match &self.request {
-            Some(lock) => lock.get_or_init(load).clone(),
-            None => load(),
+        let Some(lock) = &self.request else {
+            return load();
+        };
+        if let Some(pinned) = lock.get() {
+            return Ok(pinned.clone());
         }
+        // The file index may become available during a request. Leave
+        // failed opens retryable and reuse the first pair that succeeded.
+        let pinned = load()?;
+        Ok(lock.get_or_init(|| pinned).clone())
     }
 
     fn page(

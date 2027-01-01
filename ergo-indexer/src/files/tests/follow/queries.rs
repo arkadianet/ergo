@@ -14,11 +14,11 @@ fn a_request_pins_both_sides_of_a_fork_and_never_mixes_answers() -> Result<()> {
         let chain = chain.clone();
         move || Ok(chain.read().unwrap().clone())
     });
-    let incomplete = queries.request_view().unwrap();
-    assert_eq!(incomplete.status(), IndexerStatus::Syncing);
-    follower.step(&branch, 4)?;
-    assert!(incomplete.indexed_tip().unwrap_err().is_store_unavailable());
     let a = queries.request_view().unwrap();
+    assert_eq!(a.status(), IndexerStatus::Syncing);
+    assert!(a.indexed_tip().unwrap_err().is_store_unavailable());
+    follower.step(&branch, 4)?;
+    // The retry pins the first usable pair, which stays on this fork.
     assert_eq!(a.status(), IndexerStatus::CaughtUp);
     let tip = a.indexed_tip().unwrap().unwrap();
     let id = branch.anchors[3].1;

@@ -120,7 +120,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(path.is_dir());
-        assert_eq!(waiting.status(), IndexerStatus::Syncing);
+        // The first lookup failed before a reader existed. A retry in
+        // the same request can pin the newly available file index.
+        assert_eq!(waiting.status(), IndexerStatus::CaughtUp);
+        assert_eq!(waiting.indexed_tip().unwrap(), None);
         assert_eq!(queries.request_view().unwrap().indexed_tip().unwrap(), None);
         worker.join().unwrap();
         assert_eq!(queries.status(), IndexerStatus::Syncing);
