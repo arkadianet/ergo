@@ -538,6 +538,65 @@ fn offline_revalidation_replays_only_the_requested_tail_without_writing() -> Res
 }
 
 #[test]
+fn transaction_page_keeps_mixed_layouts_in_order_and_checks_the_full_read() -> Result<()> {
+    let mut previous = token_id();
+    let mut txs = Vec::new();
+    for i in 0..3 {
+        let tx = Transaction {
+            inputs: vec![input(previous)],
+            data_inputs: if i == 1 {
+                vec![]
+            } else {
+                vec![ergo_ser::input::DataInput {
+                    box_id: Digest32::from_bytes([i + 1; 32]),
+                }]
+            },
+            output_candidates: vec![candidate(TREE_A, vec![])],
+        };
+        previous = box_id(&tx, 0);
+        txs.push(tx);
+    }
+    let mut block = make_block(Tip::default(), txs, 1);
+    // A non-minimal input count in just the first transaction.
+    assert_eq!(block.transactions[33], 1);
+    block.transactions[33] |= 128;
+    block.transactions.insert(34, 0);
+    let mut chain = Branch::default();
+    let head = hash(&block.header);
+    chain.anchors.push((Anchor { height: 1, head }, previous));
+    chain.blocks.insert(head, block);
+    chain.durable = 1;
+    let dir = tempfile::tempdir()?;
+    let mut task = chain.follower(dir.path(), &Feed::new(0))?;
+    task.step(&chain, 1)?;
+    let view = task.publication().pin(&chain, 0)?.unwrap();
+    let numbers = [2, 0, 1, 2, 1, 0];
+    chain.reads.store(0, Relaxed);
+    let rows = view.transactions(&chain, &numbers)?;
+    assert_eq!(chain.reads.load(Relaxed), 1);
+    for (&n, row) in numbers.iter().zip(&rows) {
+        assert_eq!(row.global_index, n as i64);
+        assert_eq!(row.output_nums, [n as i64]);
+        if n == 1 {
+            assert!(row.data_inputs.is_empty());
+        } else {
+            assert_eq!(row.data_inputs, [Digest32::from_bytes([n as u8 + 1; 32])]);
+        }
+        assert_eq!(
+            view.transaction_by_id(&chain, row.id.as_bytes())?.as_ref(),
+            Some(row)
+        );
+    }
+    // A changed input ID must fail the independent whole-transaction check.
+    chain.blocks.get_mut(&head).unwrap().transactions[35] ^= 1;
+    assert!(view.transactions(&chain, &numbers).is_err());
+    assert!(view
+        .transaction_by_id(&chain, rows[1].id.as_bytes())
+        .is_err());
+    Ok(())
+}
+
+#[test]
 fn transaction_page_shares_data_input_reads_and_omits_genesis_input_numbers() -> Result<()> {
     let tx = Transaction {
         inputs: vec![input(token_id())],

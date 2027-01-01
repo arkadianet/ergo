@@ -55,6 +55,30 @@ pub struct Lookup<'a> {
     block: Option<Located>,
 }
 
+// Borrow the checked directory row for projection. Only a whole-wire
+// fallback or a caller that keeps the location needs an owned copy.
+pub(super) struct Row<'a> {
+    pub body: Body,
+    pub number: u64,
+    pub ordinal: u32,
+    pub first_box: u64,
+    pub bytes: Range<u32>,
+    pub transaction: &'a Transaction,
+}
+
+impl Row<'_> {
+    pub fn into_location(self) -> TransactionLocation {
+        TransactionLocation {
+            body: self.body,
+            number: self.number,
+            ordinal: self.ordinal,
+            first_box: self.first_box,
+            bytes: self.bytes,
+            transaction: self.transaction.clone(),
+        }
+    }
+}
+
 struct At<'a> {
     hint: Body,
     first_tx: u64,
@@ -154,6 +178,10 @@ impl Lookup<'_> {
     }
 
     pub fn transaction(&mut self, number: u64) -> Result<Option<TransactionLocation>> {
+        Ok(self.row(number)?.map(Row::into_location))
+    }
+
+    pub(super) fn row(&mut self, number: u64) -> Result<Option<Row<'_>>> {
         let Some(at) = self.numbered(number, false)? else {
             return Ok(None);
         };
@@ -163,22 +191,30 @@ impl Lookup<'_> {
             .iter()
             .try_fold(at.first_box, |n, t| n.checked_add(t.outputs.len() as u64))
             .ok_or_else(|| invalid("first box number overflow"))?;
-        Ok(Some(TransactionLocation {
+        Ok(Some(Row {
             body: at.hint,
             number,
             ordinal,
             first_box,
             bytes,
-            transaction: tx.clone(),
+            transaction: tx,
         }))
     }
 
     pub fn transaction_by_id(&mut self, id: &Id) -> Result<Option<TransactionLocation>> {
+        self.match_transaction(id, |row| Ok(row.into_location()))
+    }
+
+    pub(super) fn match_transaction<T>(
+        &mut self,
+        id: &Id,
+        mut found: impl FnMut(Row<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
         self.view.candidate(rows::TX_ID, id, |number| {
-            let tx = self
-                .transaction(number)?
+            let row = self
+                .row(number)?
                 .ok_or_else(|| invalid("unknown transaction number"))?;
-            Ok((tx.transaction.id == *id).then_some(tx))
+            (row.transaction.id == *id).then(|| found(row)).transpose()
         })
     }
 
