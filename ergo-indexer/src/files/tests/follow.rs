@@ -7,15 +7,24 @@ use ergo_storage::{
     index::GROUP,
     power::{Fault, Watch},
 };
-use std::{cell::Cell, collections::BTreeMap, io::Result};
+use std::{
+    collections::BTreeMap,
+    io::Result,
+    sync::{
+        atomic::{AtomicU32, Ordering::Relaxed},
+        Arc,
+    },
+};
 
-#[derive(Default)]
+mod queries;
+
+#[derive(Clone, Default)]
 struct Branch {
     anchors: Vec<(Anchor, Digest32)>,
     blocks: BTreeMap<Id, Fixture>,
     durable: u32,
     headers: u32,
-    reads: Cell<u32>,
+    reads: Arc<AtomicU32>,
 }
 
 impl Branch {
@@ -93,7 +102,7 @@ impl Snapshot for Branch {
         Ok((height <= self.tip().height).then(|| self.at(height).head))
     }
     fn block(&self, at: Anchor) -> Result<Wire> {
-        self.reads.set(self.reads.get() + 1);
+        self.reads.fetch_add(1, Relaxed);
         Ok(self.wire(at))
     }
 }
@@ -125,7 +134,7 @@ fn the_handoff_waits_for_commit_and_rejects_a_superseded_branch() -> Result<()> 
     assert!(task.step(&chain, 1)?.caught_up);
     assert_eq!(feed.counts().used, 6);
     assert_eq!(feed.counts().queued_bytes, 0);
-    assert_eq!(chain.reads.get(), 0);
+    assert_eq!(chain.reads.load(Relaxed), 0);
     chain.offer(&feed, 5);
     chain.anchors.truncate(4);
     chain.extend(6, TREE_B);
@@ -133,7 +142,7 @@ fn the_handoff_waits_for_commit_and_rejects_a_superseded_branch() -> Result<()> 
     chain.offer(&feed, 6);
     let report = task.step(&chain, 2)?;
     assert_eq!((report.rolled_back, report.applied), (2, 2));
-    assert_eq!((chain.reads.get(), feed.counts().used), (1, 7));
+    assert_eq!((chain.reads.load(Relaxed), feed.counts().used), (1, 7));
     assert_ne!(old.tip().anchor, chain.at(5));
     assert_eq!(
         publication.pin(&chain, 0)?.unwrap().tip().anchor,
@@ -334,10 +343,44 @@ fn grouped_box_records_check_spending_identity_and_support_full_transaction_fall
         )?;
         task.step(&chain, 5)?;
         let view = task.publication().pin(&chain, 0)?.unwrap();
+        let ordered: Vec<_> = (0..view.tip().next_tx).rev().collect();
+        let txs = view.transactions(&chain, &ordered)?;
+        for (&n, tx) in ordered.iter().zip(&txs) {
+            let loc = view.lookup().transaction(n)?.unwrap();
+            let block = &chain.blocks[&loc.body.head];
+            let bytes = &block.transactions[loc.bytes.start as usize..loc.bytes.end as usize];
+            let decoded =
+                inspect_transaction(bytes, loc.body.version, &loc.body.head, &loc.transaction)?;
+            let mut writer = ergo_primitives::writer::VlqWriter::new();
+            assert_eq!(
+                tx.id.as_bytes(),
+                ergo_ser::transaction::transaction_id(&decoded)
+                    .unwrap()
+                    .as_bytes()
+            );
+            assert_eq!(
+                tx.size,
+                crate::apply::serialized_tx_size(&mut writer, &decoded).unwrap()
+            );
+            assert_eq!(tx.global_index, n as i64);
+            assert_eq!(
+                tx.data_inputs,
+                decoded
+                    .data_inputs
+                    .iter()
+                    .map(|di| di.box_id)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                view.transaction_by_id(&chain, tx.id.as_bytes())?.as_ref(),
+                Some(tx)
+            );
+        }
+        assert_eq!(view.transaction_by_id(&chain, &[0; 32])?, None);
         let numbers: Vec<_> = (0..view.tip().next_box).rev().collect();
-        chain.reads.set(0);
+        chain.reads.store(0, Relaxed);
         let records = view.boxes(&chain, &numbers)?;
-        assert_eq!(chain.reads.get(), 5);
+        assert_eq!(chain.reads.load(Relaxed), 5);
         assert!(records.iter().any(|b| b.is_spent()));
         assert!(records.iter().any(|b| !b.is_spent()));
         for (n, row) in numbers.into_iter().zip(records) {
@@ -387,10 +430,10 @@ fn offline_revalidation_replays_only_the_requested_tail_without_writing() -> Res
     assert_eq!(open(GROUP + 1, 0, false)?.tip().anchor, chain.at(GROUP + 1));
     assert!(open(GROUP + 1, 64 << 20, true).is_err());
     assert!(open(GROUP + 206, 64 << 20, false).is_err());
-    chain.reads.set(0);
+    chain.reads.store(0, Relaxed);
     let view = open(GROUP + 8, 64 << 20, false)?;
     assert_eq!(view.tip().anchor, chain.at(GROUP + 8));
-    assert_eq!(chain.reads.get(), 8);
+    assert_eq!(chain.reads.load(Relaxed), 8);
     let id = chain.anchors[GROUP as usize - 1].1;
     let record = view.box_by_id(&chain, id.as_bytes())?.unwrap();
     assert_eq!(record.inclusion_height, GROUP as i32);
@@ -404,5 +447,45 @@ fn offline_revalidation_replays_only_the_requested_tail_without_writing() -> Res
         chain.at(GROUP)
     );
     assert_ne!(std::fs::read(&copy)?, b"torn");
+    Ok(())
+}
+
+#[test]
+fn transaction_page_shares_data_input_reads_and_omits_genesis_input_numbers() -> Result<()> {
+    let tx = Transaction {
+        inputs: vec![input(token_id())],
+        data_inputs: vec![
+            ergo_ser::input::DataInput {
+                box_id: Digest32::from_bytes([46; 32]),
+            },
+            ergo_ser::input::DataInput {
+                box_id: Digest32::from_bytes([9; 32]),
+            },
+        ],
+        output_candidates: vec![candidate(TREE_A, vec![])],
+    };
+    let fixture = make_block(Tip::default(), vec![tx], 1);
+    let mut chain = Branch::default();
+    let head = hash(&fixture.header);
+    chain.anchors.push((Anchor { height: 1, head }, token_id()));
+    chain.blocks.insert(head, fixture);
+    chain.durable = 1;
+    let dir = tempfile::tempdir()?;
+    let mut task = chain.follower(dir.path(), &Feed::new(0))?;
+    task.step(&chain, 1)?;
+    let view = task.publication().pin(&chain, 0)?.unwrap();
+    chain.reads.store(0, Relaxed);
+    let rows = view.transactions(&chain, &[0, 0])?;
+    assert_eq!(chain.reads.load(Relaxed), 1);
+    assert_eq!(rows[0], rows[1]);
+    assert!(rows[0].input_nums.is_empty());
+    assert_eq!(rows[0].output_nums, [0]);
+    assert_eq!(
+        rows[0].data_inputs,
+        [
+            Digest32::from_bytes([46; 32]),
+            Digest32::from_bytes([9; 32])
+        ]
+    );
     Ok(())
 }

@@ -248,6 +248,21 @@ impl View {
         dir: SortDir,
         max_rows: u64,
     ) -> Result<Option<(Vec<StorageRentEligibleDto>, u64)>> {
+        self.rent_rows(heights, after, page, dir, Some(max_rows))
+    }
+
+    /// Offset pages without a total can stop on the final requested row.
+    pub(super) fn rent_rows(
+        &self,
+        heights: std::ops::RangeInclusive<u32>,
+        after: Option<(u32, i64)>,
+        page: Page,
+        dir: SortDir,
+        max_rows: Option<u64>,
+    ) -> Result<Option<(Vec<StorageRentEligibleDto>, u64)>> {
+        if max_rows.is_none() && page.limit == 0 {
+            return Ok(Some((Vec::new(), 0)));
+        }
         let mut bounds = Bounds::prefix(rows::rent(*heights.end(), u64::MAX));
         bounds.lo = rows::rent(*heights.start(), 0);
         let mut total = 0u64;
@@ -258,7 +273,7 @@ impl View {
             total = total
                 .checked_add(1)
                 .ok_or_else(|| invalid("rent count overflow"))?;
-            if total > max_rows {
+            if max_rows.is_some_and(|limit| total > limit) {
                 return Ok(false);
             }
             let (height, number) = rent_key(key, self.tip().next_box)?;
@@ -269,8 +284,10 @@ impl View {
                 result.push(rent_value(height, number, value)?);
             }
             following += 1;
-            Ok(true)
+            Ok(max_rows.is_some() || following < wanted.end)
         })?;
-        Ok((total <= max_rows).then_some((result, total)))
+        Ok(max_rows
+            .is_none_or(|limit| total <= limit)
+            .then_some((result, total)))
     }
 }
