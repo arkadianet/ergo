@@ -35,8 +35,13 @@ impl OriginalKey {
     }
 }
 
+// Reorg eligibility is measured in blocks. A burst of unrelated stream
+// events can expire previous_seq links without expiring these identities.
+const ANNOUNCED_BLOCKS: usize = 1_024;
+
 #[derive(Default)]
 struct Originals {
+    announced: VecDeque<Digest32>,
     entries: HashMap<OriginalKey, u64>,
     order: VecDeque<(OriginalKey, u64)>,
 }
@@ -57,6 +62,12 @@ impl Originals {
     }
 
     fn remember(&mut self, key: OriginalKey, seq: u64) {
+        if self.announced.back() != Some(&key.header) {
+            if self.announced.len() == ANNOUNCED_BLOCKS {
+                self.announced.pop_front();
+            }
+            self.announced.push_back(key.header);
+        }
         self.entries.insert(key, seq);
         self.order.push_back((key, seq));
         self.prune(seq);
@@ -113,19 +124,18 @@ impl RealtimeIndexerObserver {
 
 impl IndexerObserver for RealtimeIndexerObserver {
     fn observes(&self, height: u32, tip: u32, rollback: Option<&Digest32>) -> bool {
-        let Some(bus) = self.bus.get() else {
+        if self.bus.get().is_none() {
             return false;
-        };
-        if crate::node::recent_for_events(height, tip) {
-            return true;
         }
-        // Headers may have advanced since we announced a replaced block.
-        // Only scan the bounded ledger on a distant rollback.
-        rollback.is_some_and(|header| {
-            let mut originals = self.originals.lock().unwrap_or_else(|e| e.into_inner());
-            originals.prune(bus.latest_seq().saturating_add(1));
-            originals.entries.keys().any(|key| key.header == *header)
-        })
+        match rollback {
+            None => crate::node::recent_for_events(height, tip),
+            Some(header) => self
+                .originals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .announced
+                .contains(header),
+        }
     }
 
     fn on_committed(&self, changes: BlockChanges) {
@@ -133,6 +143,22 @@ impl IndexerObserver for RealtimeIndexerObserver {
             return;
         };
         let mut originals = self.originals.lock().unwrap_or_else(|e| e.into_inner());
+        // Only forget a header once its rollback really committed.
+        if changes.boxes.first().is_some_and(|change| {
+            matches!(
+                change.kind,
+                BoxChangeKind::Reverted | BoxChangeKind::Unspent
+            )
+        }) {
+            let Some(slot) = originals
+                .announced
+                .iter()
+                .position(|id| *id == changes.header_id)
+            else {
+                return;
+            };
+            originals.announced.remove(slot);
+        }
         let unix_ms = crate::snapshot::unix_now_ms();
         let header_id = hex::encode(changes.header_id.as_bytes());
         for change in changes.boxes {
@@ -294,11 +320,55 @@ mod tests {
     }
 
     #[test]
+    fn an_announced_header_outlives_the_event_cursor_but_only_until_rollback() {
+        let (bus, observer) = setup();
+        let header = id(10);
+        assert!(observer.observes(3, 202, None));
+        observer.on_committed(changes(BoxChangeKind::Created, header));
+        bus.advance_cursor_to(bus.latest_seq() + RESUME_WINDOW as u64 + 2);
+        assert!(observer.observes(3, 203, Some(&header)));
+        observer.on_committed(changes(BoxChangeKind::Reverted, header));
+        let inverse = all_events(&bus).pop().unwrap();
+        assert_eq!(inverse.event, "token_reverted");
+        assert_eq!(inverse.previous_seq, None);
+        assert!(!observer.observes(3, 3, Some(&header)));
+    }
+
+    #[test]
+    fn header_retention_counts_announced_blocks_once_each() {
+        let (_, observer) = setup();
+        let header = |n: usize| {
+            let mut bytes = [0; 32];
+            bytes[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            Digest32::from_bytes(bytes)
+        };
+        for n in 0..ANNOUNCED_BLOCKS {
+            observer.on_committed(changes(BoxChangeKind::Created, header(n)));
+        }
+        assert!(observer.observes(1, 1, Some(&header(0))));
+        observer.on_committed(changes(BoxChangeKind::Created, header(ANNOUNCED_BLOCKS)));
+        assert!(!observer.observes(1, 1, Some(&header(0))));
+        assert!(observer.observes(1, 1, Some(&header(1))));
+        assert_eq!(
+            observer.originals.lock().unwrap().announced.len(),
+            ANNOUNCED_BLOCKS
+        );
+    }
+
+    #[test]
+    fn an_unannounced_header_stays_silent_when_it_moves_inside_the_window() {
+        let (_, observer) = setup();
+        assert!(!observer.observes(3, 203, None));
+        assert!(!observer.observes(3, 202, Some(&id(10))));
+    }
+
+    #[test]
     fn rejected_original_observations_never_enter_the_inverse_ledger() {
         let (bus, observer) = setup();
         bus.advance_cursor_to(u64::MAX);
         observer.on_committed(changes(BoxChangeKind::Created, id(9)));
         assert!(observer.originals.lock().unwrap().entries.is_empty());
+        assert!(!observer.observes(3, 3, Some(&id(9))));
     }
 
     #[test]
@@ -383,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn reorg_inverse_links_original_box_and_token_or_none_for_unseen_history() {
+    fn reorg_inverse_links_original_box_and_token_and_ignores_unseen_history() {
         let (bus, observer) = setup();
         observer.on_committed(changes(BoxChangeKind::Created, id(10)));
         observer.on_committed(changes(BoxChangeKind::Spent, id(11)));
@@ -405,8 +475,9 @@ mod tests {
         assert_eq!(tokens[2].data["direction"], "in");
         assert_eq!(tokens[3].previous_seq, Some(tokens[0].seq));
         assert_eq!(tokens[3].data["direction"], "out");
+        let last = bus.latest_seq();
         observer.on_committed(changes(BoxChangeKind::Reverted, id(12)));
-        assert_eq!(all_events(&bus).last().unwrap().previous_seq, None);
+        assert_eq!(bus.latest_seq(), last);
     }
 
     struct Chain {
@@ -549,6 +620,8 @@ mod tests {
         assert_eq!(events.len(), 4);
         assert_eq!(events[2].previous_seq, Some(events[1].seq));
         assert_eq!(events[3].previous_seq, Some(events[0].seq));
+        // Block 2 is recent again, but we never published it.
+        chain.headers.store(3, Ordering::Relaxed);
         task.step();
         assert_eq!(handle.indexed_height(), 1);
         assert_eq!(bus.latest_seq(), seq);
@@ -635,5 +708,6 @@ mod tests {
         observer.on_committed(changes(BoxChangeKind::Reverted, id(10)));
         assert_eq!(all_events(&bus).last().unwrap().previous_seq, None);
         assert!(observer.originals.lock().unwrap().entries.is_empty());
+        assert!(!observer.observes(3, 3, Some(&id(9))));
     }
 }
