@@ -3,7 +3,9 @@
 //! sealed prefix. A reader may retain the old prefix and its layers.
 mod apply;
 mod block;
+mod merge;
 pub mod rows;
+mod seal;
 mod window;
 
 use ergo_storage::index::Anchor;
@@ -11,6 +13,7 @@ use std::io::{self, Result};
 
 pub use apply::{output_record, project, Layer};
 pub use block::{inspect_transaction, Applied};
+pub use seal::{Index, Merge, Merged, Prefix, View};
 pub use window::Window;
 
 pub type Id = [u8; 32];
