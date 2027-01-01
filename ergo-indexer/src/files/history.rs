@@ -60,19 +60,24 @@ impl View {
         for index in 0..n {
             let i = if desc { n - 1 - index } else { index };
             if let Some(run) = runs.get(i) {
-                let mut ranks = bounds.ranks(run)?;
-                let count = ranks.end - ranks.start;
-                if skip >= count {
-                    skip -= count;
-                    continue;
-                }
-                if desc {
-                    ranks.end -= skip;
+                let rows = if skip == 0 {
+                    run.between(&bounds.lo, &bounds.hi, desc)?
                 } else {
-                    ranks.start += skip;
-                }
-                skip = 0;
-                for row in run.ranks(ranks, desc)? {
+                    let mut ranks = bounds.ranks(run)?;
+                    let count = ranks.end - ranks.start;
+                    if skip >= count {
+                        skip -= count;
+                        continue;
+                    }
+                    if desc {
+                        ranks.end -= skip;
+                    } else {
+                        ranks.start += skip;
+                    }
+                    skip = 0;
+                    run.ranks(ranks, desc)?
+                };
+                for row in rows {
                     let row = row?;
                     bounds.check(&row.key)?;
                     let value = row

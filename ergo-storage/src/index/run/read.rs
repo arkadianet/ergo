@@ -350,6 +350,30 @@ impl Run {
     /// prefixes fit in one leaf, including prefixes with no matches.
     /// Check the whole leaf and its branch even when both bounds coincide.
     pub fn bounds(&self, lo: &[u8], hi: &[u8]) -> Result<Range<u64>> {
+        self.interval(lo, hi, |_, _| {}, |_| {})
+    }
+
+    /// All rows in [lo, hi), in physical key order or its reverse. When
+    /// both keys land on the same leaf, keep the checked page and its
+    /// matching entries. Overflow values are still loaded on demand.
+    pub fn between(&self, lo: &[u8], hi: &[u8], descending: bool) -> Result<Ranked<'_>> {
+        let mut rows = self.ranks(0..0, descending)?;
+        rows.range = self.interval(
+            lo,
+            hi,
+            |key, value| rows.queue.push_back((key.to_vec(), value)),
+            |page| rows.page = Some(page),
+        )?;
+        Ok(rows)
+    }
+
+    fn interval(
+        &self,
+        lo: &[u8],
+        hi: &[u8],
+        mut keep: impl FnMut(&[u8], Value),
+        keep_page: impl FnOnce(Page),
+    ) -> Result<Range<u64>> {
         if hi < lo {
             return Err(invalid("inverted key bounds"));
         }
@@ -359,19 +383,24 @@ impl Run {
         };
         let mut start = 0;
         let mut end = 0;
-        let l = leaf(&found.page, found.index, self.pages(), |key, _| {
+        let l = leaf(&found.page, found.index, self.pages(), |key, value| {
             if key < lo {
                 start += 1;
                 end += 1;
             } else if together && key < hi {
                 end += 1;
+                keep(key, value);
             }
             Ok(())
         })?;
         found.check(&l)?;
         let start = found.before + start;
         let end = if together {
-            found.before + end
+            let end = found.before + end;
+            if start < end {
+                keep_page(found.page);
+            }
+            end
         } else {
             self.before(hi)?
         };
@@ -552,6 +581,11 @@ pub struct Ranked<'a> {
 }
 
 impl Ranked<'_> {
+    /// Whether all rows in this interval have been consumed.
+    pub fn is_empty(&self) -> bool {
+        self.range.is_empty()
+    }
+
     fn read_one(&mut self) -> Result<Record> {
         if self.queue.is_empty() {
             let rank = if self.descending {

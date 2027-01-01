@@ -115,6 +115,7 @@ fn bounds_check_the_other_leaf_when_crossing_a_separator() -> Result<()> {
     let run = example(&bytes, 6, 3)?;
     assert_eq!(run.bounds(&[], &[])?, 0..0);
     assert!(run.bounds(&[], &[0xff]).is_err());
+    assert!(run.between(&[], &[0xff], false).is_err());
     Ok(())
 }
 
@@ -127,6 +128,7 @@ fn empty_present_and_removed_are_distinct() -> Result<()> {
     run.inspect(|_| unreachable!())?;
     assert_eq!(run.before(&[1])?, 0);
     assert_eq!(run.bounds(&[], &[0xff])?, 0..0);
+    assert!(run.between(&[], &[0xff], true)?.is_empty());
     run.visit_sorted(&[[1]], |_, _| unreachable!())?;
     assert!(run.at(0)?.is_none());
     assert!(run.get(&[1])?.is_none());
@@ -189,6 +191,21 @@ fn multilevel_ranks_and_boundaries_match_an_ordered_map() -> Result<()> {
     assert_eq!(run.bounds(&[], &[])?, 0..0);
     assert_eq!(run.bounds(&[0xfe], &[0xff])?, 6000..6000);
     assert!(run.bounds(&[2], &[1]).is_err());
+    assert!(run.between(&[2], &[1], false).is_err());
+    // Match rank iteration across a missing key, removals, inline
+    // values, overflow pages and multiple leaves, in both directions.
+    for desc in [true, false] {
+        for (a, b) in [(1, 1), (0, 2), (3, 6), (150, 156), (155, 5766)] {
+            let mut rows = run.between(keys[a], keys[b], desc)?;
+            assert_eq!(rows.is_empty(), a == b);
+            assert_eq!(
+                rows.by_ref().collect::<Result<Vec<_>>>()?,
+                run.ranks(a as u64..b as u64, desc)?
+                    .collect::<Result<Vec<_>>>()?
+            );
+            assert!(rows.is_empty());
+        }
+    }
     // Touch every separator, including the first key of a right subtree.
     let mut previous = &[][..];
     for (rank, key) in map.keys().enumerate() {
@@ -216,6 +233,10 @@ fn multilevel_ranks_and_boundaries_match_an_ordered_map() -> Result<()> {
         *after.last_mut().unwrap() += 1;
         assert_eq!(run.before(&after)?, rank as u64 + 1);
         assert_eq!(run.bounds(k, &after)?, rank as u64..rank as u64 + 1);
+        let mut one = run.between(k, &after, rank % 2 == 0)?;
+        let row = one.next().unwrap()?;
+        assert_eq!((&row.key, &row.value), (k, v));
+        assert!(one.next().is_none());
         assert!(run.get(&after)?.is_none());
         let wanted = map
             .range(after.clone()..)
@@ -253,6 +274,7 @@ fn a_match_does_not_hide_a_bad_suffix_in_the_same_leaf() -> Result<()> {
     assert!(run.at(0).is_err());
     assert!(run.before(&[]).is_err());
     assert!(run.bounds(&[], &[]).is_err());
+    assert!(run.between(&[], &[0xff], true).is_err());
     Ok(())
 }
 
