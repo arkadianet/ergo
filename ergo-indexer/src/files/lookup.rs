@@ -234,15 +234,21 @@ impl Lookup<'_> {
                 last: &mut self.last,
             }));
         }
-        let generation = prefix
-            .generation()
-            .ok_or_else(|| invalid("missing directory generation"))?;
-        let d = generation.by_number(number, boxes)?;
-        if self
-            .directory
-            .as_ref()
-            .is_none_or(|dir| dir.span().first != d.first)
-        {
+        // A pinned generation has contiguous, non-overlapping number
+        // ranges. The open directory already knows both of its bounds.
+        if self.directory.as_ref().is_none_or(|dir| {
+            let s = dir.span();
+            let (first, count) = if boxes {
+                (s.first_box, s.box_count)
+            } else {
+                (s.first_tx, s.tx_count)
+            };
+            number.checked_sub(first).is_none_or(|n| n >= count)
+        }) {
+            let generation = prefix
+                .generation()
+                .ok_or_else(|| invalid("missing directory generation"))?;
+            let d = generation.by_number(number, boxes)?;
             self.directory = Some(Directory::open(generation.read(d)?)?);
             self.block = None;
         }

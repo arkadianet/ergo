@@ -166,7 +166,21 @@ fn deep_pages_and_live_removals_agree_across_a_merge_and_a_rollback() -> Result<
         end_group.extend([1020, 1021, 1021, 1020, 1021, 1022, 1023, 1024]);
         check_spend_page(view, &end_group)?;
         let mut lookup = view.lookup();
-        for number in [0, 510, 511, 512, 1023, 1024, u64::from(end) - 1] {
+        // Keep the same lookup while crossing directory and tail
+        // boundaries in both directions and changing number spaces.
+        for number in [
+            0,
+            510,
+            511,
+            512,
+            1023,
+            1024,
+            u64::from(end) - 1,
+            1023,
+            512,
+            511,
+            0,
+        ] {
             let tx = lookup.transaction(number)?.unwrap();
             let output = lookup.output(number)?.unwrap();
             assert_eq!(tx.first_box, number);
@@ -186,6 +200,8 @@ fn deep_pages_and_live_removals_agree_across_a_merge_and_a_rollback() -> Result<
         }
         assert!(lookup.output(u64::from(end))?.is_none());
         assert!(lookup.transaction(u64::MAX)?.is_none());
+        assert_eq!(lookup.output(512)?, view.lookup().output(512)?);
+        assert_eq!(lookup.transaction(511)?, view.lookup().transaction(511)?);
     }
     check_lists(&index.view(), end - 1)?;
     check_spend_page(&index.view(), &[u64::from(end - 3), u64::from(end - 2)])?;
