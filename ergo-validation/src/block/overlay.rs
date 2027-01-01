@@ -53,6 +53,12 @@ impl<'a> BlockUtxoOverlay<'a> {
         }
     }
 
+    /// IDs derived while creating the overlay, in output order. An
+    /// output that failed to serialize contributes no ID.
+    pub(super) fn output_ids(&self, index: usize) -> &[Digest32] {
+        &self.outputs_by_tx[index]
+    }
+
     /// The values the transactions of the block share, for the same
     /// `transactions` passed to [`Self::new`].
     pub(super) fn shared_box_values(&self, transactions: &[Transaction]) -> SharedBoxValues {
