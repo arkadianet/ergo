@@ -188,6 +188,14 @@ fn a_prune_between_delivery_and_side_assembly_retires_the_section() {
         .unwrap()
         .is_empty());
     assert!(store.get_block_section(&id).unwrap().is_some());
+    let reader = store.reader_handle();
+    assert_eq!(reader.get_block_section(&id).unwrap(), None);
+    assert_eq!(reader.get_modifier_type(&id).unwrap(), None);
+    assert_eq!(
+        reader.section_for_serving(&id).unwrap(),
+        Some(header.to_vec())
+    );
+    assert_eq!(reader.modifier_type_for_serving(&id).unwrap(), Some(102));
     let tx = crate::begin_write_qr(&store.db).unwrap();
     tx.open_table(STATE_META)
         .unwrap()
@@ -197,6 +205,8 @@ fn a_prune_between_delivery_and_side_assembly_retires_the_section() {
         )
         .unwrap();
     tx.commit().unwrap();
+    assert_eq!(reader.section_for_serving(&id).unwrap(), None);
+    assert_eq!(reader.modifier_type_for_serving(&id).unwrap(), None);
     store.preserve_side_block(&header).unwrap();
     assert_eq!(store.get_block_section(&id).unwrap(), None);
     assert!(!store.reader_handle().block_sections_exist(&[id]).unwrap());

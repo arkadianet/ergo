@@ -141,8 +141,19 @@ impl BlockFiles {
             .collect()
     }
 
+    // Copy only the requested data. A retained Arc would pin a download
+    // against eviction while a client is reading from the database.
+    pub(crate) fn pending_value<T>(
+        &self,
+        id: &Id,
+        read: impl FnOnce(&Download) -> T,
+    ) -> Option<(u32, T)> {
+        self.waiting().by_id.get(id).map(|d| (d.height, read(d)))
+    }
+
     pub(crate) fn pending(&self, id: &Id) -> Option<Vec<u8>> {
-        self.waiting().by_id.get(id).map(|d| d.bytes.to_vec())
+        self.pending_value(id, |d| d.bytes.to_vec())
+            .map(|(_, bytes)| bytes)
     }
 
     pub(crate) fn downloads(&self, header: &Id) -> Downloads {
