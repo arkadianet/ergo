@@ -375,6 +375,62 @@ fn intra_block_spends_cancel_only_live_entries_and_reset_token_positions() -> st
 }
 
 #[test]
+fn a_spent_prefix_row_cannot_reappear_when_a_balance_is_recreated() -> std::io::Result<()> {
+    use crate::test_fixtures::{box_id, candidate, input, token_id, tree_id, TREE_A, TREE_B};
+    use ergo_ser::{token::Token, transaction::Transaction};
+
+    let id = token_id();
+    let genesis = [*id.as_bytes()];
+    let send = |from, to| Transaction {
+        inputs: vec![input(from)],
+        data_inputs: vec![],
+        output_candidates: vec![candidate(
+            to,
+            vec![Token {
+                token_id: id,
+                amount: 37,
+            }],
+        )],
+    };
+    let mint = send(id, TREE_A);
+    let original = box_id(&mint, 0);
+    let first = make_block(Tip::default(), vec![mint], 1);
+    let base = project(&Empty, Tip::default(), &genesis, first.source())?;
+    let transfer = send(original, TREE_B);
+    let intermediate = box_id(&transfer, 0);
+    let back = send(intermediate, TREE_A);
+
+    // A second spend must see the tombstone, even though the prefix still
+    // contains the box. A rejected block leaves the prefix intact.
+    let bad = make_block(base.tip, vec![transfer.clone(), send(original, TREE_A)], 1);
+    let good = make_block(base.tip, vec![transfer, back], 1);
+    let mut window = Window::new(Tip::default(), 1 << 20);
+    window.apply(&Empty, &genesis, first.source())?;
+    assert!(window.apply(&Empty, &genesis, bad.source()).is_err());
+    assert_eq!(window.tip(), base.tip);
+    window.apply(&Empty, &genesis, good.source())?;
+    let layer = window.layers().back().unwrap();
+    assert_eq!(layer.live[&rows::key(rows::BOX, original.as_bytes())], None);
+    assert!(!layer
+        .live
+        .contains_key(&rows::key(rows::BOX, intermediate.as_bytes())));
+    let balance = |owner| rows::balance(tree_id(owner).as_bytes(), id.as_bytes());
+    assert_eq!(layer.live[&balance(TREE_B)], None);
+    let slot = layer.live[&balance(TREE_A)].as_deref().unwrap();
+    assert_eq!(
+        rows::Balance::decode(slot)?,
+        rows::Balance {
+            amount: 37,
+            first_box: 2,
+            ordinal: 0
+        }
+    );
+    window.rollback(base.tip.anchor)?;
+    assert_eq!(window.layers().back().unwrap().live, base.live);
+    Ok(())
+}
+
+#[test]
 fn sealed_prefix_and_layer_lookup_agree_across_large_owner_lists() -> std::io::Result<()> {
     use crate::test_fixtures::{token_id, tree_id, TREE_A, TREE_B};
     struct Base(std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>);
