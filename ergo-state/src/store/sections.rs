@@ -13,7 +13,8 @@ use super::{StateError, MINIMAL_FULL_BLOCK_HEIGHT_KEY, SECTION_HEIGHT_INDEX, STA
 /// Block sections: modifier_id (32 bytes) → section bytes.
 /// Keyed by the section's own computed ID (not header_id).
 /// Section ID = blake2b256_prefixed(type_id, header_id, section_digest).
-const BLOCK_SECTIONS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("block_sections");
+pub(crate) const BLOCK_SECTIONS: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("block_sections");
 
 /// Modifier type index: modifier_id (32 bytes) → type_byte (1 byte).
 ///
@@ -173,11 +174,6 @@ impl<Tx: Tables, T: ReadableTable<&'static [u8], &'static [u8]>> Sections<'_, Tx
     }
 
     fn previous(&self, id: &[u8; 32]) -> Result<Option<SectionBytes<'_>>, StateError> {
-        if let Some(files) = self.files {
-            if let Some(bytes) = files.previous(id)? {
-                return Ok(Some(SectionBytes::File(bytes)));
-            }
-        }
         let Some(legacy) = &self.legacy else {
             return Ok(None);
         };

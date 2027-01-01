@@ -418,8 +418,7 @@ pub(super) fn setup(
         let db = store.db_arc();
         let (queries, worker) =
             service.start(store.reader_handle(), indexer_cancel.clone(), move || {
-                ergo_state::maintenance::history_converted(&db)
-                    .map_err(std::io::Error::other)
+                ergo_state::maintenance::history_converted(&db).map_err(std::io::Error::other)
             })?;
         (
             Some(Arc::new(queries) as Arc<dyn IndexerQuery>),

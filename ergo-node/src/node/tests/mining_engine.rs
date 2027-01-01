@@ -27,7 +27,9 @@ fn spawn_engine_with_worker(
                     super::mining_engine::run_build_worker(
                         reader,
                         worker_handle,
-                        indexer.map(|i| std::sync::Arc::new(i) as std::sync::Arc<dyn ergo_indexer::IndexerQuery>),
+                        indexer.map(|i| {
+                            std::sync::Arc::new(i) as std::sync::Arc<dyn ergo_indexer::IndexerQuery>
+                        }),
                         false,
                         req_rx,
                     );

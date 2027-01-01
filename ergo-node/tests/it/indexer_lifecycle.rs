@@ -1,4 +1,5 @@
 //! Production wiring: the dedicated indexer serves reads and drains on shutdown.
+use ergo_indexer::files::{directory, Anchor, Index};
 use std::time::Duration;
 
 use super::common::{make_test_config, spawn_node};
@@ -35,12 +36,19 @@ async fn indexer_worker_shutdown_releases_database_for_restart() {
         })
         .await
         .expect("worker should reach idle and API remain responsive");
+        let files = directory(&index_path);
+        assert!(files.join("LOCK").is_file());
+        let reopen = || Index::open(&files, Anchor::default(), 0, |_| Ok(None));
+        assert!(reopen().is_err(), "worker must hold the writer lock");
         tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
             .await
             .expect("shutdown must interrupt the 60-second idle sleep")
             .expect("clean shutdown");
-        // Independent reopen verifies the worker and API dropped DB references.
-        let (store, _) = ergo_indexer::IndexerStore::open(&index_path).unwrap();
-        assert_eq!(store.read_meta().unwrap().indexed_height, 0);
+        let store = reopen().expect("shutdown must release the file index");
+        assert_eq!(store.window().tip().anchor, Anchor::default());
+        assert!(
+            !index_path.exists(),
+            "a new node must not create the old table index"
+        );
     }
 }
