@@ -40,7 +40,7 @@ impl StateStore {
         for (section_id, _, _) in kept {
             self.block_files.discard(section_id);
         }
-        self.note_submission(id);
+        self.submitted_blocks.note(id);
         Ok(())
     }
 
@@ -54,8 +54,30 @@ impl StateStore {
         if !self.keeps_section(&id, bytes.len(), kind)? {
             return Ok(vec![]);
         }
-        let height = self.headers.get_section_height(&id)?.unwrap_or(0);
-        let sentinel = self.read_minimal_full_block_height()?;
+        self.block_files.receive(
+            &self.headers,
+            (id, bytes, kind),
+            self.read_minimal_full_block_height()?,
+            self.height(),
+            || self.flush_persist_pipeline(),
+        )
+    }
+
+    pub(crate) fn preserve_side_block(&self, header: &[u8; 32]) -> Result<(), StateError> {
+        self.block_files.preserve_side(&self.db, header)
+    }
+}
+
+impl crate::block_files::BlockFiles {
+    pub(crate) fn receive(
+        &self,
+        headers: &crate::header_store::HeaderSectionTables,
+        (id, bytes, kind): ([u8; 32], Vec<u8>, u8),
+        sentinel: u32,
+        tip: u32,
+        drain: impl FnOnce() -> Result<(), StateError>,
+    ) -> Result<Vec<(u8, [u8; 32])>, StateError> {
+        let height = headers.get_section_height(&id)?.unwrap_or(0);
         if sentinel > 1 && height < sentinel {
             return Err(StateError::PrunedSection {
                 section_id: hex::encode(id),
@@ -75,7 +97,7 @@ impl StateStore {
                 what: "invalid downloaded section kind",
             });
         }
-        let side = height == 0 || self.headers.get_header_id_at_height(height)? != Some(header);
+        let side = height == 0 || headers.get_header_id_at_height(height)? != Some(header);
         let delivery = Download {
             id,
             header,
@@ -84,22 +106,25 @@ impl StateStore {
             side,
             bytes: bytes.into_boxed_slice(),
         };
-        self.block_files
-            .stage(delivery, self.height(), || self.flush_persist_pipeline())
+        self.stage(delivery, tip, drain)
     }
 
     /// Preserve all the sections together under their IDs. They can
     /// become durable with the next flush and never enter the applied
     /// frame intervals unless validation actually selects this branch.
-    pub(crate) fn preserve_side_block(&self, header: &[u8; 32]) -> Result<(), StateError> {
-        let downloads = self.block_files.downloads(header);
+    pub(crate) fn preserve_side(
+        &self,
+        db: &redb::Database,
+        header: &[u8; 32],
+    ) -> Result<(), StateError> {
+        let downloads = self.downloads(header);
         if downloads.is_empty() {
             return Ok(());
         }
-        let tx = crate::redb_util::begin_write_light(&self.db)?;
+        let tx = crate::redb_util::begin_write_light(db)?;
         let batch = match sections::publish(
             &tx,
-            Some(&self.block_files),
+            Some(self),
             downloads.iter().map(|d| d.input()),
             false,
             false,
@@ -107,7 +132,7 @@ impl StateStore {
             Err(StateError::PrunedSection { .. }) => {
                 // Pruning advanced while this assembly was queued.
                 // Nothing at this height is eligible for redelivery.
-                self.block_files.published(&downloads);
+                self.published(&downloads);
                 return Ok(());
             }
             result => result?,
@@ -116,7 +141,7 @@ impl StateStore {
         if let Some(batch) = batch {
             batch.committed();
         }
-        self.block_files.published(&downloads);
+        self.published(&downloads);
         Ok(())
     }
 }

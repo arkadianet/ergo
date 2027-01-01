@@ -306,29 +306,30 @@ fn pick_hedge_peers(state: &NodeState, exclude: PeerId, n: usize) -> Vec<PeerId>
 /// Exit IBD durability mode once the full-block tip is close to the header
 /// tip, and give back the memory that only a sync needs.
 ///
-/// IBD durability mode is a UTXO-arena flush-cadence knob; the digest
-/// backend commits per-apply and has no IBD concept, so `as_utxo_mut()`
-/// returns `None` and this becomes a no-op on digest stores while
-/// `best_full_block_height` still advances normally.
-///
-/// The exit fires when all four hold:
-///   - `fb` advanced from `fb_before` (a full block was actually applied),
-///   - the arena is currently in IBD mode,
-///   - `bh` is above genesis (`bh > 0`), and
-///   - the gap `bh - fb` has dropped below 10 headers.
+/// Only change modes after the applied tip has advanced.
 pub(super) fn maybe_exit_ibd(store: &mut StateBackendKind, fb_before: u32, fb: u32, bh: u32) {
-    if let Some(u) = store.as_utxo_mut() {
-        if fb > fb_before && u.ibd_mode() && bh > 0 && bh.saturating_sub(fb) < 10 {
-            if let Err(error) = u.set_ibd_mode(false, TIP_BLOCKS_PER_DURABLE_COMMIT) {
-                tracing::error!(%error, "IBD durability boundary failed; retaining IBD mode");
-                return;
-            }
-            u.shrink_node_cache();
-            info!(
-                gap = bh - fb,
-                blocks_per_flush = TIP_BLOCKS_PER_DURABLE_COMMIT,
-                "IBD complete"
-            );
-        }
+    if fb <= fb_before || bh == 0 || bh.saturating_sub(fb) >= 10 {
+        return;
     }
+    let result = match &mut *store {
+        StateBackendKind::Utxo(s) if s.ibd_mode() => {
+            s.set_ibd_mode(false, TIP_BLOCKS_PER_DURABLE_COMMIT)
+        }
+        StateBackendKind::Digest(s) if s.ibd_mode() => {
+            s.set_ibd_mode(false, TIP_BLOCKS_PER_DURABLE_COMMIT)
+        }
+        _ => return,
+    };
+    if let Err(error) = result {
+        tracing::error!(%error, "IBD durability boundary failed, retaining IBD mode");
+        return;
+    }
+    if let Some(s) = store.as_utxo_mut() {
+        s.shrink_node_cache();
+    }
+    info!(
+        gap = bh.saturating_sub(fb),
+        blocks_per_flush = TIP_BLOCKS_PER_DURABLE_COMMIT,
+        "IBD complete"
+    );
 }

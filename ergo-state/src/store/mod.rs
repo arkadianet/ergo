@@ -78,6 +78,33 @@ pub(crate) const UNDO_LOG: TableDefinition<&[u8], &[u8]> = TableDefinition::new(
 /// Submitted blocks to remember until they are applied.
 const MAX_SUBMITTED_BLOCKS: usize = 16;
 
+#[derive(Debug, Default)]
+pub(crate) struct Submitted(Mutex<Vec<[u8; 32]>>);
+
+impl Submitted {
+    pub(crate) fn contains(&self, header_id: &[u8; 32]) -> bool {
+        self.0.lock().expect("no panic with it").contains(header_id)
+    }
+
+    pub(crate) fn note(&self, header_id: &[u8; 32]) {
+        let mut submitted = self.0.lock().expect("no panic with it");
+        if !submitted.contains(header_id) {
+            // Some are never applied; only the last few are of interest.
+            if submitted.len() == MAX_SUBMITTED_BLOCKS {
+                submitted.remove(0);
+            }
+            submitted.push(*header_id);
+        }
+    }
+
+    /// Whether the block was submitted here. Asked once, when it is applied.
+    pub(crate) fn take(&self, header_id: &[u8; 32]) -> bool {
+        let mut submitted = self.0.lock().expect("no panic with it");
+        let at = submitted.iter().position(|id| id == header_id);
+        at.map(|at| submitted.remove(at)).is_some()
+    }
+}
+
 pub(crate) const STATE_META: TableDefinition<&str, &[u8]> = TableDefinition::new("state_meta");
 
 /// Sentinel marking the *writer capability* of the last process to
@@ -685,7 +712,7 @@ pub struct StateStore {
     ibd_flush_interval: u32,
     /// Blocks of this node, or handed to it whole, that are not applied yet.
     /// Their commit does not wait for later blocks.
-    submitted_blocks: Mutex<Vec<[u8; 32]>>,
+    submitted_blocks: Submitted,
     /// After a rollback, blocks up to this height replace others.
     durable_to: u32,
     /// Header commits that wait for a durable one.
@@ -2629,26 +2656,8 @@ impl StateStore {
         for (id, _, _) in kept {
             self.block_files.discard(id);
         }
-        self.note_submission(header_id);
+        self.submitted_blocks.note(header_id);
         Ok(())
-    }
-
-    fn note_submission(&self, header_id: &[u8; 32]) {
-        let mut submitted = self.submitted_blocks.lock().expect("no panic with it");
-        if !submitted.contains(header_id) {
-            // Some are never applied; only the last few are of interest.
-            if submitted.len() == MAX_SUBMITTED_BLOCKS {
-                submitted.remove(0);
-            }
-            submitted.push(*header_id);
-        }
-    }
-
-    /// Whether the block was submitted here. Asked once, when it is applied.
-    fn take_submitted(&self, header_id: &[u8; 32]) -> bool {
-        let mut submitted = self.submitted_blocks.lock().expect("no panic with it");
-        let at = submitted.iter().position(|id| id == header_id);
-        at.map(|at| submitted.remove(at)).is_some()
     }
 
     /// Read the persistent UTXO-bootstrap provenance marker. Returns
@@ -4200,7 +4209,7 @@ impl StateStore {
         }
         let chain_state_bytes = cs.serialize();
 
-        let durable_this_block = if self.take_submitted(header_id) {
+        let durable_this_block = if self.submitted_blocks.take(header_id) {
             true
         } else if self.ibd_mode && self.ibd_flush_interval > 0 {
             self.ibd_blocks_since_flush.saturating_add(1) >= self.ibd_flush_interval
