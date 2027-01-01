@@ -95,6 +95,43 @@ fn even_zero_budget_reaches_the_tip_and_seals_the_same_bytes() -> Result<()> {
 }
 
 #[test]
+fn ordered_layers_match_a_flat_sort_even_with_empty_heights() -> Result<()> {
+    let mut window = Window::new(Tip::default(), usize::MAX);
+    for block in blocks() {
+        window.apply(&Empty, &GENESIS, block.source())?;
+    }
+    // A middle stream can run out while others still have identical
+    // keys. The remaining ordinals must continue to index the old tips.
+    let mut layers = window
+        .layers()
+        .iter()
+        .map(|b| b.as_ref())
+        .collect::<Vec<_>>();
+    let empty = Layer {
+        previous: layers[1].previous,
+        tip: layers[1].tip,
+        block: layers[1].block.clone(),
+        history: Default::default(),
+        live: Default::default(),
+    };
+    layers[1] = &empty;
+    for n in 0..=layers.len() {
+        let mut expected = Vec::new();
+        for (i, layer) in layers[..n].iter().enumerate() {
+            for (key, value) in &layer.history {
+                expected.push((key.as_slice(), i, Some(value.as_slice())));
+            }
+            for (key, value) in &layer.live {
+                expected.push((key.as_slice(), i, value.as_deref()));
+            }
+        }
+        expected.sort_by_key(|&(key, i, _)| (key, i));
+        assert!(merge::ordered(layers[..n].iter().copied()).eq(expected));
+    }
+    Ok(())
+}
+
+#[test]
 fn mixed_run_matches_mainnet_vector_and_propagates_errors() -> Result<()> {
     use crate::files::{merge, spill::Spill};
     use ergo_storage::index::run::RunWriter;
@@ -107,16 +144,20 @@ fn mixed_run_matches_mainnet_vector_and_propagates_errors() -> Result<()> {
     let first = window.layers()[0].as_ref();
     let second = window.layers()[1].as_ref();
     let span = first.span().join(second.span())?;
+    let expected = include_bytes!("../../../../test-vectors/storage-v1/run.idx").as_slice();
+    let path = dir.path().join("resident");
+    let mut run = RunWriter::create(&path, span)?;
+    merge::layers(&mut run, [first, second].into_iter(), true)?;
+    run.finish()?;
+    assert_eq!(std::fs::read(path)?, expected);
+
     let disk = Spill::append(None, Some(dir.path()), Tip::default(), [first].into_iter())?;
     let tail = || merge::ordered([second].into_iter());
     let path = dir.path().join("mixed");
     let mut run = RunWriter::create(&path, span)?;
     merge::spilled(&mut run, disk.changes(1)?, tail(), true)?;
     run.finish()?;
-    assert_eq!(
-        std::fs::read(path)?,
-        include_bytes!("../../../../test-vectors/storage-v1/run.idx").as_slice()
-    );
+    assert_eq!(std::fs::read(path)?, expected);
 
     let mut run = RunWriter::create(&dir.path().join("duplicate"), span)?;
     let duplicate = merge::ordered([first].into_iter());

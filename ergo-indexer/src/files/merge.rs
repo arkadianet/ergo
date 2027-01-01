@@ -4,10 +4,9 @@
 use super::{invalid, rows, Layer};
 use ergo_storage::index::run::{Record, Run, RunWriter};
 use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
+use std::collections::{binary_heap::PeekMut, BinaryHeap};
 use std::io::Result;
 use std::iter::Peekable;
-use std::sync::Arc;
 
 fn history(tag: u8) -> bool {
     matches!(tag, rows::BOX_ID..=rows::SPENT | rows::ADDRESS..=rows::TOKEN)
@@ -57,7 +56,14 @@ pub(super) fn ordered<'a>(
                 .chain(b.live.iter().map(|(k, v)| (k.as_slice(), v.as_deref())))
         })
         .collect();
-    let mut heap = BinaryHeap::new();
+    // A single oversized block spills on its own. Its keys are already
+    // ordered, so no heap is needed.
+    let mut single = if streams.len() == 1 {
+        streams.pop()
+    } else {
+        None
+    };
+    let mut heap = BinaryHeap::with_capacity(streams.len());
     // Do not order by value. A removal at a later height must win.
     for (i, stream) in streams.iter_mut().enumerate() {
         if let Some((key, value)) = stream.next() {
@@ -65,17 +71,28 @@ pub(super) fn ordered<'a>(
         }
     }
     std::iter::from_fn(move || {
-        let Reverse((key, i, value)) = heap.pop()?;
+        if let Some(stream) = &mut single {
+            return stream.next().map(|(key, value)| (key, 0, value));
+        }
+        // Replace the current layer's head in place so the heap needs
+        // only one sift per row. The layer ordinal stays the tie breaker.
+        let mut head = heap.peek_mut()?;
+        let Reverse((key, i, value)) = *head;
         if let Some((next, value)) = streams[i].next() {
-            heap.push(Reverse((next, i, value)));
+            *head = Reverse((next, i, value));
+        } else {
+            PeekMut::pop(head);
         }
         Some((key, i, value))
     })
 }
 
-pub(super) fn layers(writer: &mut RunWriter, blocks: &[Arc<Layer>]) -> Result<()> {
-    let from_start = blocks[0].previous.anchor.height == 0;
-    let mut rows = ordered(blocks.iter().map(Arc::as_ref)).peekable();
+pub(super) fn layers<'a>(
+    writer: &mut RunWriter,
+    layers: impl Iterator<Item = &'a Layer>,
+    from_start: bool,
+) -> Result<()> {
+    let mut rows = ordered(layers).peekable();
     while let Some((key, _, v)) = rows.next() {
         let mut reduced = combine(key[0], None, v)?;
         while rows.peek().is_some_and(|(k, _, _)| *k == key) {

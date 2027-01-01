@@ -356,14 +356,8 @@ impl Index {
                 )?;
             }
         } else {
-            let layers = self
-                .window
-                .layers()
-                .iter()
-                .take(count as usize)
-                .cloned()
-                .collect::<Vec<_>>();
-            merge::layers(&mut run, &layers)?;
+            let tail = layers.iter().take(count as usize);
+            merge::layers(&mut run, tail.map(Arc::as_ref), base == 0)?;
         }
         let descriptor = run.finish()?;
         self.files.install(RUN_TEMP, descriptor)?;
