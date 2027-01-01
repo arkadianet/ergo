@@ -186,6 +186,8 @@ impl DigestStateStore {
 
         Ok(Self {
             block_files: crate::block_files::BlockFiles::attach(&db, path)?,
+            commits: Default::default(),
+            submitted_blocks: Default::default(),
             db,
             redb_cache_bytes,
             db_path: path.to_path_buf(),

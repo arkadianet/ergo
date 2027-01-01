@@ -473,13 +473,19 @@ impl DeferredCommits {
         since.get_or_insert_with(Instant::now);
     }
 
-    fn overdue(&self) -> bool {
+    pub(crate) fn overdue(&self) -> bool {
         let since = self.since.lock().unwrap_or_else(|e| e.into_inner());
         let limit = match self.tip_blocks() {
             0 => MAX_DEFERRED,
             _ => MAX_DEFERRED_AT_TIP,
         };
         since.is_some_and(|since| since.elapsed() >= limit)
+    }
+
+    /// Digest mode has a single foreground writer and can clear this
+    /// age after its own durable commit.
+    pub(crate) fn reset_age(&self) {
+        *self.since.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Change only while no job waits for the background writer.
