@@ -1,0 +1,204 @@
+use super::*;
+use crate::{fs, hash, seal::Seal, PAGE};
+use std::io::Write;
+use tempfile::{tempdir, tempfile};
+
+const SIMPLE: &[u8] = include_bytes!("../../../../test-vectors/storage-v1/run.idx");
+const BRANCHES: &[u8] = include_bytes!("../../../../test-vectors/storage-v1/branches.idx");
+const TOKENS: &[u8] = include_bytes!("../../../../test-vectors/storage-v1/tokens.idx");
+
+fn example(bytes: &[u8], pages: u32, first: u32) -> Result<Run> {
+    let mut file = tempfile()?;
+    file.write_all(bytes)?;
+    let d = Descriptor {
+        kind: Kind::Run,
+        first,
+        last: first + 1,
+        seal: Seal::new(pages, hash(bytes))?,
+    };
+    Run::open(Reader::from_file(file, d)?)
+}
+
+fn span() -> Span {
+    Span {
+        first: 1,
+        last: 512,
+        head: [3; 32],
+        first_tx: 0,
+        first_box: 0,
+        tx_count: 550,
+        box_count: 1100,
+    }
+}
+
+#[test]
+fn independent_examples_match_every_byte_and_every_lookup() -> Result<()> {
+    for (bytes, pages, first) in [(SIMPLE, 2, 1), (BRANCHES, 6, 3), (TOKENS, 2, 1)] {
+        let run = example(bytes, pages, first)?;
+        let mut all = vec![];
+        run.inspect(|row| {
+            all.push(row);
+            Ok(())
+        })?;
+        assert_eq!(run.records_from(&[])?.collect::<Result<Vec<_>>>()?, all);
+        let tmp = tempdir()?;
+        let path = tmp.path().join("file");
+        let mut writer = RunWriter::create(&path, run.header().span)?;
+        for (i, r) in all.iter().enumerate() {
+            writer.push(&r.key, r.value.as_deref())?;
+            assert_eq!(run.get(&r.key)?.as_ref(), Some(r));
+            assert_eq!(run.at(i as u64)?.as_ref(), Some(r));
+            assert_eq!(run.before(&r.key)?, i as u64);
+            let mut after = r.key.clone();
+            after.push(0);
+            assert_eq!(run.before(&after)?, i as u64 + 1);
+            assert_eq!(
+                run.records_from(&r.key)?.collect::<Result<Vec<_>>>()?,
+                &all[i..]
+            );
+        }
+        assert!(run.get(&[0xff])?.is_none());
+        assert!(run.at(all.len() as u64)?.is_none());
+        assert_eq!(writer.finish()?.seal.hash(), hash(bytes));
+        assert_eq!(std::fs::read(path)?, bytes);
+    }
+    let large = example(BRANCHES, 6, 3)?;
+    assert!(large.at(0)?.unwrap().value.is_none());
+    assert_eq!(large.at(2)?.unwrap().value.unwrap().len(), 4240);
+    Ok(())
+}
+
+#[test]
+fn empty_present_and_removed_are_distinct() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("empty");
+    let empty = RunWriter::create(&path, span())?.finish()?;
+    let run = Run::open(Reader::from_file(std::fs::File::open(path)?, empty)?)?;
+    run.inspect(|_| unreachable!())?;
+    assert_eq!(run.before(&[1])?, 0);
+    assert!(run.at(0)?.is_none());
+    assert!(run.get(&[1])?.is_none());
+    assert!(run.records_from(&[])?.next().is_none());
+    let path = dir.path().join("test");
+    let mut w = RunWriter::create(&path, span())?;
+    assert!(w.push(&[], None).is_err());
+    assert!(w.push(&[0; MAX_KEY + 1], None).is_err());
+    w.push(&[1], Some(&[]))?;
+    assert!(w.push(&[1], None).is_err());
+    w.push(&[1, 0], None)?;
+    let d = w.finish()?;
+    let run = Run::open(Reader::from_file(std::fs::File::open(path)?, d)?)?;
+    assert_eq!(run.get(&[1])?.unwrap().value, Some(vec![]));
+    assert!(run.get(&[1, 0])?.unwrap().value.is_none());
+    assert!(run.get(&[1, 1])?.is_none());
+    Ok(())
+}
+
+#[test]
+fn multilevel_ranks_and_boundaries_match_an_ordered_map() -> Result<()> {
+    use std::collections::BTreeMap;
+    let dir = tempdir()?;
+    let path = dir.path().join("large");
+    let mut w = RunWriter::create(&path, span())?;
+    let mut map = BTreeMap::new();
+    for i in 0u64..6000 {
+        let mut key = vec![0x26; 65];
+        key[57..].copy_from_slice(&(2 * i).to_be_bytes());
+        let value = match i % 151 {
+            0 => None,
+            1 => Some(vec![]),
+            2 => Some(vec![1; INLINE]),
+            3 => Some(vec![2; INLINE + 1]),
+            4 => Some(vec![3; PAYLOAD]),
+            5 => Some(vec![4; PAYLOAD + 1]),
+            _ => Some(vec![i as u8; 96]),
+        };
+        w.push(&key, value.as_deref())?;
+        map.insert(key, value);
+    }
+    let desc = w.finish()?;
+    let run = Run::open(Reader::from_file(std::fs::File::open(path)?, desc)?)?;
+    let mut expected = map.iter();
+    run.inspect(|r| {
+        assert_eq!(expected.next(), Some((&r.key, &r.value)));
+        Ok(())
+    })?;
+    assert!(expected.next().is_none());
+    assert_eq!(run.records_from(&[])?.count(), map.len());
+    for (rank, (k, v)) in map.iter().enumerate().step_by(17) {
+        assert_eq!(run.before(k)?, rank as u64);
+        assert_eq!(run.get(k)?.unwrap().value, *v);
+        assert_eq!(run.at(rank as u64)?.unwrap().key, *k);
+        let mut after = k.clone();
+        *after.last_mut().unwrap() += 1;
+        assert_eq!(run.before(&after)?, rank as u64 + 1);
+        assert!(run.get(&after)?.is_none());
+        let wanted = map
+            .range(after.clone()..)
+            .take(71)
+            .map(|(k, v)| Record {
+                key: k.clone(),
+                value: v.clone(),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            run.records_from(&after)?
+                .take(71)
+                .collect::<Result<Vec<_>>>()?,
+            wanted
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_tree_structure_is_rejected_even_with_fresh_checksums() -> Result<()> {
+    // These offsets cover a removed key, shared prefix, overflow chain,
+    // child references, subtree counts, and root separator.
+    let dir = tempdir()?;
+    for (i, (page, at)) in [
+        (0, 76),
+        (0, 80),
+        (1, 0),
+        (1, 2),
+        (1, 3),
+        (1, 4),
+        (2, 0),
+        (3, 0),
+        (4, 0),
+        (5, 0),
+        (5, 3),
+        (5, 36),
+        (5, 40),
+        (5, 82),
+        (5, 86),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut bytes = BRANCHES[..6 * PAGE].to_vec();
+        let start = page * PAGE;
+        if page == 2 || page == 3 {
+            bytes[start + 8] = LEAF;
+        } else {
+            bytes[start + 12 + at] ^= 1;
+        }
+        let check = crc32fast::hash(&bytes[start..start + PAGE - 4]);
+        bytes[start + PAGE - 4..start + PAGE].copy_from_slice(&check.to_le_bytes());
+        let path = dir.path().join(i.to_string());
+        let file = fs::create_new(&path)?;
+        fs::write_all_at(&file, &path, &bytes, 0)?;
+        let seal = Seal::append(&file, &path, 6)?;
+        let d = Descriptor {
+            kind: Kind::Run,
+            first: 3,
+            last: 4,
+            seal,
+        };
+        let check = Reader::from_file(file, d)
+            .and_then(Run::open)
+            .and_then(|r| r.inspect(|_| Ok(())));
+        assert!(check.is_err(), "page {page} offset {at}");
+    }
+    Ok(())
+}
