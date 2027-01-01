@@ -73,7 +73,8 @@ impl Waiting {
             return vec![(d.kind, d.id)];
         }
         let incoming = d.id;
-        let next = (tip.checked_add(1) == Some(d.height) && !d.side).then_some(d.header);
+        let selected =
+            (!d.side && d.height != 0 && d.height <= tip.saturating_add(1)).then_some(d.header);
         self.used += d.charge();
         self.by_header.insert((d.header, d.kind), d.id);
         self.priority.insert(d.priority());
@@ -81,17 +82,18 @@ impl Waiting {
         while self.used > limit {
             // Never discard a pinned block. The newly inserted item is
             // always eligible, even if every previous block is pinned.
-            // Retire obsolete partial branches before future blocks.
-            // For equal heights a fork could have changed the best
-            // header since admission. Protect the next selected header
-            // as a unit, including the section just received.
+            // Only a side delivery below the tip is disposable by age.
+            // The selected chain can replace an entire suffix below the
+            // applied tip. Retain its earliest blocks ahead of distant
+            // downloads and protect the incoming header as one unit.
             let eligible = |id: &Id| {
                 let item = &self.by_id[id];
-                Arc::strong_count(item) == 1 && Some(item.header) != next
+                Arc::strong_count(item) == 1 && Some(item.header) != selected
             };
             let id = self
                 .priority
                 .range(..=(tip, true, [u8::MAX; 32]))
+                .filter(|(_, side, _)| *side)
                 .chain(self.priority.iter().rev())
                 .map(|(_, _, id)| id)
                 .find(|&id| eligible(id))
@@ -241,11 +243,31 @@ mod tests {
     }
 
     #[test]
-    fn old_heights_cannot_crowd_out_the_next_block() {
+    fn a_late_replacement_survives_a_full_window_of_future_sections() {
+        let mut w = Waiting::default();
+        let limit = part(1, false).charge() * 4;
+        for h in 11..=14 {
+            assert!(w.add(part(h, false), limit, 10).is_empty());
+        }
+        assert_eq!(w.add(part(10, false), limit, 10), [(102, [14; 32])]);
+        assert_eq!(w.add(part(9, false), limit, 10), [(102, [13; 32])]);
+        let mut extension = part(15, false);
+        extension.header = [10; 32];
+        extension.height = 10;
+        extension.kind = 108;
+        assert_eq!(w.add(extension, limit, 10), [(102, [12; 32])]);
+        for n in [9, 10, 11, 15] {
+            assert!(w.by_id.contains_key(&[n; 32]));
+        }
+        assert_eq!(w.used, limit);
+    }
+
+    #[test]
+    fn obsolete_side_branches_cannot_crowd_out_the_next_block() {
         let mut w = Waiting::default();
         let limit = part(1, false).charge() * 8;
         for h in 1..=8 {
-            assert!(w.add(part(h, false), limit, 0).is_empty());
+            assert!(w.add(part(h, true), limit, 0).is_empty());
         }
         assert_eq!(w.add(part(11, false), limit, 10), [(102, [1; 32])]);
         assert!(w.by_id.contains_key(&[11; 32]));
