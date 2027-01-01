@@ -1,3 +1,5 @@
+pub mod stored;
+
 use ergo_primitives::digest::{Digest32, ModifierId};
 use ergo_primitives::reader::{ReadError, VlqReader};
 use ergo_primitives::writer::VlqWriter;
@@ -425,6 +427,13 @@ fn leave_block_scope(r: &mut VlqReader, scope: BlockScope) {
 fn read_block_transactions_inner(
     r: &mut VlqReader,
 ) -> Result<(BlockTransactions, u8, PerTxGroupElements), ReadError> {
+    read_section(r, read_transaction)
+}
+
+fn read_section(
+    r: &mut VlqReader,
+    mut read_tx: impl FnMut(&mut VlqReader) -> Result<Transaction, ReadError>,
+) -> Result<(BlockTransactions, u8, PerTxGroupElements), ReadError> {
     let header_id = ModifierId::from_bytes(r.get_array::<32>()?);
 
     // Scala serializer writes a version marker for blocks with version > 1:
@@ -490,8 +499,8 @@ fn read_block_transactions_inner(
     let mut per_tx_group_elements = Vec::with_capacity(initial_capacity);
     let parsed = (|| {
         for tx_idx in 0..count {
-            let tx = read_transaction(r)
-                .map_err(|e| ReadError::InvalidData(format!("tx[{tx_idx}]: {e}")))?;
+            let tx =
+                read_tx(r).map_err(|e| ReadError::InvalidData(format!("tx[{tx_idx}]: {e}")))?;
             // Missing inputs/outputs are validation failures (ErgoTransaction.scala:93-94),
             // not parse failures: committed bytes must reach header invalidation.
             transactions.push(tx);

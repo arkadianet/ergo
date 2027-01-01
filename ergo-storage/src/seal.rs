@@ -149,9 +149,11 @@ impl Seal {
         let result = (|| {
             // Recreate parity and the CRC table from intact data first. A
             // broken table can implicate perfectly good data pages.
-            visit(source, 0, self.data_len(), |at, bytes| {
-                fs::write_all_at(&output, path, bytes, at)
-            })?;
+            let mut chunk = vec![0; self.data_len().min(CHUNK as u64) as usize];
+            for group in self.groups() {
+                group.copy_data(source, &output, path, &mut chunk)?;
+            }
+            drop(chunk);
             if Self::append(&output, path, self.pages)? != self {
                 if len < self.file_len() {
                     return Err(invalid("damaged data and truncated seal"));
@@ -202,24 +204,76 @@ impl Group {
         })
     }
 
+    /// Keep the sequential read path until the device reports an
+    /// error. Retry each page of that chunk, including any partial read.
+    /// Bound the erasure map to one parity group.
+    fn copy_data(&self, source: &File, output: &File, path: &Path, chunk: &mut [u8]) -> Result<()> {
+        let mut missing = vec![None; self.width];
+        for start in (0..self.count).step_by(CHUNK / PAGE) {
+            let at = self.at + (start * PAGE) as u64;
+            let bytes = &mut chunk[..((self.count - start) * PAGE).min(CHUNK)];
+            if fs::read_exact_at(source, bytes, at).is_err() {
+                for (i, page) in bytes.as_chunks_mut::<PAGE>().0.iter_mut().enumerate() {
+                    if let Err(error) = fs::read_exact_at(source, page, at + (i * PAGE) as u64) {
+                        let n = start + i;
+                        if missing[n % self.width].replace(n).is_some() {
+                            return Err(error);
+                        }
+                        page.fill(0);
+                    }
+                }
+            }
+            fs::write_all_at(output, path, bytes, at)?;
+        }
+        self.restore(source, output, path, &missing)
+    }
+
+    /// After a hash mismatch, locate readable but damaged data. Use the
+    /// private copy so a sector already reconstructed stays readable.
     fn repair(&self, source: &File, output: &File, path: &Path) -> Result<()> {
         let mut sums = vec![0; self.count * 4];
-        let mut parity = vec![0; self.width * PAGE];
         fs::read_exact_at(source, &mut sums, self.sums)?;
-        fs::read_exact_at(source, &mut parity, self.parity)?;
         let mut bad = vec![None; self.width];
         let mut unrecoverable = false;
-        self.for_each(source, |n, page| {
-            if crc32fast::hash(page).to_le_bytes() == sums[4 * n..4 * n + 4] {
-                xor(self.lane(&mut parity, n), page);
-            } else if bad[n % self.width].replace(n).is_some() {
+        self.for_each(output, |n, page| {
+            if crc32fast::hash(page).to_le_bytes() != sums[4 * n..4 * n + 4]
+                && bad[n % self.width].replace(n).is_some()
+            {
                 unrecoverable = true;
             }
         })?;
         if unrecoverable {
             return Err(invalid("multiple damaged pages in one parity lane"));
         }
-        for n in bad.into_iter().flatten() {
+        self.restore(source, output, path, &bad)
+    }
+
+    fn restore(
+        &self,
+        source: &File,
+        output: &File,
+        path: &Path,
+        bad: &[Option<usize>],
+    ) -> Result<()> {
+        if bad.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        let mut parity = vec![0; self.width * PAGE];
+        // Another lane's parity may be unreadable. The new footer will
+        // be recomputed from fully restored data and checked by hash.
+        for &n in bad.iter().flatten() {
+            fs::read_exact_at(
+                source,
+                self.lane(&mut parity, n),
+                self.parity + ((n % self.width) * PAGE) as u64,
+            )?;
+        }
+        self.for_each(output, |n, page| {
+            if bad[n % self.width].is_some_and(|missing| missing != n) {
+                xor(self.lane(&mut parity, n), page);
+            }
+        })?;
+        for &n in bad.iter().flatten() {
             let at = self.at + (n * PAGE) as u64;
             fs::write_all_at(output, path, self.lane(&mut parity, n), at)?;
         }

@@ -128,16 +128,19 @@ fn recover_file(dir: &Path, d: Descriptor) -> Result<Header> {
     let file = File::open(&path)?;
     match d.seal.verify(&file) {
         Ok(()) => Ok(Reader::from_file(file, d)?.header()),
-        Err(e) if damage(&e) => {
+        Err(original) => {
             let temp = dir.join(REPAIR);
             discard(&temp)?;
-            d.seal.repair_to(&file, &temp)?;
+            // A sector can fail to read even when parity is sound. If
+            // recovery fails, keep the original device error visible.
+            if let Err(repair) = d.seal.repair_to(&file, &temp) {
+                return Err(if damage(&original) { repair } else { original });
+            }
             drop(file);
             fs::rename(&temp, &path)?;
             fs::sync_dir(dir)?;
             Ok(Reader::open(dir, d)?.header())
         }
-        Err(e) => Err(e),
     }
 }
 
@@ -251,6 +254,22 @@ impl Store {
 
     pub fn current(&self) -> Option<Arc<Generation>> {
         self.current.clone()
+    }
+
+    /// A publication that might already be named by a durable manifest.
+    /// Its files must stay until that exact generation can be retried.
+    pub fn pending(&self) -> Option<&Manifest> {
+        self.pending.as_ref()
+    }
+
+    /// Forget installed outputs of a failed private build. No reader can
+    /// refer to these unless another publication already names the file.
+    pub fn abandon(&mut self) -> Result<()> {
+        if self.pending.is_some() {
+            return Err(invalid("cannot abandon an incomplete manifest publication"));
+        }
+        self.installed.clear();
+        self.collect()
     }
 
     /// A private staging path. One owner schedules all outstanding builds.

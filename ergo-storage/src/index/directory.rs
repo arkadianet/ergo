@@ -198,20 +198,22 @@ impl Directory {
     }
 
     pub fn by_tx(&self, number: u64, budget: usize) -> Result<Located> {
-        self.by_number(number, self.span().first_tx, |o| o.txs, budget)
+        self.get(self.height_by_tx(number)?, budget)
     }
 
     pub fn by_box(&self, number: u64, budget: usize) -> Result<Located> {
-        self.by_number(number, self.span().first_box, |o| o.boxes, budget)
+        self.get(self.height_by_box(number)?, budget)
     }
 
-    fn by_number(
-        &self,
-        number: u64,
-        first: u64,
-        count: fn(&Offset) -> u32,
-        budget: usize,
-    ) -> Result<Located> {
+    pub fn height_by_tx(&self, number: u64) -> Result<u32> {
+        self.by_number(number, self.span().first_tx, |o| o.txs)
+    }
+
+    pub fn height_by_box(&self, number: u64) -> Result<u32> {
+        self.by_number(number, self.span().first_box, |o| o.boxes)
+    }
+
+    fn by_number(&self, number: u64, first: u64, count: fn(&Offset) -> u32) -> Result<u32> {
         let rel = number
             .checked_sub(first)
             .ok_or_else(|| invalid("number before directory"))?;
@@ -219,7 +221,7 @@ impl Directory {
         if next == 0 || next == self.offsets.len() {
             return Err(invalid("number outside directory"));
         }
-        self.get(self.span().first + (next - 1) as u32, budget)
+        Ok(self.span().first + (next - 1) as u32)
     }
 
     /// Bound one record by the caller's memory budget before reading a

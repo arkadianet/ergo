@@ -1,0 +1,376 @@
+//! Single-writer publication over the immutable file store. A merge reads
+//! only its own generation and builds one private file. The follower
+//! checks both inputs again before installing the result.
+use super::{invalid, merge, Applied, Id, Layer, Live, Tip, Window};
+use ergo_storage::{
+    fs,
+    index::{
+        run::{Run, RunWriter},
+        Anchor, Descriptor, DirectoryWriter, Generation, Manifest, Span, Store, GROUP,
+    },
+};
+use std::{
+    io::Result,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+const MERGE_TEMP: u64 = 5;
+const RUN_TEMP: u64 = 4;
+
+/// The run handles and their generation remain pinned together. The
+/// directory files are opened lazily, one per group of heights.
+pub struct Prefix {
+    pub(super) runs: Vec<Run>,
+    generation: Option<Arc<Generation>>,
+}
+
+impl Prefix {
+    fn open(generation: Option<Arc<Generation>>) -> Result<Self> {
+        let mut runs = Vec::new();
+        if let Some(g) = &generation {
+            for &d in g.manifest().runs() {
+                runs.push(Run::open(g.read(d)?)?);
+            }
+        }
+        Ok(Self { runs, generation })
+    }
+
+    pub fn generation(&self) -> Option<&Generation> {
+        self.generation.as_deref()
+    }
+
+    pub fn tip(&self) -> Tip {
+        self.generation().map_or_else(Tip::default, |g| {
+            let m = g.manifest();
+            Tip {
+                anchor: m.anchor,
+                next_tx: m.next_tx,
+                next_box: m.next_box,
+            }
+        })
+    }
+
+    fn successor(&self, tip: Tip) -> Result<Manifest> {
+        let previous = self.generation().map(Generation::manifest);
+        Ok(Manifest {
+            generation: previous
+                .map_or(0, |p| p.generation)
+                .checked_add(1)
+                .ok_or_else(|| invalid("index generation overflow"))?,
+            anchor: tip.anchor,
+            next_tx: tip.next_tx,
+            next_box: tip.next_box,
+            files: previous.map_or_else(Vec::new, |p| p.files.clone()),
+        })
+    }
+}
+
+impl Live for Prefix {
+    fn live(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        for run in self.runs.iter().rev() {
+            if let Some(row) = run.get(key)? {
+                return Ok(row.value);
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// One request holds this exact prefix and layer list throughout.
+#[derive(Clone)]
+pub struct View {
+    pub(super) prefix: Arc<Prefix>,
+    pub(super) layers: Vec<Arc<Layer>>,
+}
+
+impl View {
+    pub fn tip(&self) -> Tip {
+        self.layers
+            .last()
+            .map_or_else(|| self.prefix.tip(), |b| b.tip)
+    }
+
+    pub fn prefix(&self) -> &Prefix {
+        &self.prefix
+    }
+
+    pub fn layers(&self) -> &[Arc<Layer>] {
+        &self.layers
+    }
+}
+
+impl Live for View {
+    fn live(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        for layer in self.layers.iter().rev() {
+            if let Some(value) = layer.live.get(key) {
+                return Ok(value.clone());
+            }
+        }
+        self.prefix.live(key)
+    }
+}
+
+/// Pending memory is bounded independently of the state writer. Only
+/// the follower needs mutable access to this handle.
+pub struct Index {
+    files: Store,
+    prefix: Arc<Prefix>,
+    window: Window,
+    merge_slot: Arc<()>,
+}
+
+impl Index {
+    pub fn open(
+        dir: &Path,
+        durable: Anchor,
+        memory: usize,
+        applied: impl FnMut(u32) -> Result<Option<Id>>,
+    ) -> Result<Self> {
+        let files = Store::open(dir, durable, applied)?;
+        let prefix = Arc::new(Prefix::open(files.current())?);
+        let window = Window::new(prefix.tip(), memory);
+        Ok(Self {
+            files,
+            prefix,
+            window,
+            merge_slot: Arc::new(()),
+        })
+    }
+
+    pub fn view(&self) -> View {
+        View {
+            prefix: self.prefix.clone(),
+            layers: self.window.layers().iter().cloned().collect(),
+        }
+    }
+
+    pub fn window(&self) -> &Window {
+        &self.window
+    }
+
+    pub fn apply(&mut self, genesis: &[Id], source: Applied<'_>) -> Result<bool> {
+        self.ready()?;
+        self.window.apply(&*self.prefix, genesis, source)
+    }
+
+    pub fn rollback(&mut self, anchor: Anchor) -> Result<()> {
+        self.ready()?;
+        self.window.rollback(anchor)
+    }
+
+    pub fn collect(&mut self) -> Result<()> {
+        self.files.collect()
+    }
+
+    fn ready(&self) -> Result<()> {
+        if self.files.pending().is_some() || self.needs_refresh() {
+            return Err(invalid("index publication needs recovery"));
+        }
+        Ok(())
+    }
+
+    fn needs_refresh(&self) -> bool {
+        match (self.files.current(), self.prefix.generation.as_ref()) {
+            (None, None) => false,
+            (Some(a), Some(b)) => !Arc::ptr_eq(&a, b),
+            _ => true,
+        }
+    }
+
+    fn refresh(&mut self) -> Result<()> {
+        let prefix = Arc::new(Prefix::open(self.files.current())?);
+        self.window.sealed(prefix.tip())?;
+        self.prefix = prefix;
+        Ok(())
+    }
+
+    /// Retry only the same manifest if one copy may already name it.
+    /// Otherwise abandon private files so a disk-full retry can make room.
+    pub fn recover(
+        &mut self,
+        durable: Anchor,
+        keep: u32,
+        applied: impl FnMut(u32) -> Result<Option<Id>>,
+    ) -> Result<()> {
+        if let Some(m) = self.files.pending().cloned() {
+            self.files.publish(m, durable, keep, applied)?;
+        }
+        if self.needs_refresh() {
+            self.refresh()?;
+        }
+        self.files.abandon()
+    }
+
+    /// Seal one aligned span, with at most four complete directories. A
+    /// catch-up call may batch groups. At the tip a single group suffices.
+    /// The writer validates the durable ID again at publication.
+    pub fn seal(
+        &mut self,
+        durable: Anchor,
+        keep: u32,
+        batch: bool,
+        mut applied: impl FnMut(u32) -> Result<Option<Id>>,
+    ) -> Result<u32> {
+        self.ready()?;
+        let base = self.window.base().anchor.height;
+        let end = self
+            .window
+            .tip()
+            .anchor
+            .height
+            .min(durable.height.saturating_sub(keep));
+        let eligible = end.saturating_sub(base);
+        let Some(count) = [GROUP * 4, GROUP * 2, GROUP]
+            .into_iter()
+            .find(|&n| (batch || n == GROUP) && eligible >= n && base.is_multiple_of(n))
+        else {
+            return Ok(0);
+        };
+        let tip = self
+            .window
+            .at(base + count)
+            .ok_or_else(|| invalid("missing index layer"))?;
+        let mut m = self.prefix.successor(tip)?;
+        m.check_anchor(durable, keep, &mut applied)?;
+        let layers = self
+            .window
+            .layers()
+            .iter()
+            .take(count as usize)
+            .cloned()
+            .collect::<Vec<_>>();
+        let n = m.directories().len();
+        let mut span = None;
+        for (i, group) in layers
+            .as_chunks::<{ GROUP as usize }>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let part = combined(group)?;
+            span = Some(match span {
+                None => part,
+                Some(previous) => Span::join(previous, part)?,
+            });
+            let slot = i as u64;
+            let path = Temporary(self.files.temporary(slot));
+            let mut writer = DirectoryWriter::create(&path.0, part)?;
+            for b in group {
+                writer.push(&b.block)?;
+            }
+            let d = writer.finish()?;
+            self.files.install(slot, d)?;
+            m.files.insert(n + i, d);
+        }
+        let path = Temporary(self.files.temporary(RUN_TEMP));
+        let mut run = RunWriter::create(&path.0, span.ok_or_else(|| invalid("empty seal"))?)?;
+        merge::layers(&mut run, &layers)?;
+        let descriptor = run.finish()?;
+        self.files.install(RUN_TEMP, descriptor)?;
+        m.files.push(descriptor);
+        self.files.publish(m, durable, keep, applied)?;
+        self.refresh()?;
+        Ok(count)
+    }
+
+    /// Supply a job for the follower's merge worker. Only one can hold
+    /// the staging slot. Dropping the job releases both the pin and slot.
+    pub fn next_merge(&mut self) -> Result<Option<Merge>> {
+        self.ready()?;
+        if Arc::strong_count(&self.merge_slot) != 1 {
+            return Ok(None);
+        }
+        let Some(g) = self.prefix.generation() else {
+            return Ok(None);
+        };
+        let runs = g.manifest().runs();
+        for (i, pair) in runs.windows(2).enumerate().rev() {
+            let [a, b] = [pair[0], pair[1]];
+            let width = a.last - a.first + 1;
+            if width == b.last - b.first + 1
+                && (a.first - 1).is_multiple_of(width.saturating_mul(2))
+            {
+                return Ok(Some(Merge {
+                    tmp: Temporary(self.files.temporary(MERGE_TEMP)),
+                    slot: self.merge_slot.clone(),
+                    prefix: self.prefix.clone(),
+                    index: i,
+                    pair: [a, b],
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// An intervening seal can only append runs. Never replace a
+    /// different interval, even if a worker returned a stale result.
+    pub fn publish_merge(
+        &mut self,
+        ready: Merged,
+        durable: Anchor,
+        keep: u32,
+        applied: impl FnMut(u32) -> Result<Option<Id>>,
+    ) -> Result<()> {
+        self.ready()?;
+        let job = &ready.job;
+        let mut m = self.prefix.successor(self.prefix.tip())?;
+        if !Arc::ptr_eq(&job.slot, &self.merge_slot)
+            || m.runs().get(job.index..job.index + 2) != Some(&job.pair)
+        {
+            return Err(invalid("merge no longer matches the index"));
+        }
+        self.files.install(MERGE_TEMP, ready.merged)?;
+        let i = m.directories().len() + job.index;
+        m.files.splice(i..i + 2, [ready.merged]);
+        self.files.publish(m, durable, keep, applied)?;
+        self.refresh()
+    }
+}
+
+fn combined(layers: &[Arc<Layer>]) -> Result<Span> {
+    let (first, rest) = layers
+        .split_first()
+        .ok_or_else(|| invalid("empty directory group"))?;
+    rest.iter()
+        .try_fold(first.span(), |span, b| span.join(b.span()))
+}
+
+/// Only these private staging paths may be removed on failure. Installed
+/// files have already been renamed to content-addressed names.
+struct Temporary(PathBuf);
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        if let Err(e) = fs::remove_file(&self.0) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%e,"failed to discard a private index build");
+            }
+        }
+    }
+}
+
+pub struct Merge {
+    tmp: Temporary,
+    slot: Arc<()>,
+    prefix: Arc<Prefix>,
+    index: usize,
+    pair: [Descriptor; 2],
+}
+
+pub struct Merged {
+    job: Merge,
+    merged: Descriptor,
+}
+
+impl Merge {
+    pub fn build(self) -> Result<Merged> {
+        let left = &self.prefix.runs[self.index];
+        let right = &self.prefix.runs[self.index + 1];
+        let span = left.header().span.join(right.header().span)?;
+        let mut run = RunWriter::create(&self.tmp.0, span)?;
+        merge::runs(&mut run, left, right)?;
+        let merged = run.finish()?;
+        Ok(Merged { job: self, merged })
+    }
+}
