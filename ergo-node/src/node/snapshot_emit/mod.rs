@@ -298,12 +298,23 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
             let overlays = PoolOverlays {
                 outputs: Arc::new(state.mempool.pool_output_overlay()),
                 inputs: Arc::new(state.mempool.pool_input_overlay()),
+                // Admission, removal and priority changes all advance
+                // the revision. The age fields above still refresh on
+                // every tick, even when this ordered list is unchanged.
+                full_txs: Arc::new(
+                    state
+                        .mempool
+                        .iter_transactions()
+                        .map(|entry| (entry.tx_id, entry.bytes.clone()))
+                        .collect(),
+                ),
             };
             state.pool_overlays = Some((pool_revision, overlays.clone()));
             overlays
         }
     };
     let PoolOverlays {
+        full_txs: pool_full_txs,
         outputs: pool_outputs,
         inputs: pool_inputs,
     } = overlays;
@@ -369,18 +380,6 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
     // `/peers/blacklisted`. Drives the blacklisted route.
     let banned_ips: Arc<Vec<std::net::IpAddr>> =
         Arc::new(state.peer_manager.currently_banned_ips(now));
-
-    // Full-tx bytes in priority order: (tx_id, serialized bytes) per
-    // pool entry. Drives the unconfirmed full-tx endpoints
-    // (`/transactions/unconfirmed?offset=&limit=`, `byTransactionId/{id}`).
-    // `Arc<[u8]>` is shared with the mempool's own Entry, so no copy here.
-    let pool_full_txs: Arc<Vec<(ergo_primitives::digest::Digest32, Arc<[u8]>)>> = Arc::new(
-        state
-            .mempool
-            .iter_transactions()
-            .map(|entry| (entry.tx_id, entry.bytes.clone()))
-            .collect(),
-    );
 
     // Active protocol parameters at the current full-block tip.
     // Read from `StateStore`'s in-memory cache, kept synchronously
@@ -615,5 +614,81 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
 
     if let Some(pub_) = state.snapshot_publisher.as_mut() {
         pub_.publish(parts);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pool_payloads_follow_revision_while_ages_refresh_each_tick() {
+    use crate::snapshot::SnapshotPublisher;
+    use ergo_api::types::{ApiInfo, ApiWeightFunction};
+    use ergo_mempool::{types::TxSource, Entry};
+    use ergo_primitives::digest::Digest32;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = crate::node::tests::make_state(&dir.path().join("state.redb"));
+    let publisher = SnapshotPublisher::new(
+        ApiInfo {
+            agent_name: String::new(),
+            node_name: String::new(),
+            network: "mainnet".into(),
+            version: String::new(),
+            started_at_unix_ms: 0,
+            uptime_seconds: 0,
+            target_block_interval_ms: 120_000,
+        },
+        Instant::now(),
+        ApiWeightFunction::Cost,
+    );
+    let handle = publisher.handle();
+    state.snapshot_publisher = Some(publisher);
+    let id = |n| Digest32::from_bytes([n; 32]);
+    let entry = |n| {
+        Entry::new(
+            id(n),
+            Arc::from([n]),
+            vec![],
+            vec![],
+            vec![],
+            1_000_000,
+            u64::from(n),
+            1,
+            500,
+            TxSource::Api,
+        )
+    };
+    state.mempool.pool_mut().insert(entry(1)).unwrap();
+    state.mempool.pool_mut().insert(entry(2)).unwrap();
+    let now = Instant::now();
+    publish_snapshot(&mut state, now);
+    let first = handle.load_full();
+    publish_snapshot(&mut state, now + Duration::from_secs(1));
+    let next = handle.load_full();
+    assert!(Arc::ptr_eq(&first.pool_full_txs, &next.pool_full_txs));
+    assert_eq!(
+        next.mempool_transactions.transactions[0].first_seen_age_ms,
+        first.mempool_transactions.transactions[0].first_seen_age_ms + 1000
+    );
+
+    // Replace one transaction without changing the pool size.
+    let _ = state
+        .mempool
+        .invalidate(id(1), now + Duration::from_secs(1));
+    state.mempool.pool_mut().insert(entry(3)).unwrap();
+    publish_snapshot(&mut state, now + Duration::from_secs(2));
+    let last = handle.load_full();
+    assert!(!Arc::ptr_eq(&first.pool_full_txs, &last.pool_full_txs));
+    assert_eq!(first.pool_full_txs[1].0, id(1));
+    assert_eq!(last.pool_full_txs.len(), 2);
+    assert_eq!(last.pool_full_txs[0].0, id(3));
+    assert_eq!(last.pool_full_txs[1].0, id(2));
+    for (entry, (id, payload)) in state
+        .mempool
+        .iter_transactions()
+        .zip(last.pool_full_txs.iter())
+    {
+        assert_eq!(entry.tx_id, *id);
+        assert!(Arc::ptr_eq(&entry.bytes, payload));
     }
 }
