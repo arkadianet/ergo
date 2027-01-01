@@ -2,7 +2,7 @@
 //! and the corresponding manifest when a rollback or seal replaces them.
 
 use super::{invalid, project, spill::Spill, Applied, Id, Layer, Live, Tip};
-use ergo_storage::index::Anchor;
+use ergo_storage::index::{Anchor, GROUP};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Result;
 use std::path::PathBuf;
@@ -116,13 +116,36 @@ impl Window {
         self.bytes = 0;
     }
 
+    // If we have passed a full directory, keep the partial one in RAM.
+    // Otherwise sealing the older group must rewrite a private database
+    // just to retain the newer heights. Fall back to a full spill when
+    // the partial group and incoming block would still exceed the limit.
+    fn spill_complete_groups(&mut self, incoming: usize) -> Result<bool> {
+        let tail = (self.tip().anchor.height % GROUP) as usize;
+        if tail >= self.layers.len() || incoming > self.limit {
+            return Ok(false);
+        }
+        let n = self.layers.len() - tail;
+        let retained: usize = self.layers.iter().skip(n).map(|b| b.memory()).sum();
+        if retained > self.limit - incoming {
+            return Ok(false);
+        }
+        let batch = self.layers.iter().take(n).map(Arc::as_ref);
+        let spill = Spill::append(self.spill.as_deref(), self.dir.as_deref(), self.base, batch)?;
+        self.spill = Some(spill);
+        self.layers.drain(..n);
+        self.bytes = retained;
+        self.rebuild_newest();
+        Ok(true)
+    }
+
     /// Even a single block larger than the layer budget can advance.
     /// Only the current projection and the bounded file cache are needed
     /// in addition to the retained layer budget.
     pub fn apply(&mut self, base: &impl Live, genesis: &[Id], source: Applied<'_>) -> Result<()> {
         let layer = project(&Overlay { window: self, base }, self.tip(), genesis, source)?;
         let charge = layer.memory();
-        if charge > self.limit.saturating_sub(self.bytes) {
+        if charge > self.limit.saturating_sub(self.bytes) && !self.spill_complete_groups(charge)? {
             return self.spill(&layer);
         }
         for k in layer.live.keys() {
@@ -150,13 +173,17 @@ impl Window {
             let removed = self.layers.pop_back().expect("checked rollback anchor");
             self.bytes -= removed.memory();
         }
+        self.rebuild_newest();
+        Ok(())
+    }
+
+    fn rebuild_newest(&mut self) {
         self.newest.clear();
         for layer in &self.layers {
             for k in layer.live.keys() {
                 self.newest.insert(k.clone(), layer.tip.anchor.height);
             }
         }
-        Ok(())
     }
 
     /// Advance only after the new generation has been published.

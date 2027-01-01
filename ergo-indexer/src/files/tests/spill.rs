@@ -176,6 +176,52 @@ fn mixed_run_matches_mainnet_vector_and_propagates_errors() -> Result<()> {
 }
 
 #[test]
+fn spill_only_complete_groups_if_the_rollback_tail_still_fits() -> Result<()> {
+    let a = tempfile::tempdir()?;
+    let b = tempfile::tempdir()?;
+    let mut ram = Index::open(a.path(), Anchor::default(), usize::MAX, |_| Ok(None))?;
+    let end = GROUP + 200;
+    let ids = fill(&mut ram, end, false)?;
+    let before = GROUP + 40;
+    let limit = ram
+        .window()
+        .layers()
+        .iter()
+        .take(before as usize)
+        .map(|l| l.memory())
+        .sum();
+    let mut disk = Index::open(b.path(), Anchor::default(), limit, |_| Ok(None))?;
+    assert_eq!(fill(&mut disk, before, false)?, ids[..=before as usize]);
+    let pin = disk.view();
+    let id = live_id(&pin)?;
+    crate::files::spill::FAIL_SNAPSHOT_AFTER.set(Some(0));
+    assert!(fill(&mut disk, before + 1, false).is_err());
+    assert!(disk.window().spill.is_none());
+    assert_eq!(disk.window().memory(), limit);
+    same_answers(&disk.view(), &pin)?;
+
+    assert_eq!(fill(&mut disk, end, false)?, ids[before as usize..]);
+    assert_eq!(disk.window().resident_base().anchor, anchor(GROUP, &ids));
+    assert_eq!(disk.window().layers().len(), 200);
+    assert!(disk.window().memory() <= limit);
+    assert!(pin.live_box(&id)?.is_some());
+    assert!(disk.view().live_box(&id)?.is_none());
+    same_answers(&disk.view(), &ram.view())?;
+    let bytes = disk.window().memory();
+    for index in [&mut ram, &mut disk] {
+        assert_eq!(
+            index.seal(anchor(end, &ids), 200, false, |h| Ok(Some(ids[h as usize])))?,
+            GROUP
+        );
+        assert_eq!(index.window().memory(), bytes);
+        assert!(index.window().spill.is_none());
+        index.rollback(anchor(GROUP + 10, &ids))?;
+        fill(index, end, true)?;
+    }
+    same_answers(&disk.view(), &ram.view())
+}
+
+#[test]
 fn mixed_seal_preserves_the_split_on_failure_and_the_tail_on_success() -> Result<()> {
     // Cover a two-directory seal and the same data sealed one group at
     // a time. The latter must retain deletions that mask earlier rows.
@@ -194,14 +240,16 @@ fn retry_mixed_seal(batch: bool) -> Result<()> {
     let durable = anchor(end, &ids);
     let applied = |h: u32| Ok(Some(ids[h as usize]));
 
-    // Spill halfway through the second directory. The resident layers
-    // include both the rest of that directory and the rollback window.
-    let split = GROUP + GROUP / 2;
+    // Start a fresh batch at the first complete directory. The next
+    // spill must end inside the second directory, leaving both the end
+    // of that directory and the rollback window in memory.
+    let split = GROUP + 3 * GROUP / 4;
     let limit = ram
         .window()
         .layers()
         .iter()
-        .take(split as usize - 1)
+        .skip(GROUP as usize)
+        .take((split - GROUP) as usize - 1)
         .map(|l| l.memory())
         .sum();
     let mut mixed = Index::open(b.path(), Anchor::default(), limit, |_| Ok(None))?;
