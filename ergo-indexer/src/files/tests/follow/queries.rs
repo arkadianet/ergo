@@ -251,3 +251,106 @@ fn a_genesis_input_after_height_one_and_a_spend_of_box_zero() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn repeated_token_offsets_and_cursors_match_the_table_index_with_no_resident_layers() -> Result<()>
+{
+    use ergo_ser::token::Token;
+    let root = tempfile::tempdir()?;
+    let first = Transaction {
+        inputs: vec![input(token_id())],
+        data_inputs: vec![],
+        output_candidates: vec![candidate(TREE_A, vec![]), candidate(TREE_A, vec![])],
+    };
+    let t = box_id(&first, 1);
+    let token = |amount| Token {
+        token_id: t,
+        amount,
+    };
+    let mint = Transaction {
+        inputs: vec![input(t)],
+        data_inputs: vec![],
+        output_candidates: vec![
+            candidate(TREE_A, vec![token(1), token(2)]),
+            candidate(TREE_A, vec![token(3)]),
+            candidate(TREE_B, vec![token(4), token(5)]),
+            candidate(TREE_B, vec![token(6), token(7)]),
+        ],
+    };
+    let spend = Transaction {
+        inputs: vec![input(box_id(&mint, 2))],
+        data_inputs: vec![],
+        output_candidates: vec![candidate(TREE_B, vec![token(9)])],
+    };
+    let txs = vec![vec![first], vec![mint, spend]];
+    let store = fixtures::build(&root.path().join("ref.redb"), &txs, TemplateKey::Current);
+    let old = IndexerHandle::with_store(store, 2);
+    old.set_status(IndexerStatus::CaughtUp);
+    let mut chain = Branch::default();
+    let feed = Feed::new(2 << 20);
+    for tx in txs {
+        let block = make_block(
+            Tip {
+                anchor: chain.tip(),
+                ..Tip::default()
+            },
+            tx,
+            1,
+        );
+        let head = hash(&block.header);
+        chain.durable += 1;
+        chain.anchors.push((
+            Anchor {
+                height: chain.durable,
+                head,
+            },
+            t,
+        ));
+        chain.blocks.insert(head, block);
+        chain.offer(&feed, chain.durable);
+    }
+    let mut f = Follower::open(
+        &root.path().join("files"),
+        &chain,
+        vec![*token_id().as_bytes()],
+        200,
+        0,
+        feed,
+    )?;
+    assert!(f.step(&chain, 2)?.caught_up);
+    assert_eq!(chain.reads.load(Relaxed), 0);
+    let q = Queries::from_source(f.publication(), move || Ok(chain.clone()));
+    let new = q.request_view().unwrap();
+    let owner = BoxOwner::Token(t);
+    assert_eq!(old.token_total_boxes(&t).unwrap(), 8);
+    assert_eq!(new.token_total_boxes(&t).unwrap(), 8);
+    for offset in 0..=8 {
+        let page = Page { offset, limit: 3 };
+        assert_eq!(
+            new.token_boxes_paged(&t, page).unwrap(),
+            old.token_boxes_paged(&t, page).unwrap()
+        );
+    }
+    for dir in [SortDir::Asc, SortDir::Desc] {
+        for unspent in [false, true] {
+            for limit in [1, 2, 3, 8] {
+                let mut after = None;
+                for _ in 0..=5 {
+                    let a = old
+                        .boxes_after(owner, unspent, after, limit, dir, u32::MAX)
+                        .unwrap();
+                    let b = new
+                        .boxes_after(owner, unspent, after, limit, dir, u32::MAX)
+                        .unwrap();
+                    assert_eq!((a.next, a.rows), (b.next, b.rows));
+                    after = b.next;
+                    if after.is_none() {
+                        break;
+                    }
+                }
+                assert_eq!(after, None);
+            }
+        }
+    }
+    Ok(())
+}
