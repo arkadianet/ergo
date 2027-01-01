@@ -373,4 +373,5 @@ fn version_two_checks_witnesses_in_the_header_context() {
         .contains("transactions root"));
 }
 
+mod history;
 mod seal;

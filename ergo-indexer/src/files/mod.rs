@@ -3,6 +3,10 @@
 //! sealed prefix. A reader may retain the old prefix and its layers.
 mod apply;
 mod block;
+mod history;
+mod lists;
+mod live;
+mod lookup;
 mod merge;
 pub mod rows;
 mod seal;
@@ -13,6 +17,8 @@ use std::io::{self, Result};
 
 pub use apply::{output_record, project, Layer};
 pub use block::{inspect_transaction, Applied};
+pub use lists::{List, Numbers, Selection};
+pub use lookup::{Body, InputLocation, Lookup, OutputLocation, TransactionLocation};
 pub use seal::{Index, Merge, Merged, Prefix, View};
 pub use window::Window;
 
