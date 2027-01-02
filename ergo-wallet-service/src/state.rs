@@ -14,6 +14,9 @@
 //! file. After rehydration, the wallet is in Locked state regardless
 //! of how it shut down — operator must Unlock to populate the prover.
 
+/// Store readers produce owned rows. A materialized snapshot can lend them.
+pub type HydrationKeys<'a, I> = std::borrow::Cow<'a, [(I, [u8; 33])]>;
+
 pub trait HydrationSource {
     /// Iterate tracked pubkeys in `(derivation_path_index, pubkey)`
     /// ASC order — the BTreeMap order from `WALLET_TRACKED_PUBKEYS`.
@@ -26,6 +29,14 @@ pub trait HydrationSource {
     /// REST read time (so we don't bake the network prefix into
     /// persistent state).
     fn visible_pubkeys(&self) -> Result<Vec<(u32, [u8; 33])>, String>;
+
+    fn tracked_rows(&self) -> Result<HydrationKeys<'_, u64>, String> {
+        self.tracked_pubkeys().map(std::borrow::Cow::Owned)
+    }
+
+    fn visible_rows(&self) -> Result<HydrationKeys<'_, u32>, String> {
+        self.visible_pubkeys().map(std::borrow::Cow::Owned)
+    }
 
     /// The persisted change-address pubkey from
     /// `WALLET_CHANGE_ADDRESS` (one row, value = `[u8; 33]`).
@@ -246,7 +257,7 @@ impl WalletState {
         network: ergo_ser::address::NetworkPrefix,
     ) -> Result<(), ergo_wallet::error::WalletError> {
         let mut trees = BTreeSet::new();
-        let mut visible = Vec::new();
+        let mut visible = Vec::with_capacity(pubkeys.len());
         for pubkey in pubkeys.values() {
             let tree = ergo_ser::address::build_p2pk_tree_bytes(pubkey).map_err(|e| {
                 ergo_wallet::error::WalletError::InvalidPublicKey(format!("p2pk tree build: {e:?}"))
@@ -276,28 +287,35 @@ impl WalletState {
     ) -> Result<(), ergo_wallet::error::WalletError> {
         let mut pubkeys = BTreeMap::new();
         let mut trees = BTreeSet::new();
-        let mut visible = Vec::new();
         let read_error = |error| {
             ergo_wallet::error::WalletError::SecretFile(format!("wallet hydration: {error}"))
         };
-        for (path_idx, pubkey) in reader.tracked_pubkeys().map_err(read_error)? {
-            let tree = ergo_ser::address::build_p2pk_tree_bytes(&pubkey).map_err(|e| {
+        let tracked = reader.tracked_rows().map_err(read_error)?;
+        let mut rendered = std::collections::HashMap::with_capacity(tracked.len());
+        for (path_idx, pubkey) in tracked.iter() {
+            let tree = ergo_ser::address::build_p2pk_tree_bytes(pubkey).map_err(|e| {
                 ergo_wallet::error::WalletError::InvalidPublicKey(format!("p2pk hydration: {e:?}"))
             })?;
             // The tree builder accepts compressed bytes; address encoding
             // validates their SEC1 point even when this key is not visible.
-            ergo_wallet::address::pubkey_to_p2pk_address(&pubkey, network)?;
-            if pubkeys.insert(path_idx, pubkey).is_some() {
+            let address = ergo_wallet::address::pubkey_to_p2pk_address(pubkey, network)?;
+            rendered.insert(pubkey, address);
+            if pubkeys.insert(*path_idx, *pubkey).is_some() {
                 return Err(ergo_wallet::error::WalletError::SecretFile(
                     "duplicate tracked key index during hydration".into(),
                 ));
             }
             trees.insert(tree);
         }
-        for (_, pubkey) in reader.visible_pubkeys().map_err(read_error)? {
-            visible.push(ergo_wallet::address::pubkey_to_p2pk_address(
-                &pubkey, network,
-            )?);
+        // Visibility has its own persisted order. Move the already validated
+        // addresses into that order, still accepting duplicate or extra rows.
+        let rows = reader.visible_rows().map_err(read_error)?;
+        let mut visible = Vec::with_capacity(rows.len());
+        for (_, pubkey) in rows.iter() {
+            visible.push(match rendered.remove(pubkey) {
+                Some(address) => address,
+                None => ergo_wallet::address::pubkey_to_p2pk_address(pubkey, network)?,
+            });
         }
         let change = reader
             .change_address_pubkey()

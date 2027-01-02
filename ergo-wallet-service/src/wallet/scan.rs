@@ -22,9 +22,10 @@ use thiserror::Error;
 use crate::chain::{read_output_for_scans, CommittedTip};
 use crate::scan::registry::{Scan, ScanRegistry};
 use crate::wallet::error::WalletStoreError;
-use crate::wallet::store::{RedbWalletStore, WalletStore};
+use crate::wallet::store::{RedbWalletStore, WalletRead, WalletStore};
 use crate::wallet::tables::WALLET_SCAN_HEIGHT;
 pub use crate::wallet::types::OwnedBlockOutput;
+use crate::wallet::types::ScanMatchRecord;
 
 /// Matches a block's output boxes against registered scan rules during a
 /// rescan. The host supplies this matcher.
@@ -33,8 +34,86 @@ pub trait ScanRescanMatcher {
     /// block's transactions), the ids of registered scans whose rule matches
     /// it. MUST return exactly one result per input box, in the same order.
     fn match_boxes(&self, boxes: &[&[u8]]) -> Result<Vec<Vec<u16>>, String>;
+
+    /// Emit only hits. Keep custom batch matchers compatible and check
+    /// result counts before opening the writer. `None` disables tracking,
+    /// whereas an empty list must still mark spends.
+    fn match_block(
+        &self,
+        height: u32,
+        block: &RescanBlock,
+    ) -> Result<Option<Vec<ScanMatchRecord>>, String> {
+        let outputs = || block.txs.iter().flat_map(|tx| &tx.outputs);
+        let boxes: Vec<_> = outputs().map(|o| o.box_bytes.as_slice()).collect();
+        let matches = self.match_boxes(&boxes)?;
+        if matches.len() != boxes.len() {
+            return Err(format!(
+                "wrong result count: got {}, want {}",
+                matches.len(),
+                boxes.len()
+            ));
+        }
+        Ok(Some(
+            outputs()
+                .zip(matches)
+                .filter(|(_, ids)| !ids.is_empty())
+                .map(|(output, ids)| scan_record(height, output, ids))
+                .collect(),
+        ))
+    }
 }
 
+fn scan_record(height: u32, output: &OwnedBlockOutput, scan_ids: Vec<u16>) -> ScanMatchRecord {
+    ScanMatchRecord {
+        box_id: output.box_id,
+        scan_ids,
+        box_bytes: output.box_bytes.clone(),
+        inclusion_height: height,
+        creation_out_index: output.output_index,
+    }
+}
+
+/// One validation path for daemon snapshots, rescan and scan queries.
+/// Keep store errors distinct from invalid persisted rules for recovery.
+pub(crate) fn read_registry(read: &dyn WalletRead) -> Result<ScanRegistry, WalletStoreError> {
+    let snapshot = read.scan_registry()?;
+    let mut scans = Vec::with_capacity(snapshot.scans.len());
+    let mut ids = BTreeSet::new();
+    for stored in snapshot.scans {
+        let scan: Scan = serde_json::from_slice(&stored.json)
+            .map_err(|error| WalletStoreError::decode(format!("scan registry decode: {error}")))?;
+        scan.tracking_rule
+            .validate()
+            .map_err(|error| WalletStoreError::decode(format!("invalid tracking rule: {error}")))?;
+        if !ids.insert(scan.scan_id) {
+            return Err(WalletStoreError::decode(format!(
+                "duplicate embedded scan id {}",
+                scan.scan_id
+            )));
+        }
+        if scan.scan_id <= crate::scan::registry::PAYMENTS_SCAN_ID {
+            return Err(WalletStoreError::decode(format!(
+                "reserved or invalid scan id {}",
+                scan.scan_id
+            )));
+        }
+        if scan.scan_id != stored.id {
+            return Err(WalletStoreError::decode(format!(
+                "scan key {} does not match embedded scanId {}",
+                stored.id, scan.scan_id
+            )));
+        }
+        scans.push(scan);
+    }
+    Ok(ScanRegistry::from_persisted(
+        scans,
+        snapshot
+            .last_used_id
+            .unwrap_or(crate::scan::registry::PAYMENTS_SCAN_ID),
+    ))
+}
+
+/// Reusable registry snapshot for matching serialized block outputs.
 #[derive(Clone, Debug)]
 pub struct WalletScanMatcher {
     registry: ScanRegistry,
@@ -48,44 +127,15 @@ impl WalletScanMatcher {
     }
 
     pub fn from_store(store: &dyn WalletStore) -> Result<Self, WalletStoreError> {
-        let snapshot = store.read()?.scan_registry()?;
-        let mut scans = Vec::with_capacity(snapshot.scans.len());
-        let mut ids = BTreeSet::new();
-        for stored in snapshot.scans {
-            let scan: Scan = serde_json::from_slice(&stored.json).map_err(|error| {
-                WalletStoreError::decode(format!("scan registry decode: {error}"))
-            })?;
-            scan.tracking_rule.validate().map_err(|error| {
-                WalletStoreError::decode(format!("scan registry rule: {error}"))
-            })?;
-            if !ids.insert(scan.scan_id) {
-                return Err(WalletStoreError::decode(format!(
-                    "duplicate scan id {}",
-                    scan.scan_id
-                )));
-            }
-            if scan.scan_id <= crate::scan::registry::PAYMENTS_SCAN_ID {
-                return Err(WalletStoreError::decode(format!(
-                    "reserved or invalid scan id {}",
-                    scan.scan_id
-                )));
-            }
-            if scan.scan_id != stored.id {
-                return Err(WalletStoreError::decode(format!(
-                    "scan key {} does not match embedded id {}",
-                    stored.id, scan.scan_id
-                )));
-            }
-            scans.push(scan);
-        }
-        Ok(Self {
-            registry: ScanRegistry::from_persisted(
-                scans,
-                snapshot
-                    .last_used_id
-                    .unwrap_or(crate::scan::registry::PAYMENTS_SCAN_ID),
-            ),
-        })
+        Self::from_read(store.read()?.as_ref())
+    }
+
+    pub(crate) fn from_registry(registry: ScanRegistry) -> Self {
+        Self { registry }
+    }
+
+    pub(crate) fn from_read(read: &dyn WalletRead) -> Result<Self, WalletStoreError> {
+        read_registry(read).map(Self::from_registry)
     }
 
     pub fn registry(&self) -> &ScanRegistry {
@@ -103,6 +153,26 @@ impl ScanRescanMatcher for WalletScanMatcher {
                     .unwrap_or_default())
             })
             .collect()
+    }
+
+    fn match_block(
+        &self,
+        height: u32,
+        block: &RescanBlock,
+    ) -> Result<Option<Vec<ScanMatchRecord>>, String> {
+        if self.registry.is_empty() {
+            return Ok(None);
+        }
+        let mut records = Vec::new();
+        for output in block.txs.iter().flat_map(|tx| &tx.outputs) {
+            if let Some(b) = read_output_for_scans(&output.box_bytes)? {
+                let ids = self.registry.matching_scan_ids(&b);
+                if !ids.is_empty() {
+                    records.push(scan_record(height, output, ids));
+                }
+            }
+        }
+        Ok(Some(records))
     }
 }
 
@@ -199,6 +269,35 @@ impl_rescan_error_from!(
     redb::CommitError,
 );
 
+/// Wallet-relevant outputs, all inputs and any registered scan hits for
+/// one block. The chain-client path matches during decoding.
+pub struct ScannedBlock {
+    pub(crate) height: u32,
+    pub(crate) block: RescanBlock,
+    pub(crate) records: Option<Vec<ScanMatchRecord>>,
+}
+
+impl ScannedBlock {
+    fn from_snapshot(
+        height: u32,
+        block: Option<RescanBlock>,
+        matcher: Option<&dyn ScanRescanMatcher>,
+    ) -> Result<Self, RescanError> {
+        let block = block.ok_or(RescanReadError::Missing { height })?;
+        let records = match matcher {
+            Some(matcher) => matcher
+                .match_block(height, &block)
+                .map_err(|reason| RescanError::Matcher { height, reason })?,
+            None => None,
+        };
+        Ok(Self {
+            height,
+            block,
+            records,
+        })
+    }
+}
+
 /// Service that drives a rescan against a chain-state read interface.
 pub struct WalletScanService;
 
@@ -208,17 +307,30 @@ impl WalletScanService {
         requested: u32,
         _tip_height: u32,
     ) -> Result<(), RescanError> {
-        if requested > 0 && store.read()?.discovery_coverage()?.is_some() {
+        if requested == 0 {
+            return Ok(());
+        }
+        Self::validate_start_in(store.read()?.as_ref(), requested)
+    }
+
+    pub(crate) fn validate_start_in(
+        read: &dyn WalletRead,
+        requested: u32,
+    ) -> Result<(), RescanError> {
+        if requested == 0 {
+            return Ok(());
+        }
+        if read.discovery_coverage()?.is_some() {
             return Err(RescanError::Matcher {
                 height: requested,
                 reason: "UTXO-discovered wallets require a full historical rebuild (fromHeight=0)"
                     .into(),
             });
         }
-        if requested > 0 && store.read()?.scan_invalidated()? {
+        if read.scan_invalidated()? {
             return Err(RescanError::InvalidStart {
                 requested,
-                cursor: store.read()?.scan_cursor()?.map(|cursor| cursor.height),
+                cursor: read.scan_cursor()?.map(|cursor| cursor.height),
             });
         }
         Ok(())
@@ -308,16 +420,22 @@ impl WalletScanService {
                 height: start_height,
             }));
         }
-        Self::rescan_full_rebuild_dyn_store(
+        // The legacy accessor supplies only heights. A constant identity
+        // preserves its height-only tip check in the shared loop.
+        let tip = |height| CommittedTip::new(height, [0; 32]);
+        let matcher = scan_matcher.filter(|_| start_height == 0);
+        Self::replay(
             store,
-            tracked_p2pk_trees,
-            cached_pubkeys,
+            &tracked_p2pk_trees,
+            &cached_pubkeys,
             start_height,
-            tip_height,
-            &mut read_block,
-            &mut read_tip,
+            tip(tip_height),
+            |height| ScannedBlock::from_snapshot(height, read_block(height)?, matcher),
+            || read_tip().map(tip),
             &mut is_cancelled,
-            scan_matcher,
+            matcher.is_some(),
+            u32::MAX,
+            |_, _| Ok(()),
         )
     }
 
@@ -349,358 +467,137 @@ impl WalletScanService {
         }
         let start_height = start_height.min(initial_tip.height);
         Self::validate_rescan_start(store, start_height, initial_tip.height)?;
-        let invalidation_guard = InvalidateOnError::new(store);
-        let result = Self::rescan_bounded_dyn_store_inner(
+        let matcher = scan_matcher.filter(|_| start_height == 0);
+        Self::replay(
             store,
-            tracked_p2pk_trees,
-            cached_pubkeys,
+            &tracked_p2pk_trees,
+            &cached_pubkeys,
             start_height,
             initial_tip,
-            &mut read_block,
+            |height| ScannedBlock::from_snapshot(height, read_block(height)?, matcher),
             &mut read_tip,
             &mut is_cancelled,
-            scan_matcher,
+            matcher.is_some(),
             max_blocks_per_batch,
             &mut on_batch,
-        );
-        invalidation_guard.finish(result)
+        )
     }
 
+    /// Shared replay for a validated start and a positive batch size. Callers
+    /// can match an owned snapshot or supply hits from the initial box decode.
     #[allow(clippy::too_many_arguments)]
-    fn rescan_bounded_dyn_store_inner<F, T, C, P>(
+    pub(crate) fn replay(
         store: &dyn WalletStore,
-        tracked_p2pk_trees: BTreeSet<Vec<u8>>,
-        cached_pubkeys: BTreeMap<u64, [u8; 33]>,
+        tracked_p2pk_trees: &BTreeSet<Vec<u8>>,
+        cached_pubkeys: &BTreeMap<u64, [u8; 33]>,
         start_height: u32,
         initial_tip: CommittedTip,
-        read_block: &mut F,
-        read_tip: &mut T,
-        is_cancelled: &mut C,
-        scan_matcher: Option<&dyn ScanRescanMatcher>,
+        mut read_block: impl FnMut(u32) -> Result<ScannedBlock, RescanError>,
+        mut read_tip: impl FnMut() -> Result<CommittedTip, RescanReadError>,
+        mut is_cancelled: impl FnMut() -> bool,
+        scan_rebuild: bool,
         max_blocks_per_batch: u32,
-        on_batch: &mut P,
-    ) -> Result<u32, RescanError>
-    where
-        F: FnMut(u32) -> Result<Option<RescanBlock>, RescanReadError>,
-        T: FnMut() -> Result<CommittedTip, RescanReadError>,
-        C: FnMut() -> bool,
-        P: FnMut(u32, CommittedTip) -> Result<(), RescanError>,
-    {
-        if is_cancelled() {
-            return Err(RescanError::Cancelled {
-                height: start_height,
-            });
-        }
-        let mut write = WalletStore::begin_write(store)?;
-        if is_cancelled() {
-            return Err(RescanError::Cancelled {
-                height: start_height,
-            });
-        }
-        write.prepare_rescan(start_height, scan_matcher.is_some() && start_height == 0)?;
-        write.commit()?;
-
-        let scan_rebuild = scan_matcher.is_some() && start_height == 0;
-        let mut current_height = start_height.saturating_sub(1);
-        let mut target_tip = initial_tip;
-        let mut processed = 0u32;
-        loop {
-            if current_height < target_tip.height {
-                let first_height = current_height.saturating_add(1);
-                let available = target_tip
-                    .height
-                    .saturating_sub(first_height)
-                    .saturating_add(1);
-                let batch_count = available.min(max_blocks_per_batch);
-                let batch_end = first_height.saturating_add(batch_count.saturating_sub(1));
-                for height in first_height..=batch_end {
-                    if is_cancelled() {
-                        return Err(RescanError::Cancelled { height });
-                    }
-                    let block = read_block(height)?
-                        .ok_or(RescanError::Read(RescanReadError::Missing { height }))?;
-                    let scan_records = if scan_rebuild {
-                        let matcher = scan_matcher.expect("scan rebuild requires a matcher");
-                        let mut box_refs: Vec<&[u8]> = Vec::new();
-                        let mut box_meta = Vec::new();
-                        for tx in &block.txs {
-                            for output in &tx.outputs {
-                                box_refs.push(&output.box_bytes);
-                                box_meta.push((output.box_id, output.output_index));
-                            }
-                        }
-                        let matches = matcher
-                            .match_boxes(&box_refs)
-                            .map_err(|reason| RescanError::Matcher { height, reason })?;
-                        if matches.len() != box_refs.len() {
-                            return Err(RescanError::Matcher {
-                                height,
-                                reason: format!(
-                                    "wrong result count: got {}, want {}",
-                                    matches.len(),
-                                    box_refs.len()
-                                ),
-                            });
-                        }
-                        Some(
-                            box_meta
-                                .into_iter()
-                                .zip(matches)
-                                .zip(box_refs)
-                                .filter(|((_, scan_ids), _)| !scan_ids.is_empty())
-                                .map(|(((box_id, out_idx), scan_ids), bytes)| {
-                                    crate::wallet::types::ScanMatchRecord {
-                                        box_id,
-                                        scan_ids,
-                                        box_bytes: bytes.to_vec(),
-                                        inclusion_height: height,
-                                        creation_out_index: out_idx,
-                                    }
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                    } else {
-                        None
-                    };
-                    let mut write = WalletStore::begin_write(store)?;
-                    if is_cancelled() {
-                        return Err(RescanError::Cancelled { height });
-                    }
-                    write.apply_rescan_block(
-                        height,
-                        &tracked_p2pk_trees,
-                        &cached_pubkeys,
-                        &block,
-                        scan_records.as_deref(),
-                    )?;
-                    write.commit()?;
-                    processed = processed.saturating_add(1);
-                }
-                current_height = batch_end;
-                on_batch(batch_end, target_tip.clone())?;
-            }
-
+        mut on_batch: impl FnMut(u32, CommittedTip) -> Result<(), RescanError>,
+    ) -> Result<u32, RescanError> {
+        debug_assert!(max_blocks_per_batch > 0);
+        let invalidation_guard = InvalidateOnError::new(store);
+        let result = (|| {
             if is_cancelled() {
                 return Err(RescanError::Cancelled {
-                    height: current_height,
-                });
-            }
-            let observed_tip = read_tip()?;
-            if observed_tip.height < target_tip.height {
-                return Err(RescanError::Cancelled {
-                    height: current_height,
-                });
-            }
-            if observed_tip.height == target_tip.height
-                && observed_tip.header_id != target_tip.header_id
-            {
-                return Err(RescanError::TipChanged {
-                    expected: target_tip,
-                    actual: observed_tip,
-                });
-            }
-            if observed_tip.height > target_tip.height {
-                target_tip = observed_tip;
-                continue;
-            }
-            if current_height < observed_tip.height {
-                target_tip = observed_tip;
-                continue;
-            }
-            if is_cancelled() {
-                return Err(RescanError::Cancelled {
-                    height: current_height,
+                    height: start_height,
                 });
             }
             let mut write = WalletStore::begin_write(store)?;
             if is_cancelled() {
                 return Err(RescanError::Cancelled {
-                    height: current_height,
+                    height: start_height,
                 });
             }
-            write.finish_rescan(start_height)?;
+            write.prepare_rescan(start_height, scan_rebuild)?;
             write.commit()?;
-            return Ok(processed);
-        }
-    }
 
-    #[allow(clippy::too_many_arguments)]
-    fn rescan_full_rebuild_dyn_store<F, T, C>(
-        store: &dyn WalletStore,
-        tracked_p2pk_trees: BTreeSet<Vec<u8>>,
-        cached_pubkeys: BTreeMap<u64, [u8; 33]>,
-        start_height: u32,
-        tip_height: u32,
-        read_block: &mut F,
-        read_tip: &mut T,
-        is_cancelled: &mut C,
-        scan_matcher: Option<&dyn ScanRescanMatcher>,
-    ) -> Result<u32, RescanError>
-    where
-        F: FnMut(u32) -> Result<Option<RescanBlock>, RescanReadError>,
-        T: FnMut() -> Result<u32, RescanReadError>,
-        C: FnMut() -> bool,
-    {
-        let invalidation_guard = InvalidateOnError::new(store);
-        let result = Self::rescan_full_rebuild_dyn_store_inner(
-            store,
-            tracked_p2pk_trees,
-            cached_pubkeys,
-            start_height,
-            tip_height,
-            read_block,
-            read_tip,
-            is_cancelled,
-            scan_matcher,
-        );
-        invalidation_guard.finish(result)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn rescan_full_rebuild_dyn_store_inner<F, T, C>(
-        store: &dyn WalletStore,
-        tracked_p2pk_trees: BTreeSet<Vec<u8>>,
-        cached_pubkeys: BTreeMap<u64, [u8; 33]>,
-        start_height: u32,
-        tip_height: u32,
-        read_block: &mut F,
-        read_tip: &mut T,
-        is_cancelled: &mut C,
-        scan_matcher: Option<&dyn ScanRescanMatcher>,
-    ) -> Result<u32, RescanError>
-    where
-        F: FnMut(u32) -> Result<Option<RescanBlock>, RescanReadError>,
-        T: FnMut() -> Result<u32, RescanReadError>,
-        C: FnMut() -> bool,
-    {
-        // Registered-scan rebuild only on a full rebuild (scans have no
-        // range-rewind path). `None` matcher = a node with no scans.
-        let scan_rebuild = scan_matcher.is_some() && start_height == 0;
-
-        if is_cancelled() {
-            return Err(RescanError::Cancelled {
-                height: start_height,
-            });
-        }
-        let mut write = WalletStore::begin_write(store)?;
-        if is_cancelled() {
-            return Err(RescanError::Cancelled {
-                height: start_height,
-            });
-        }
-        write.prepare_rescan(start_height, scan_rebuild)?;
-        write.commit()?;
-
-        // STEP 2: replay block-by-block with maturity promotion per block.
-        // Catch-up loop: after the main replay, re-read tip and replay any
-        // blocks that arrived during the rebuild.
-        let mut processed = 0u32;
-        let mut current_target = tip_height;
-        let mut current_start = start_height.max(1);
-
-        loop {
-            for h in current_start..=current_target {
-                // Per-block cancellation check.
-                if is_cancelled() {
-                    return Err(RescanError::Cancelled { height: h });
-                }
-                let block = match read_block(h)? {
-                    Some(b) => b,
-                    None => {
-                        return Err(RescanError::Read(RescanReadError::Missing { height: h }));
-                    }
-                };
-                let scan_records: Option<Vec<crate::wallet::types::ScanMatchRecord>> =
-                    if let Some(matcher) = scan_matcher.filter(|_| scan_rebuild) {
-                        let mut box_refs: Vec<&[u8]> = Vec::new();
-                        let mut box_meta: Vec<([u8; 32], u16)> = Vec::new();
-                        for tx in &block.txs {
-                            for o in &tx.outputs {
-                                box_refs.push(&o.box_bytes);
-                                box_meta.push((o.box_id, o.output_index));
+            let mut current_height = start_height.saturating_sub(1);
+            let mut target_tip = initial_tip;
+            let mut processed = 0u32;
+            loop {
+                if current_height < target_tip.height {
+                    let first_height = current_height.saturating_add(1);
+                    let available = target_tip
+                        .height
+                        .saturating_sub(first_height)
+                        .saturating_add(1);
+                    let batch_count = available.min(max_blocks_per_batch);
+                    let batch_end = first_height.saturating_add(batch_count.saturating_sub(1));
+                    for height in first_height..=batch_end {
+                        if is_cancelled() {
+                            return Err(RescanError::Cancelled { height });
+                        }
+                        let scanned = read_block(height)?;
+                        if scanned.height != height {
+                            return Err(RescanReadError::Corrupt {
+                                height,
+                                reason: "rescan block page is not contiguous".into(),
                             }
+                            .into());
                         }
-                        let matches = matcher
-                            .match_boxes(&box_refs)
-                            .map_err(|reason| RescanError::Matcher { height: h, reason })?;
-                        if matches.len() != box_refs.len() {
-                            return Err(RescanError::Matcher {
-                                height: h,
-                                reason: format!(
-                                    "wrong result count: got {}, want {}",
-                                    matches.len(),
-                                    box_refs.len()
-                                ),
-                            });
+                        let mut write = WalletStore::begin_write(store)?;
+                        if is_cancelled() {
+                            return Err(RescanError::Cancelled { height });
                         }
-                        Some(
-                            box_meta
-                                .into_iter()
-                                .zip(matches)
-                                .zip(box_refs)
-                                .filter(|((_, scan_ids), _)| !scan_ids.is_empty())
-                                .map(|(((box_id, out_idx), scan_ids), bytes)| {
-                                    crate::wallet::types::ScanMatchRecord {
-                                        box_id,
-                                        scan_ids,
-                                        box_bytes: bytes.to_vec(),
-                                        inclusion_height: h,
-                                        creation_out_index: out_idx,
-                                    }
-                                })
-                                .collect(),
-                        )
-                    } else {
-                        None
-                    };
+                        write.apply_rescan_block(
+                            height,
+                            tracked_p2pk_trees,
+                            cached_pubkeys,
+                            &scanned.block,
+                            scanned.records.as_deref(),
+                        )?;
+                        write.commit()?;
+                        processed = processed.saturating_add(1);
+                    }
+                    current_height = batch_end;
+                    on_batch(batch_end, target_tip.clone())?;
+                }
+
+                if is_cancelled() {
+                    return Err(RescanError::Cancelled {
+                        height: current_height,
+                    });
+                }
+                let observed_tip = read_tip()?;
+                if observed_tip.height < target_tip.height {
+                    return Err(RescanError::Cancelled {
+                        height: current_height,
+                    });
+                }
+                if observed_tip.height == target_tip.height
+                    && observed_tip.header_id != target_tip.header_id
+                {
+                    return Err(RescanError::TipChanged {
+                        expected: target_tip,
+                        actual: observed_tip,
+                    });
+                }
+                if current_height < observed_tip.height {
+                    target_tip = observed_tip;
+                    continue;
+                }
+                if is_cancelled() {
+                    return Err(RescanError::Cancelled {
+                        height: current_height,
+                    });
+                }
                 let mut write = WalletStore::begin_write(store)?;
                 if is_cancelled() {
-                    return Err(RescanError::Cancelled { height: h });
+                    return Err(RescanError::Cancelled {
+                        height: current_height,
+                    });
                 }
-                write.apply_rescan_block(
-                    h,
-                    &tracked_p2pk_trees,
-                    &cached_pubkeys,
-                    &block,
-                    scan_records.as_deref(),
-                )?;
+                write.finish_rescan(start_height)?;
                 write.commit()?;
-                processed += 1;
+                return Ok(processed);
             }
-
-            // Cancellation check at catch-up boundary.
-            if is_cancelled() {
-                return Err(RescanError::Cancelled {
-                    height: current_target,
-                });
-            }
-            let new_target = read_tip()?;
-            if new_target < current_target {
-                return Err(RescanError::Cancelled {
-                    height: current_target,
-                });
-            }
-            if new_target > current_target {
-                current_start = current_target + 1;
-                current_target = new_target;
-                continue;
-            }
-
-            if is_cancelled() {
-                return Err(RescanError::Cancelled {
-                    height: current_target,
-                });
-            }
-            let mut write = WalletStore::begin_write(store)?;
-            if is_cancelled() {
-                return Err(RescanError::Cancelled {
-                    height: current_target,
-                });
-            }
-            write.finish_rescan(start_height)?;
-            write.commit()?;
-            return Ok(processed);
-        }
+        })();
+        invalidation_guard.finish(result)
     }
 
     /// Read the current scan height from `WALLET_SCAN_HEIGHT`.
@@ -779,14 +676,8 @@ pub struct RescanBlock {
     pub txs: Vec<RescanTx>,
 }
 
-/// Transaction snapshot inside a `RescanBlock`. Uses owned byte vecs
-/// for the ErgoTree bytes so the lifetime is self-contained.
-#[derive(Clone)]
-pub struct RescanTx {
-    pub tx_id: [u8; 32],
-    pub inputs: Vec<[u8; 32]>,
-    pub outputs: Vec<OwnedBlockOutput>,
-}
+/// Live apply and replay own exactly the same transaction data.
+pub use crate::wallet::types::OwnedBlockTxData as RescanTx;
 
 #[cfg(test)]
 mod tests {

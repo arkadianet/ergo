@@ -27,11 +27,13 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use ergo_ser::ergo_box::ErgoBox;
 use serde::{Deserialize, Serialize};
 
-use super::predicate::ScanningPredicate;
+use super::predicate::{CompiledPredicate, ScanRegister, ScanningPredicate};
+use ergo_ser::sigma_value::{CollValue, SigmaValue};
 use ergo_wallet::error::WalletError;
 
 /// Reserved scan id for the mining scan (Scala `Constants.MiningScanId`).
@@ -118,6 +120,69 @@ pub struct Scan {
     pub remove_offchain: bool,
 }
 
+/// Only top-level equalities and asset tests can be satisfied by an
+/// index lookup alone. A tree named inside an OR is not a necessary condition.
+#[derive(Clone, Debug, Default)]
+struct MatchRules {
+    by_tree: BTreeMap<Vec<u8>, Vec<u16>>,
+    by_asset: BTreeMap<[u8; 32], Vec<u16>>,
+    other: Vec<(u16, CompiledPredicate)>,
+}
+
+impl MatchRules {
+    fn compile(scans: &BTreeMap<u16, Scan>) -> Self {
+        let mut rules = Self::default();
+        for (&id, scan) in scans {
+            match CompiledPredicate::new(&scan.tracking_rule) {
+                CompiledPredicate::Equals(
+                    ScanRegister::R1,
+                    SigmaValue::Coll(CollValue::Bytes(tree)),
+                ) => {
+                    rules.by_tree.entry(tree).or_default().push(id);
+                }
+                CompiledPredicate::ContainsAsset(asset) => {
+                    rules.by_asset.entry(asset).or_default().push(id);
+                }
+                rule => rules.other.push((id, rule)),
+            }
+        }
+        rules
+    }
+
+    fn matching_ids(&self, b: &ErgoBox) -> Vec<u16> {
+        let mut ids = self
+            .by_tree
+            .get(b.candidate.ergo_tree_bytes())
+            .cloned()
+            .unwrap_or_default();
+        if !self.by_asset.is_empty() {
+            for (i, token) in b.candidate.tokens.iter().enumerate() {
+                if let Some(matches) = self.by_asset.get(token.token_id.as_bytes()) {
+                    // Repeated token entries must not multiply a large list
+                    // of matching scans before the final sort.
+                    if b.candidate.tokens[..i]
+                        .iter()
+                        .any(|prev| prev.token_id == token.token_id)
+                    {
+                        continue;
+                    }
+                    ids.extend_from_slice(matches);
+                }
+            }
+        }
+        ids.extend(
+            self.other
+                .iter()
+                .filter_map(|(id, rule)| rule.matches(b).then_some(*id)),
+        );
+        // Each scan belongs to just one index, but their ids interleave.
+        if ids.len() > 1 {
+            ids.sort_unstable();
+        }
+        ids
+    }
+}
+
 /// The registered scans plus the monotonic `lastUsedScanId` counter.
 ///
 /// Pure in-memory state; persistence (redb) is layered on top in `ergo-node`,
@@ -127,6 +192,8 @@ pub struct Scan {
 #[derive(Debug, Clone)]
 pub struct ScanRegistry {
     scans: BTreeMap<u16, Scan>,
+    // Registry reads for listing/administration never pay for an index.
+    rules: OnceLock<MatchRules>,
     last_used_scan_id: u16,
 }
 
@@ -141,6 +208,7 @@ impl ScanRegistry {
     pub fn new() -> Self {
         Self {
             scans: BTreeMap::new(),
+            rules: OnceLock::new(),
             last_used_scan_id: PAYMENTS_SCAN_ID,
         }
     }
@@ -159,6 +227,7 @@ impl ScanRegistry {
                 .max(PAYMENTS_SCAN_ID)
                 .max(highest_existing),
             scans,
+            rules: OnceLock::new(),
         }
     }
 
@@ -182,6 +251,7 @@ impl ScanRegistry {
         self.last_used_scan_id = scan_id;
         let scan = request.into_scan(scan_id);
         self.scans.insert(scan_id, scan.clone());
+        self.rules.take();
         Ok(scan)
     }
 
@@ -190,7 +260,10 @@ impl ScanRegistry {
     /// the id is never reused.
     pub fn deregister(&mut self, scan_id: u16) -> Result<(), WalletError> {
         match self.scans.remove(&scan_id) {
-            Some(_) => Ok(()),
+            Some(_) => {
+                self.rules.take();
+                Ok(())
+            }
             None => Err(WalletError::ScanNotFound(scan_id)),
         }
     }
@@ -209,11 +282,9 @@ impl ScanRegistry {
     /// ascending by id. The block-apply matcher calls this on each new output
     /// box to record which scans track it.
     pub fn matching_scan_ids(&self, b: &ErgoBox) -> Vec<u16> {
-        self.scans
-            .values()
-            .filter(|s| s.tracking_rule.matches(b))
-            .map(|s| s.scan_id)
-            .collect()
+        self.rules
+            .get_or_init(|| MatchRules::compile(&self.scans))
+            .matching_ids(b)
     }
 
     /// Number of registered scans.
@@ -306,6 +377,51 @@ mod tests {
             reg.matching_scan_ids(&box_with_token(0x99)).is_empty(),
             "a box matching no scan returns nothing"
         );
+    }
+
+    #[test]
+    fn indexed_rules_interleave_with_compound_rules_and_refresh_on_mutation() {
+        let mut b = box_with_token(0x11);
+        b.candidate.tokens.push(b.candidate.tokens[0].clone());
+        let tree = b.candidate.ergo_tree_bytes();
+        let mut value = vec![0x0e, tree.len() as u8]; // Coll[Byte]
+        value.extend_from_slice(tree);
+        let equals = ScanningPredicate::Equals {
+            register: ScanRegister::R1,
+            value,
+        };
+        let either = ScanningPredicate::Or {
+            args: vec![
+                ScanningPredicate::Equals {
+                    register: ScanRegister::R1,
+                    value: vec![0x0e, 1, 0],
+                },
+                req("asset").tracking_rule,
+            ],
+        };
+        let mut registry = ScanRegistry::new();
+        assert!(registry.matching_scan_ids(&b).is_empty());
+        for rule in [req("a").tracking_rule, equals.clone(), either, equals] {
+            registry
+                .register(ScanRequest {
+                    tracking_rule: rule,
+                    ..req("test")
+                })
+                .unwrap();
+        }
+        assert_eq!(registry.matching_scan_ids(&b), [11, 12, 13, 14]);
+        registry.deregister(12).unwrap();
+        assert_eq!(registry.matching_scan_ids(&b), [11, 13, 14]);
+        let restored = ScanRegistry::from_persisted(registry.list(), 14);
+        for b in [b, box_with_token(0x77)] {
+            let expected: Vec<_> = restored
+                .list()
+                .iter()
+                .filter(|scan| scan.tracking_rule.matches(&b))
+                .map(|scan| scan.scan_id)
+                .collect();
+            assert_eq!(restored.matching_scan_ids(&b), expected);
+        }
     }
 
     // ----- allocation (Scala parity) -----

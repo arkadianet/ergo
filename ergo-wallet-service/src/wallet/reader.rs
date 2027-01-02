@@ -72,11 +72,10 @@ pub(crate) fn committed_tip_in(
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let bytes = match table.get("chain_state")? {
-        Some(value) => value.value().to_vec(),
-        None => return Ok(None),
-    };
-    decode_committed_tip(&bytes).map(Some)
+    table
+        .get("chain_state")?
+        .map(|row| decode_committed_tip(row.value()))
+        .transpose()
 }
 
 pub(crate) fn decode_committed_tip(bytes: &[u8]) -> Result<(u32, [u8; 32]), WalletStoreError> {
@@ -101,6 +100,16 @@ pub(crate) fn decode_committed_tip(bytes: &[u8]) -> Result<(u32, [u8; 32]), Wall
     id.copy_from_slice(&bytes[full_id_start..height_start]);
     let height = u32::from_be_bytes(bytes[height_start..height_start + 4].try_into().unwrap());
     Ok((height, id))
+}
+
+#[allow(clippy::result_large_err)]
+fn decode_box(bytes: &[u8]) -> Result<WalletBox, redb::Error> {
+    bincode::deserialize(bytes).map_err(|e| {
+        redb::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("WalletBox deserialize: {e}"),
+        ))
+    })
 }
 
 impl<'tx> WalletReader<'tx> {
@@ -175,27 +184,34 @@ impl<'tx> WalletReader<'tx> {
         Ok(Some(header_id))
     }
 
-    /// All wallet boxes (any status). Returns an owned `Vec<WalletBox>`
-    /// because deserialization needs to happen inside the txn.
-    #[allow(clippy::result_large_err)] // redb::Error shape is fixed upstream
-    pub fn all_boxes(&self) -> Result<Vec<WalletBox>, redb::Error> {
+    // Decode one row at a time. Balance and filtered reads must not retain
+    // the spent history, even temporarily. Still validate every row.
+    #[allow(clippy::result_large_err)]
+    fn fold_boxes<T>(
+        &self,
+        init: impl FnOnce(usize) -> T,
+        mut visit: impl FnMut(&mut T, WalletBox) -> Result<(), redb::Error>,
+    ) -> Result<T, redb::Error> {
         let tbl = match self.txn.open_table(WALLET_BOXES) {
             Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(init(0)),
             Err(e) => return Err(e.into()),
         };
-        let mut boxes = Vec::with_capacity(tbl.len()? as usize);
+        let mut result = init(tbl.len()? as usize);
         for entry in tbl.iter()? {
-            let (_, v) = entry?;
-            let wb: WalletBox = bincode::deserialize(v.value().as_slice()).map_err(|e| {
-                redb::Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("WalletBox deserialize: {e}"),
-                ))
-            })?;
-            boxes.push(wb);
+            let (_, value) = entry?;
+            visit(&mut result, decode_box(&value.value())?)?;
         }
-        Ok(boxes)
+        Ok(result)
+    }
+
+    /// All wallet boxes (any status).
+    #[allow(clippy::result_large_err)]
+    pub fn all_boxes(&self) -> Result<Vec<WalletBox>, redb::Error> {
+        self.fold_boxes(Vec::with_capacity, |boxes, wb| {
+            boxes.push(wb);
+            Ok(())
+        })
     }
 
     /// One wallet box by id, O(1) (direct `WALLET_BOXES.get`). `None` if the id
@@ -211,23 +227,21 @@ impl<'tx> WalletReader<'tx> {
         let Some(g) = tbl.get(box_id)? else {
             return Ok(None);
         };
-        let wb: WalletBox = bincode::deserialize(g.value().as_slice()).map_err(|e| {
-            redb::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("WalletBox deserialize: {e}"),
-            ))
-        })?;
-        Ok(Some(wb))
+        decode_box(&g.value()).map(Some)
     }
 
     /// Filtered: only `Confirmed`-status boxes.
     #[allow(clippy::result_large_err)] // redb::Error shape is fixed upstream
     pub fn unspent_boxes(&self) -> Result<Vec<WalletBox>, redb::Error> {
-        Ok(self
-            .all_boxes()?
-            .into_iter()
-            .filter(|b| matches!(b.status, BoxStatus::Confirmed))
-            .collect())
+        self.fold_boxes(
+            |_| Vec::new(),
+            |boxes, wb| {
+                if matches!(wb.status, BoxStatus::Confirmed) {
+                    boxes.push(wb);
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Wallet boxes surfaced through a reserved scan id, with their serialized
@@ -245,97 +259,125 @@ impl<'tx> WalletReader<'tx> {
         mining: bool,
         spent: bool,
     ) -> Result<Vec<ReservedScanBox>, redb::Error> {
-        let boxes: Vec<WalletBox> = self
-            .all_boxes()?
-            .into_iter()
-            .filter(|b| {
-                let provenance_ok = if mining {
-                    matches!(b.provenance, BoxProvenance::MinerReward)
-                } else {
-                    matches!(b.provenance, BoxProvenance::Owned)
-                };
-                let status_ok = if spent {
-                    matches!(b.status, BoxStatus::Spent { .. })
-                } else {
-                    matches!(b.status, BoxStatus::Confirmed | BoxStatus::Immature { .. })
-                };
-                provenance_ok && status_ok
-            })
-            .collect();
+        let wanted = if mining {
+            BoxProvenance::MinerReward
+        } else {
+            BoxProvenance::Owned
+        };
+        self.boxes_with_bytes(|wb| {
+            wb.provenance == wanted && matches!(wb.status, BoxStatus::Spent { .. }) == spent
+        })
+    }
+
+    /// Filter before reading a box's companion bytes. In particular, the
+    /// wallet view can combine both reserved scans in one traversal.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn boxes_with_bytes(
+        &self,
+        include: impl Fn(&WalletBox) -> bool,
+    ) -> Result<Vec<ReservedScanBox>, redb::Error> {
         let bytes_tbl = match self.txn.open_table(WALLET_BOX_BYTES) {
             Ok(t) => Some(t),
             Err(redb::TableError::TableDoesNotExist(_)) => None,
             Err(e) => return Err(e.into()),
         };
-        let mut out = Vec::with_capacity(boxes.len());
-        for wb in boxes {
-            let box_bytes = match &bytes_tbl {
-                Some(t) => t.get(wb.box_id)?.map(|g| g.value()).unwrap_or_default(),
-                None => Vec::new(),
-            };
-            out.push(ReservedScanBox {
-                wallet_box: wb,
-                box_bytes,
-            });
-        }
-        Ok(out)
+        self.fold_boxes(
+            |_| Vec::new(),
+            |out, wb| {
+                if !include(&wb) {
+                    return Ok(());
+                }
+                let box_bytes = match &bytes_tbl {
+                    Some(t) => t.get(wb.box_id)?.map(|g| g.value()).unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                out.push(ReservedScanBox {
+                    wallet_box: wb,
+                    box_bytes,
+                });
+                Ok(())
+            },
+        )
     }
 
     /// Aggregate balance across all `Confirmed` and `Immature` boxes.
     #[allow(clippy::result_large_err)] // redb::Error shape is fixed upstream
     pub fn balance(&self) -> Result<Balance, redb::Error> {
-        let mut bal = Balance::default();
-        for wb in self.all_boxes()? {
-            match wb.status {
-                BoxStatus::Confirmed => {
-                    bal.confirmed_nano_ergs = bal.confirmed_nano_ergs.saturating_add(wb.value);
-                    for (id, amt) in &wb.assets {
-                        let entry = bal.tokens.entry(*id).or_insert(0);
-                        *entry = entry.saturating_add(*amt);
+        self.fold_boxes(
+            |_| Balance::default(),
+            |bal, wb| {
+                match wb.status {
+                    BoxStatus::Confirmed => {
+                        bal.confirmed_nano_ergs = bal.confirmed_nano_ergs.saturating_add(wb.value);
+                        for (id, amt) in &wb.assets {
+                            let entry = bal.tokens.entry(*id).or_insert(0);
+                            *entry = entry.saturating_add(*amt);
+                        }
                     }
+                    BoxStatus::Immature { .. } => {
+                        bal.immature_nano_ergs = bal.immature_nano_ergs.saturating_add(wb.value);
+                    }
+                    BoxStatus::Spent { .. } => {} // Excluded from balance.
                 }
-                BoxStatus::Immature { .. } => {
-                    bal.immature_nano_ergs = bal.immature_nano_ergs.saturating_add(wb.value);
-                }
-                BoxStatus::Spent { .. } => {} // Excluded from balance.
-            }
+                Ok(())
+            },
+        )
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn fold_transactions<T>(
+        &self,
+        init: impl FnOnce(usize) -> T,
+        mut visit: impl FnMut(&mut T, WalletTransaction),
+    ) -> Result<T, redb::Error> {
+        let tbl = match self.txn.open_table(WALLET_TXS) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(init(0)),
+            Err(e) => return Err(e.into()),
+        };
+        let mut result = init(tbl.len()? as usize);
+        for entry in tbl.iter()? {
+            let (_, v) = entry?;
+            let wt = bincode::deserialize(&v.value()).map_err(|e| {
+                redb::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("WalletTransaction deserialize: {e}"),
+                ))
+            })?;
+            visit(&mut result, wt);
         }
-        Ok(bal)
+        Ok(result)
     }
 
     /// Wallet transactions, ordered by `(block_height, tx_id)`.
-    #[allow(clippy::result_large_err)] // redb::Error shape is fixed upstream
+    #[allow(clippy::result_large_err)]
     pub fn all_transactions(&self) -> Result<Vec<WalletTransaction>, redb::Error> {
-        let tbl = match self.txn.open_table(WALLET_TXS) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-        };
-        let mut txs = Vec::with_capacity(tbl.len()? as usize);
-        for entry in tbl.iter()? {
-            let (_, v) = entry?;
-            let wt: WalletTransaction =
-                bincode::deserialize(v.value().as_slice()).map_err(|e| {
-                    redb::Error::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("WalletTransaction deserialize: {e}"),
-                    ))
-                })?;
-            txs.push(wt);
-        }
-        Ok(txs)
+        self.fold_transactions(Vec::with_capacity, Vec::push)
     }
 
     /// One transaction by id. None if not found.
-    #[allow(clippy::result_large_err)] // redb::Error shape is fixed upstream
+    #[allow(clippy::result_large_err)]
     pub fn transaction_by_id(
         &self,
         tx_id: &[u8; 32],
     ) -> Result<Option<WalletTransaction>, redb::Error> {
-        Ok(self
-            .all_transactions()?
-            .into_iter()
-            .find(|t| &t.tx_id == tx_id))
+        self.fold_transactions(
+            |_| None,
+            |found, tx| {
+                if found.is_none() && &tx.tx_id == tx_id {
+                    *found = Some(tx);
+                }
+            },
+        )
+    }
+
+    /// Recovery must still fail on malformed rows, including rows after
+    /// the first wallet fact. Check both tables without retaining history.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn has_wallet_history(&self) -> Result<bool, redb::Error> {
+        let boxes = self.fold_boxes(|len| len > 0, |_, _| Ok(()))?;
+        let transactions = self.fold_transactions(|len| len > 0, |_, _| {})?;
+        Ok(boxes || transactions)
     }
 
     /// Iterate `(derivation_path_index, pubkey, derivation_path_components)`
@@ -350,29 +392,14 @@ impl<'tx> WalletReader<'tx> {
     pub fn tracked_pubkeys_with_paths(
         &self,
     ) -> Result<Vec<(u64, [u8; 33], Vec<u32>)>, redb::Error> {
-        let tbl = match self
-            .txn
-            .open_table(crate::wallet::tables::WALLET_TRACKED_PUBKEYS)
-        {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-        };
-        let mut out = Vec::new();
-        for entry in tbl.iter()? {
-            let (k, v) = entry?;
-            let key_bytes: [u8; 41] = k.value();
-            let (path_idx, pubkey) = crate::wallet::tables::parse_tracked_pubkey_key(&key_bytes);
-            let meta: crate::wallet::types::TrackedPubkeyMeta =
-                bincode::deserialize(v.value().as_slice()).map_err(|e| {
-                    redb::Error::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("TrackedPubkeyMeta deserialize: {e}"),
-                    ))
-                })?;
-            out.push((path_idx, pubkey, meta.derivation_path));
-        }
-        Ok(out)
+        self.map_tracked(|index, pk, meta| (index, pk, meta.derivation_path))
+    }
+
+    /// Validate metadata like an unlock read, discarding each path and label
+    /// as soon as the row has been checked.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn validated_tracked_pubkeys(&self) -> Result<Vec<(u64, [u8; 33])>, redb::Error> {
+        self.map_tracked(|index, pk, _| (index, pk))
     }
 
     /// Every tracked pubkey with its full metadata (label, added-at height,
@@ -384,6 +411,20 @@ impl<'tx> WalletReader<'tx> {
     /// `SecretRegistry::from_master_key` also calls).
     #[allow(clippy::result_large_err)] // redb::Error shape is fixed upstream
     pub fn tracked_addresses_with_meta(&self) -> Result<Vec<TrackedAddressMeta>, redb::Error> {
+        self.map_tracked(|path_idx, pubkey, meta| TrackedAddressMeta {
+            path_idx,
+            pubkey,
+            derivation_path: meta.derivation_path,
+            label: meta.derivation_path_label,
+            added_at_height: meta.added_at_height,
+        })
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn map_tracked<T>(
+        &self,
+        map: impl Fn(u64, [u8; 33], crate::wallet::types::TrackedPubkeyMeta) -> T,
+    ) -> Result<Vec<T>, redb::Error> {
         let tbl = match self
             .txn
             .open_table(crate::wallet::tables::WALLET_TRACKED_PUBKEYS)
@@ -404,13 +445,7 @@ impl<'tx> WalletReader<'tx> {
                         format!("TrackedPubkeyMeta deserialize: {e}"),
                     ))
                 })?;
-            out.push(TrackedAddressMeta {
-                path_idx,
-                pubkey,
-                derivation_path: meta.derivation_path,
-                label: meta.derivation_path_label,
-                added_at_height: meta.added_at_height,
-            });
+            out.push(map(path_idx, pubkey, meta));
         }
         Ok(out)
     }

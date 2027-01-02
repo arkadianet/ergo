@@ -13,11 +13,7 @@ impl HydrationSnapshot {
         read: &dyn crate::wallet::WalletRead,
     ) -> Result<Self, crate::wallet::WalletStoreError> {
         Ok(Self {
-            tracked: read
-                .tracked_pubkeys_with_paths()?
-                .into_iter()
-                .map(|(index, pubkey, _)| (index, pubkey))
-                .collect(),
+            tracked: read.validated_tracked_pubkeys()?,
             visible: read.visible_pubkeys()?,
             change: read.change_address_pubkey()?,
         })
@@ -35,6 +31,14 @@ impl HydrationSource for HydrationSnapshot {
 
     fn visible_pubkeys(&self) -> Result<Vec<(u32, [u8; 33])>, String> {
         Ok(self.visible.clone())
+    }
+
+    fn tracked_rows(&self) -> Result<crate::state::HydrationKeys<'_, u64>, String> {
+        Ok(std::borrow::Cow::Borrowed(&self.tracked))
+    }
+
+    fn visible_rows(&self) -> Result<crate::state::HydrationKeys<'_, u32>, String> {
+        Ok(std::borrow::Cow::Borrowed(&self.visible))
     }
 
     fn change_address_pubkey(&self) -> Result<Option<[u8; 33]>, String> {

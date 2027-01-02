@@ -790,12 +790,7 @@ fn sync_publishes_the_node_tip_for_local_reads() {
     assert_eq!(tip.cached().map(|tip| tip.height), Some(1));
 }
 
-/// A caught-up daemon must not write `running` on every idle tick. The pass
-/// publishes `running` only once it knows there is work, so an idle tick costs
-/// the single `idle` write and nothing else — previously the unconditional
-/// `running` publish made it two writes per `sync_interval`, forever, and a
-/// reader could catch the store mid-tick reporting `syncing` for a wallet that
-/// was already at the tip.
+/// A caught-up daemon only needs to write when it has stale state to clear.
 #[test]
 fn a_caught_up_pass_writes_no_running_state() {
     const TIP: u32 = 2;
@@ -809,22 +804,18 @@ fn a_caught_up_pass_writes_no_running_state() {
     let service = Arc::new(WalletService::new(spy.clone(), port));
     let syncer = StandaloneSyncer::new(service, config(4, 4), tip);
 
-    // The first pass has real work, so it publishes `running` — once, and only
-    // because there is something to do. Genesis→tip over two blocks is six
-    // writes: prepare_rescan, `running`, one per applied block, finish_rescan,
-    // and `idle`. Drop the `running` publish and this is five.
+    // Prepare, publish running, commit two blocks, then finish and publish
+    // idle atomically.
     assert!(syncer.sync_once().unwrap().completed);
     assert_eq!(
         spy.writes(),
-        6,
+        5,
         "a working pass publishes `running` exactly once"
     );
     assert_eq!(chain.requests(), vec![(0, 3)]);
     let requests_before = chain.requests().len();
 
-    // The next passes are idle: no work, so no `running` publish. Each costs the
-    // single `idle` write that clears any stale running/failed state, and the
-    // cost must not grow with the number of blocks or the number of ticks.
+    assert!(!store.read().unwrap().scan_invalidated().unwrap());
     for tick in 0..3 {
         let before = spy.writes();
         let report = syncer.sync_once().unwrap();
@@ -832,9 +823,29 @@ fn a_caught_up_pass_writes_no_running_state() {
         assert_eq!(report.blocks_processed, 0, "tick {tick}");
         assert_eq!(
             spy.writes() - before,
-            1,
-            "an idle tick writes exactly the `idle` state, nothing else (tick {tick})"
+            0,
+            "an idle tick must be read-only (tick {tick})"
         );
+    }
+    for stale in [
+        RescanState::Running { from_height: 1 },
+        RescanState::Failed {
+            height: TIP,
+            reason: "interrupted".into(),
+        },
+    ] {
+        let mut write = store.begin_write().unwrap();
+        write.set_rescan_state(&stale).unwrap();
+        write.commit().unwrap();
+        let before = spy.writes();
+        assert!(syncer.sync_once().unwrap().completed);
+        assert_eq!(spy.writes() - before, 1);
+        assert_eq!(
+            store.read().unwrap().rescan_state().unwrap(),
+            RescanState::Idle
+        );
+        assert!(syncer.sync_once().unwrap().completed);
+        assert_eq!(spy.writes() - before, 1);
     }
     assert_eq!(
         chain.requests().len(),

@@ -110,36 +110,50 @@ pub fn select_with_reemission(
     reemission: Option<&ergo_chain_spec::ReemissionRuleInputs>,
     reemission_height: u32,
 ) -> Result<SelectionPlan, WalletError> {
-    // box_id -> (value, re-emission token amount): the per-input pair the shared
-    // obligation consumes (built once, only when EIP-27 rules apply).
-    #[allow(clippy::type_complexity)]
-    let reemission_ctx: Option<(
-        &ergo_chain_spec::ReemissionRuleInputs,
-        BTreeMap<[u8; 32], (u64, u64)>,
-    )> = reemission.map(|rules| {
-        let value_token_by_id = available
-            .iter()
-            .map(|s| {
-                let token = s
-                    .tokens
-                    .get(&rules.reemission_token_id)
-                    .copied()
-                    .unwrap_or(0);
-                (s.box_id, (s.value, token))
-            })
-            .collect();
-        (rules, value_token_by_id)
-    });
-
-    let mut burn_budget: u64 = 0;
-    let (selection, to_burn) = loop {
-        let target = SelectionTarget {
-            erg_amount: target_erg
-                .checked_add(burn_budget)
-                .ok_or_else(|| WalletError::TxBuild("erg + re-emission burn overflow".into()))?,
+    select_target(
+        selector,
+        available,
+        SelectionTarget {
+            erg_amount: target_erg,
             tokens: target_tokens.clone(),
             min_change_value: min_box_value,
-        };
+        },
+        reemission,
+        reemission_height,
+    )
+}
+
+fn select_target(
+    selector: &dyn BoxSelector,
+    available: &[BoxSummary],
+    mut target: SelectionTarget,
+    reemission: Option<&ergo_chain_spec::ReemissionRuleInputs>,
+    reemission_height: u32,
+) -> Result<SelectionPlan, WalletError> {
+    // The shared obligation ignores zero amounts. Keep only token-bearing
+    // inputs and borrow their ids across reselections. For custom selectors
+    // the last summary for an id still wins, including a zero amount.
+    let reemission_ctx = reemission.map(|rules| {
+        let mut amounts = std::collections::HashMap::new();
+        for b in available {
+            match b.tokens.get(&rules.reemission_token_id) {
+                Some(&n) if n > 0 => {
+                    amounts.insert(&b.box_id, (b.value, n));
+                }
+                _ => {
+                    amounts.remove(&b.box_id);
+                }
+            }
+        }
+        (rules, amounts)
+    });
+
+    let target_erg = target.erg_amount;
+    let mut burn_budget: u64 = 0;
+    let (selection, to_burn) = loop {
+        target.erg_amount = target_erg
+            .checked_add(burn_budget)
+            .ok_or_else(|| WalletError::TxBuild("erg + re-emission burn overflow".into()))?;
         let selection = selector.select(available, &target)?;
         // Burn owed by THIS input set (0 off EIP-27 nets / when untriggered).
         let owed = match &reemission_ctx {
@@ -246,17 +260,19 @@ impl<'a> UnsignedTxBuilder<'a> {
         }
 
         // 2. Burn-aware input selection (shared with the native select surface).
-        let plan = select_with_reemission(
+        let plan = select_target(
             self.selector,
             self.available_summaries,
-            total_erg,
-            &total_tokens,
-            self.min_box_value,
+            SelectionTarget {
+                erg_amount: total_erg,
+                tokens: total_tokens,
+                min_change_value: self.min_box_value,
+            },
             self.reemission,
             self.reemission_height,
         )?;
         let change_erg = plan.change_erg;
-        let change_tokens = plan.change_tokens.clone();
+        let change_tokens = &plan.change_tokens;
         let to_burn = plan.to_burn;
 
         // EIP-27: when a reward box is spent (burn triggered) the re-emission token
@@ -281,8 +297,24 @@ impl<'a> UnsignedTxBuilder<'a> {
             }
         }
 
-        // 3. Build output candidates.
-        let mut output_candidates: Vec<ErgoBoxCandidate> = Vec::new();
+        // Decide change vs fee-fold BEFORE building the fee box. Mirrors
+        // Scala `TransactionBuilder.buildUnsignedTx`: token-less change below
+        // `min_box_value` is added to the miner fee (`changeGoesToFee`) rather
+        // than emitted as a dust box the validator would reject; change that
+        // carries tokens is always kept as a box (tokens must live somewhere),
+        // regardless of its ERG value.
+        let change_has_tokens = !change_tokens.is_empty();
+        let change_goes_to_fee =
+            change_goes_to_fee(change_erg, change_has_tokens, self.min_box_value);
+        let emit_change = !change_goes_to_fee && (change_erg > 0 || change_has_tokens);
+
+        // 3. Allocate exactly the payments, fee, burn and change outputs.
+        let mut output_candidates = Vec::with_capacity(
+            requests.len()
+                + usize::from(self.fee > 0)
+                + usize::from(to_burn > 0)
+                + usize::from(emit_change),
+        );
 
         // Payment outputs.
         for r in requests {
@@ -301,15 +333,6 @@ impl<'a> UnsignedTxBuilder<'a> {
             );
         }
 
-        // Decide change vs fee-fold BEFORE building the fee box. Mirrors
-        // Scala `TransactionBuilder.buildUnsignedTx`: token-less change below
-        // `min_box_value` is added to the miner fee (`changeGoesToFee`) rather
-        // than emitted as a dust box the validator would reject; change that
-        // carries tokens is always kept as a box (tokens must live somewhere),
-        // regardless of its ERG value.
-        let change_has_tokens = !change_tokens.is_empty();
-        let change_goes_to_fee =
-            change_goes_to_fee(change_erg, change_has_tokens, self.min_box_value);
         if self.fee == 0 && change_goes_to_fee {
             return Err(WalletError::TxBuild(
                 "zero-fee transactions need exact inputs or change above the minimum box value"
@@ -369,10 +392,10 @@ impl<'a> UnsignedTxBuilder<'a> {
 
         // Change output — emitted unless the change was folded into the fee
         // above. Exact selection (change_erg == 0, no tokens) emits nothing.
-        if !change_goes_to_fee && (change_erg > 0 || change_has_tokens) {
+        if emit_change {
             let change_tree = parse_ergo_tree(&self.change_ergo_tree)
                 .map_err(|e| WalletError::TxBuild(format!("decode change ergo_tree: {e}")))?;
-            let change_tokens = assets_to_tokens(&change_tokens);
+            let change_tokens = assets_to_tokens(change_tokens);
             output_candidates.push(
                 ErgoBoxCandidate::new(
                     change_erg,

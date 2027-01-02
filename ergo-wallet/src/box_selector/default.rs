@@ -1,6 +1,6 @@
 //! DefaultBoxSelector port from Scala's `DefaultBoxSelector.scala`.
 //!
-//! Algorithm: sort candidates by ERG value DESC. First, for each required
+//! Algorithm: rank candidates by ERG value DESC. First, for each required
 //! token, take the boxes holding the most of it until it is covered; then take
 //! the largest remaining boxes until the target ERG is covered. Scala takes
 //! ERG boxes first and token boxes after; taking token
@@ -14,9 +14,27 @@
 use super::{BoxSelector, BoxSummary, SelectionResult, SelectionTarget, MAX_SELECTED_INPUTS};
 use crate::error::WalletError;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 
 pub struct DefaultBoxSelector;
+
+/// The greedy pass can consume at most MAX_SELECTED_INPUTS entries. Keep
+/// one extra so the caller can tell a short list from hitting the limit.
+/// The original offset breaks ties exactly like the two stable sorts.
+fn best_candidates<K: Ord>(mut ranked: impl Iterator<Item = (K, usize)>) -> Vec<(K, usize)> {
+    let mut prefix: Vec<_> = ranked.by_ref().take(MAX_SELECTED_INPUTS + 1).collect();
+    if let Some(next) = ranked.next() {
+        let mut best = BinaryHeap::from(prefix);
+        for entry in std::iter::once(next).chain(ranked) {
+            if entry < *best.peek().expect("heap is full") {
+                *best.peek_mut().unwrap() = entry;
+            }
+        }
+        prefix = best.into_vec();
+    }
+    prefix.sort_unstable();
+    prefix
+}
 
 impl BoxSelector for DefaultBoxSelector {
     fn select(
@@ -26,42 +44,47 @@ impl BoxSelector for DefaultBoxSelector {
     ) -> Result<SelectionResult, WalletError> {
         // A summary identifies one spendable box. Check the entire input before
         // an early funded return can hide repeated or conflicting summaries.
-        let mut unique_ids = BTreeSet::new();
-        for candidate in candidates {
-            if !unique_ids.insert(candidate.box_id) {
-                return Err(WalletError::BoxSelection(
-                    "duplicate candidate box id".into(),
-                ));
-            }
+        let repeated = if candidates.len() <= 32 {
+            // Avoid allocating and hashing every 32-byte key for small wallets.
+            candidates
+                .iter()
+                .enumerate()
+                .any(|(i, b)| candidates[..i].iter().any(|other| other.box_id == b.box_id))
+        } else {
+            let mut ids = HashSet::with_capacity(candidates.len());
+            candidates.iter().any(|b| !ids.insert(&b.box_id))
+        };
+        if repeated {
+            return Err(WalletError::BoxSelection(
+                "duplicate candidate box id".into(),
+            ));
         }
-        // Sort by value DESC (greedy pick largest first — minimises input count).
-        let mut sorted: Vec<&BoxSummary> = candidates.iter().collect();
-        sorted.sort_by_key(|b| Reverse(b.value));
-
         let mut picked = Picked::default();
-        let mut used = vec![false; sorted.len()];
+        let mut used = Vec::new();
 
-        // 1. For each required token, the unused boxes holding the most of it
-        //    until it is covered: largest first takes the fewest boxes for one
-        //    token, and a box taken for one token counts toward the others. A
-        //    box without a required token only adds ERG, which step 2 takes
-        //    from the largest boxes instead.
+        // Prefer the largest token amounts, then the most ERG, then input
+        // order. Look up each balance once, outside the ranking comparisons.
         for (token_id, required) in &target.tokens {
-            let mut holders: Vec<usize> = (0..sorted.len())
-                .filter(|&index| {
-                    !used[index] && sorted[index].tokens.get(token_id).is_some_and(|&a| a > 0)
-                })
-                .collect();
-            // Stable: equal amounts keep the larger ERG value first.
-            holders.sort_by_key(|&index| Reverse(sorted[index].tokens[token_id]));
-            for index in holders {
+            if picked.tokens.get(token_id).copied().unwrap_or(0) >= *required {
+                continue;
+            }
+            used.resize(candidates.len(), false);
+            let holders =
+                best_candidates(candidates.iter().enumerate().filter_map(|(index, b)| {
+                    if used[index] {
+                        return None;
+                    }
+                    let amount = *b.tokens.get(token_id)?;
+                    (amount > 0).then_some((Reverse((amount, b.value)), index))
+                }));
+            for (_, index) in holders {
                 if picked.tokens.get(token_id).copied().unwrap_or(0) >= *required {
                     break;
                 }
                 if picked.ids.len() == MAX_SELECTED_INPUTS {
                     return at_input_limit(picked, candidates, target);
                 }
-                picked.add(sorted[index])?;
+                picked.add(&candidates[index])?;
                 used[index] = true;
             }
         }
@@ -71,18 +94,21 @@ impl BoxSelector for DefaultBoxSelector {
                 .expect("a required token is short across all candidates"));
         }
 
-        // 2. The largest remaining boxes until the ERG target is covered.
-        for (index, candidate) in sorted.iter().enumerate() {
-            if picked.covered(target) {
-                return Ok(picked.into_result(target));
-            }
-            if used[index] {
-                continue;
-            }
+        if picked.covered(target) {
+            return Ok(picked.into_result(target));
+        }
+        // The largest remaining boxes cover ERG and top up dust change.
+        let largest = best_candidates(candidates.iter().enumerate().filter_map(|(index, b)| {
+            (used.is_empty() || !used[index]).then_some((Reverse(b.value), index))
+        }));
+        for (_, index) in largest {
             if picked.ids.len() == MAX_SELECTED_INPUTS {
                 return at_input_limit(picked, candidates, target);
             }
-            picked.add(candidate)?;
+            picked.add(&candidates[index])?;
+            if picked.covered(target) {
+                return Ok(picked.into_result(target));
+            }
         }
 
         // All candidates consumed. A funded selection is returned even with a
@@ -148,13 +174,21 @@ impl Picked {
         }
         let change = self.erg - target.erg_amount;
         change >= target.min_change_value
-            || (change == 0 && compute_change_tokens(&self.tokens, &target.tokens).is_empty())
+            || (change == 0
+                && self
+                    .tokens
+                    .iter()
+                    .all(|(id, &total)| total <= target.tokens.get(id).copied().unwrap_or(0)))
     }
 
-    fn into_result(self, target: &SelectionTarget) -> SelectionResult {
+    fn into_result(mut self, target: &SelectionTarget) -> SelectionResult {
+        self.tokens.retain(|id, total| {
+            *total -= target.tokens.get(id).copied().unwrap_or(0);
+            *total > 0
+        });
         SelectionResult {
             change_erg: self.erg - target.erg_amount,
-            change_tokens: compute_change_tokens(&self.tokens, &target.tokens),
+            change_tokens: self.tokens,
             selected_ids: self.ids,
         }
     }
@@ -202,8 +236,10 @@ fn candidate_shortfall(candidates: &[BoxSummary], target: &SelectionTarget) -> O
     for candidate in candidates {
         erg = erg.saturating_add(candidate.value);
         for (token_id, amount) in &candidate.tokens {
-            let total = tokens.entry(*token_id).or_insert(0);
-            *total = total.saturating_add(*amount);
+            if target.tokens.contains_key(token_id) {
+                let total = tokens.entry(*token_id).or_insert(0);
+                *total = total.saturating_add(*amount);
+            }
         }
     }
     shortfall(erg, &tokens, target)
@@ -230,21 +266,6 @@ fn shortfall(
             ))
         })
     })
-}
-
-/// Returns the token surplus after spending `target_tokens` from `accumulated`.
-fn compute_change_tokens(
-    accumulated: &BTreeMap<[u8; 32], u64>,
-    target_tokens: &BTreeMap<[u8; 32], u64>,
-) -> BTreeMap<[u8; 32], u64> {
-    let mut change = BTreeMap::new();
-    for (token_id, &total) in accumulated {
-        let spent = target_tokens.get(token_id).copied().unwrap_or(0);
-        if total > spent {
-            change.insert(*token_id, total - spent);
-        }
-    }
-    change
 }
 
 #[cfg(test)]
@@ -345,6 +366,38 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn bounded_ranking_preserves_stable_order_including_ties_at_the_cutoff() {
+        let mut boxes = plain_boxes(513, 10);
+        for (i, b) in boxes.iter_mut().enumerate() {
+            b.value += (i % 4) as u64;
+            b.tokens.insert([7; 32], 1 + (i % 3) as u64);
+            b.tokens.insert([8; 32], 1);
+        }
+        let mut required = target(1);
+        required.tokens.insert([7; 32], 210);
+        required.tokens.insert([8; 32], 70);
+        let mut expected: Vec<_> = boxes.iter().collect();
+        expected.sort_by_key(|b| Reverse(b.value));
+        expected.sort_by_key(|b| Reverse(b.tokens[&[7; 32]]));
+        let chosen = DefaultBoxSelector.select(&boxes, &required).unwrap();
+        let first: Vec<_> = expected[..70].iter().map(|b| b.box_id).collect();
+        assert_eq!(chosen.selected_ids, first);
+        assert_eq!(
+            chosen.change_erg,
+            expected[..70].iter().map(|b| b.value).sum::<u64>() - 1
+        );
+        assert!(chosen.change_tokens.is_empty());
+
+        // A duplicate outside the best prefix must still invalidate the request.
+        boxes[512].box_id = boxes[0].box_id;
+        assert!(DefaultBoxSelector
+            .select(&boxes, &required)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate"));
     }
 
     #[test]

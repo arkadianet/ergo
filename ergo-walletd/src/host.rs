@@ -734,8 +734,9 @@ impl WalletHost {
         if self.inner.rescan.task_active() {
             return Ok(None);
         }
+        let read = self.inner.store.read()?;
         let tracking = TrackingSnapshot(
-            self.inner.store.read()?.tracked_addresses_with_meta()?,
+            read.tracked_addresses_with_meta()?,
             self.inner.recovery_generation.load(Ordering::SeqCst),
         );
         if terminal_tracking
@@ -745,9 +746,10 @@ impl WalletHost {
             return Ok(None);
         }
         *terminal_tracking = None;
-        if !syncer.has_tracking()? {
+        if tracking.0.is_empty() && read.registered_scan_count()? == 0 {
             return Ok(None);
         }
+        drop(read);
         let result = syncer.sync_once().map(Some);
         if result
             .as_ref()

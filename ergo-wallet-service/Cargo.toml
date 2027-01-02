@@ -63,3 +63,7 @@ path = "tests/it/main.rs"
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "scanning"
+harness = false
