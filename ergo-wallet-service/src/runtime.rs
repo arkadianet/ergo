@@ -1,7 +1,6 @@
 #![allow(clippy::result_large_err)]
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use ergo_primitives::digest::ModifierId;
@@ -11,10 +10,12 @@ use crate::chain::{
     BlocksSinceRequest, BlocksSinceResponse, ChainBlock, ChainClient, ChainClientError,
     ChainCursor, CommittedTip,
 };
-use crate::wallet::scan::{RescanBlock, RescanReadError, RescanTx};
+use crate::wallet::scan::{
+    RescanBlock, RescanReadError, RescanTx, ScannedBlock, WalletScanService,
+};
 use crate::wallet::{
-    Balance, OwnedBlockOutput, RescanError, RescanState, WalletBox, WalletScanMatcher, WalletStore,
-    WalletStoreError, WalletTransaction,
+    Balance, OwnedBlockOutput, RescanError, RescanState, WalletBox, WalletRead, WalletScanMatcher,
+    WalletStore, WalletStoreError, WalletTransaction,
 };
 
 pub const DEFAULT_SYNC_BATCH: u32 = 256;
@@ -79,6 +80,65 @@ pub type WalletRuntime = WalletService;
 pub type WalletRuntimeError = WalletServiceError;
 pub type WalletRuntimeStatus = WalletStatus;
 
+/// One coherent snapshot of a wallet's keys and registered scans. Hold it
+/// only while tracking changes are fenced (a rescan or a daemon sync pass).
+/// No database read transaction is held while fetching or applying blocks.
+pub struct BlockScanner {
+    trees: BTreeSet<Vec<u8>>,
+    pubkeys: BTreeMap<u64, [u8; 33]>,
+    reward_keys: BTreeSet<[u8; 33]>,
+    matcher: Option<WalletScanMatcher>,
+}
+
+impl BlockScanner {
+    fn load(read: &dyn WalletRead, include_scans: bool) -> Result<Self, WalletServiceError> {
+        let mut trees = BTreeSet::new();
+        let mut pubkeys = BTreeMap::new();
+        for (index, pubkey) in read.validated_tracked_pubkeys()? {
+            let tree = ergo_ser::address::build_p2pk_tree_bytes(&pubkey).map_err(|error| {
+                WalletServiceError::InvalidRequest(format!(
+                    "tracked pubkey {index} cannot build a P2PK tree: {error:?}"
+                ))
+            })?;
+            trees.insert(tree);
+            pubkeys.insert(index, pubkey);
+        }
+        let matcher = include_scans
+            .then(|| WalletScanMatcher::from_read(read))
+            .transpose()?
+            .filter(|matcher| !matcher.registry().is_empty());
+        let reward_keys = pubkeys.values().copied().collect();
+        Ok(Self {
+            trees,
+            pubkeys,
+            reward_keys,
+            matcher,
+        })
+    }
+
+    /// Verify every output before filtering. Keep all input ids for spend
+    /// detection, including in transactions with no relevant outputs.
+    pub fn scan(&self, block: ChainBlock) -> Result<ScannedBlock, WalletServiceError> {
+        convert_block(block, Some(self))
+    }
+
+    /// Apply the result of this scanner's matching pass in the caller's
+    /// transaction. Only the caller decides when to publish the cursor.
+    pub fn apply(
+        &self,
+        write: &mut dyn crate::wallet::WalletWrite,
+        scanned: &ScannedBlock,
+    ) -> Result<(), WalletStoreError> {
+        write.apply_rescan_block(
+            scanned.height,
+            &self.trees,
+            &self.pubkeys,
+            &scanned.block,
+            scanned.records.as_deref(),
+        )
+    }
+}
+
 impl WalletService {
     pub fn new(store: Arc<dyn WalletStore>, chain: Arc<dyn ChainClient>) -> Self {
         Self { store, chain }
@@ -90,6 +150,11 @@ impl WalletService {
 
     pub fn chain(&self) -> &Arc<dyn ChainClient> {
         &self.chain
+    }
+
+    /// Capture keys and scan rules together for a serialized sync pass.
+    pub fn block_scanner(&self) -> Result<BlockScanner, WalletServiceError> {
+        BlockScanner::load(self.store.read()?.as_ref(), true)
     }
 
     pub fn status(&self) -> Result<WalletStatus, WalletServiceError> {
@@ -251,18 +316,17 @@ impl WalletService {
         &self,
         from_height: u32,
         max_blocks: u32,
-        is_cancelled: F,
+        mut is_cancelled: F,
     ) -> Result<RescanReport, WalletServiceError>
     where
         F: FnMut() -> bool,
     {
         self.validate_batch_size(max_blocks)?;
         let batch_size = max_blocks.min(DEFAULT_SYNC_BATCH);
-        let cancellation = RefCell::new(is_cancelled);
         self.set_rescan_state_if_active(
             &RescanState::Running { from_height },
             from_height,
-            &mut || cancellation.borrow_mut()(),
+            &mut is_cancelled,
         )
         .map_err(|error| self.fail_rescan(from_height, error.into()))?;
         let initial_tip = match self.chain.committed_tip() {
@@ -279,9 +343,7 @@ impl WalletService {
         }
         if from_height == next_height {
             if let Err(error) =
-                self.set_rescan_state_if_active(&RescanState::Idle, from_height, &mut || {
-                    cancellation.borrow_mut()()
-                })
+                self.set_rescan_state_if_active(&RescanState::Idle, from_height, &mut is_cancelled)
             {
                 return Err(self.fail_rescan(from_height, error.into()));
             }
@@ -303,90 +365,57 @@ impl WalletService {
             }
         }
         let setup = (|| {
-            let cursor = self.cursor_for_height(from_height.saturating_sub(1))?;
             let read = self.store.read()?;
-            let tracked = read.tracked_pubkeys_with_paths()?;
-            let mut tracked_trees = BTreeSet::new();
-            let mut cached_pubkeys = BTreeMap::new();
-            for (index, pubkey, _) in tracked {
-                let tree = ergo_ser::address::build_p2pk_tree_bytes(&pubkey).map_err(|error| {
-                    WalletServiceError::InvalidRequest(format!(
-                        "tracked pubkey {index} cannot build a P2PK tree: {error:?}"
-                    ))
-                })?;
-                tracked_trees.insert(tree);
-                cached_pubkeys.insert(index, pubkey);
-            }
-            drop(read);
-            let scan_matcher = if from_height == 0 {
-                Some(WalletScanMatcher::from_store(self.store.as_ref())?)
-            } else {
-                None
-            };
-            Ok::<_, WalletServiceError>((cursor, tracked_trees, cached_pubkeys, scan_matcher))
+            let cursor = Self::cursor_for_height(read.as_ref(), from_height.saturating_sub(1))?;
+            let scanner = BlockScanner::load(read.as_ref(), from_height == 0)?;
+            WalletScanService::validate_start_in(read.as_ref(), from_height)?;
+            Ok::<_, WalletServiceError>((cursor, scanner))
         })();
-        let (cursor, tracked_trees, cached_pubkeys, scan_matcher) = match setup {
+        let (mut next_cursor, scanner) = match setup {
             Ok(setup) => setup,
             Err(error) => return Err(self.fail_rescan(from_height, error)),
         };
-        let tip_cell = RefCell::new(initial_tip.clone());
-        let mut pending = VecDeque::<(u32, RescanBlock)>::new();
-        let mut next_cursor = cursor.clone();
-        let read_block = |height: u32| loop {
-            if let Some((block_height, _)) = pending.front() {
-                if *block_height != height {
-                    return Err(RescanReadError::Corrupt {
-                        height,
-                        reason: "rescan block page is not contiguous".to_string(),
-                    });
-                }
-                let (_, block) = pending.pop_front().expect("front exists");
-                next_cursor = ChainCursor {
-                    height,
-                    header_id: block.block_id,
-                };
-                return Ok(Some(block));
+        let mut last_tip = initial_tip.clone();
+        let mut pending = Vec::new().into_iter();
+        let read_block = |height: u32| {
+            if pending.len() == 0 {
+                pending = self
+                    .fetch_page(next_cursor.clone(), batch_size, &scanner)
+                    .map_err(|source| RescanReadError::Chain { height, source })?
+                    .into_iter();
             }
-            let (_, page_blocks) = self
-                .fetch_page(next_cursor.clone(), batch_size)
-                .map_err(|source| RescanReadError::Chain { height, source })?;
-            pending = page_blocks;
-            if pending.is_empty() {
-                return Err(RescanReadError::Missing { height });
-            }
+            let scanned = pending.next().ok_or(RescanReadError::Missing { height })?;
+            next_cursor = ChainCursor {
+                height,
+                header_id: scanned.block.block_id,
+            };
+            Ok(scanned)
         };
         let read_tip = || {
             let tip = self
                 .chain
                 .committed_tip()
                 .map_err(|source| RescanReadError::Chain {
-                    height: tip_cell.borrow().height,
+                    height: last_tip.height,
                     source,
                 })?;
-            *tip_cell.borrow_mut() = tip.clone();
+            last_tip = tip.clone();
             Ok(tip)
         };
-        let on_batch = |_height, _tip| {
-            self.set_rescan_state_if_active(
-                &RescanState::Running { from_height },
-                from_height,
-                &mut || cancellation.borrow_mut()(),
-            )
-        };
-        let result = crate::wallet::WalletScanService::rescan_bounded_store(
+        // Running was published before fetching. The cursor already records
+        // progress in every block commit, so a batch needs no extra write.
+        let result = WalletScanService::replay(
             self.store.as_ref(),
-            tracked_trees,
-            cached_pubkeys,
+            &scanner.trees,
+            &scanner.pubkeys,
             from_height,
             initial_tip,
             read_block,
             read_tip,
-            &mut || cancellation.borrow_mut()(),
-            scan_matcher
-                .as_ref()
-                .map(|matcher| matcher as &dyn crate::wallet::ScanRescanMatcher),
+            &mut is_cancelled,
+            from_height == 0,
             batch_size,
-            on_batch,
+            |_, _| Ok(()),
         );
         let processed = match result {
             Ok(processed) => processed,
@@ -398,15 +427,12 @@ impl WalletService {
             Ok(tip) => tip,
             Err(error) => return Err(self.fail_rescan(from_height, error.into())),
         };
-        let cell_tip = tip_cell.borrow().clone();
-        if observed_tip != cell_tip {
-            let error = ChainClientError::stale_tip(cell_tip, observed_tip);
+        if observed_tip != last_tip {
+            let error = ChainClientError::stale_tip(last_tip, observed_tip);
             return Err(self.fail_rescan(from_height, WalletServiceError::Chain(error)));
         }
         if let Err(error) =
-            self.set_rescan_state_if_active(&RescanState::Idle, from_height, &mut || {
-                cancellation.borrow_mut()()
-            })
+            self.set_rescan_state_if_active(&RescanState::Idle, from_height, &mut is_cancelled)
         {
             return Err(self.fail_rescan(from_height, error.into()));
         }
@@ -435,7 +461,8 @@ impl WalletService {
         &self,
         cursor: ChainCursor,
         limit: u32,
-    ) -> Result<(ChainCursor, VecDeque<(u32, RescanBlock)>), ChainClientError> {
+        scanner: &BlockScanner,
+    ) -> Result<Vec<ScannedBlock>, ChainClientError> {
         let request = BlocksSinceRequest {
             cursor: cursor.clone(),
             limit: limit.min(MAX_BLOCKS_PER_REQUEST),
@@ -482,8 +509,7 @@ impl WalletService {
         }
         let mut expected_height = cursor.height.saturating_add(1);
         let mut expected_parent = (cursor.height > 0).then_some(cursor.header_id);
-        let mut last_id = None;
-        let mut page = VecDeque::with_capacity(forward.blocks.len());
+        let mut page = Vec::with_capacity(forward.blocks.len());
         for block in forward.blocks {
             if block.height != expected_height {
                 return Err(ChainClientError::Failure(format!(
@@ -497,25 +523,14 @@ impl WalletService {
                 )));
             }
             expected_parent = Some(block.block_id);
-            last_id = Some(block.block_id);
-            let block_height = block.height;
             expected_height = expected_height.saturating_add(1);
-            page.push_back((
-                block_height,
-                self.convert_block(block)
+            page.push(
+                scanner
+                    .scan(block)
                     .map_err(|error| ChainClientError::Failure(error.to_string()))?,
-            ));
+            );
         }
-        let last_id = last_id.ok_or_else(|| {
-            ChainClientError::Failure("chain page did not contain a block identity".to_string())
-        })?;
-        Ok((
-            ChainCursor {
-                height: expected_height.saturating_sub(1),
-                header_id: last_id,
-            },
-            page,
-        ))
+        Ok(page)
     }
 
     pub fn rescan_request(
@@ -548,6 +563,22 @@ impl WalletService {
             (true, _) | (_, None) => 0,
             (false, Some(cursor)) => cursor.height.saturating_add(1),
         };
+        // An idle sync tick needs neither a Running/Idle round trip nor
+        // another tip request. Keep the recovery path for non-idle states.
+        if !invalidated
+            && cursor.is_some_and(|c| {
+                c.height == tip.height && c.header_id == (tip.height != 0).then_some(tip.header_id)
+            })
+            && read.rescan_state()? == RescanState::Idle
+        {
+            return Ok(RescanReport {
+                from_height,
+                to_height: tip.height,
+                blocks_processed: 0,
+                completed: true,
+                tip,
+            });
+        }
         drop(read);
         self.rescan_from(from_height, max_blocks)
     }
@@ -602,16 +633,15 @@ impl WalletService {
         &self,
         from_height: u32,
         max_blocks: u32,
-        is_cancelled: F,
+        mut is_cancelled: F,
     ) -> Result<RescanReport, WalletServiceError>
     where
         F: FnMut() -> bool,
     {
-        let cancellation = RefCell::new(is_cancelled);
         self.set_rescan_state_if_active(
             &RescanState::Running { from_height },
             from_height,
-            &mut || cancellation.borrow_mut()(),
+            &mut is_cancelled,
         )
         .map_err(|error| self.fail_rescan(from_height, error.into()))?;
         let tip = match self.chain.committed_tip() {
@@ -621,9 +651,7 @@ impl WalletService {
         let next_height = tip.height.saturating_add(1);
         if from_height > next_height {
             if let Err(error) =
-                self.set_rescan_state_if_active(&RescanState::Idle, from_height, &mut || {
-                    cancellation.borrow_mut()()
-                })
+                self.set_rescan_state_if_active(&RescanState::Idle, from_height, &mut is_cancelled)
             {
                 return Err(self.fail_rescan(from_height, error.into()));
             }
@@ -634,9 +662,7 @@ impl WalletService {
         }
         if max_blocks == 0 || from_height == next_height {
             if let Err(error) =
-                self.set_rescan_state_if_active(&RescanState::Idle, from_height, &mut || {
-                    cancellation.borrow_mut()()
-                })
+                self.set_rescan_state_if_active(&RescanState::Idle, from_height, &mut is_cancelled)
             {
                 return Err(self.fail_rescan(from_height, error.into()));
             }
@@ -650,46 +676,43 @@ impl WalletService {
         }
         let first_height = from_height.max(1);
         let batch_limit = max_blocks.min(DEFAULT_SYNC_BATCH);
-        let available = tip.height.saturating_sub(first_height).saturating_add(1);
-        let batch_blocks = available.min(batch_limit);
-        let last_height = first_height.saturating_add(batch_blocks.saturating_sub(1));
+        let boundary = first_height - 1;
+        let batch_blocks = tip.height.saturating_sub(boundary).min(batch_limit);
+        let last_height = boundary + batch_blocks;
         let result = (|| {
-            let cursor = self.cursor_for_height(first_height.saturating_sub(1))?;
-            let blocks_by_height: BTreeMap<u32, RescanBlock> = self
-                .fetch_blocks(cursor, first_height, last_height)?
-                .into_iter()
-                .collect();
             let read = self.store.read()?;
-            let tracked = read.tracked_pubkeys_with_paths()?;
-            let mut tracked_trees = BTreeSet::new();
-            let mut cached_pubkeys = BTreeMap::new();
-            for (index, pubkey, _) in tracked {
-                let tree = ergo_ser::address::build_p2pk_tree_bytes(&pubkey).map_err(|error| {
-                    WalletServiceError::InvalidRequest(format!(
-                        "tracked pubkey {index} cannot build a P2PK tree: {error:?}"
-                    ))
-                })?;
-                tracked_trees.insert(tree);
-                cached_pubkeys.insert(index, pubkey);
-            }
+            let cursor = Self::cursor_for_height(read.as_ref(), boundary)?;
+            let scanner = BlockScanner::load(read.as_ref(), from_height == 0)?;
             drop(read);
-            let scan_matcher = if from_height == 0 {
-                Some(WalletScanMatcher::from_store(self.store.as_ref())?)
-            } else {
-                None
-            };
-            let scan_result = crate::wallet::WalletScanService::rescan_full_rebuild_store(
+            let blocks = self.fetch_blocks(cursor, first_height, last_height, &scanner)?;
+            WalletScanService::validate_rescan_start(
                 self.store.as_ref(),
-                tracked_trees,
-                cached_pubkeys,
                 from_height,
                 last_height,
-                |height| Ok(blocks_by_height.get(&height).cloned()),
-                || Ok::<u32, RescanReadError>(last_height),
-                &mut || cancellation.borrow_mut()(),
-                scan_matcher
-                    .as_ref()
-                    .map(|matcher| matcher as &dyn crate::wallet::ScanRescanMatcher),
+            )?;
+            // This request replays only the prefetched range. The real tip
+            // is checked separately below. Consume each block exactly once.
+            let end = CommittedTip::new(
+                last_height,
+                blocks.last().map_or([0; 32], |b| b.block.block_id),
+            );
+            let mut blocks = blocks.into_iter();
+            let scan_result = WalletScanService::replay(
+                self.store.as_ref(),
+                &scanner.trees,
+                &scanner.pubkeys,
+                from_height,
+                end.clone(),
+                |height| {
+                    blocks
+                        .next()
+                        .ok_or_else(|| RescanReadError::Missing { height }.into())
+                },
+                || Ok(end.clone()),
+                &mut is_cancelled,
+                from_height == 0,
+                batch_limit,
+                |_, _| Ok(()),
             );
             scan_result.map_err(WalletServiceError::Rescan)
         })();
@@ -708,9 +731,7 @@ impl WalletService {
             return Err(self.fail_rescan(from_height, error));
         }
         if let Err(error) =
-            self.set_rescan_state_if_active(&RescanState::Idle, from_height, &mut || {
-                cancellation.borrow_mut()()
-            })
+            self.set_rescan_state_if_active(&RescanState::Idle, from_height, &mut is_cancelled)
         {
             return Err(self.fail_rescan(from_height, error.into()));
         }
@@ -724,25 +745,19 @@ impl WalletService {
     }
 
     fn cursor_for_height(
-        &self,
+        read: &dyn WalletRead,
         height: u32,
     ) -> Result<crate::chain::ChainCursor, WalletServiceError> {
         if height == 0 {
             return Ok(ChainCursor::genesis());
         }
-        let cursor = self.store.read()?.scan_cursor()?.ok_or_else(|| {
+        let cursor = read.scan_cursor()?.ok_or_else(|| {
             WalletServiceError::InvalidRequest("wallet scan cursor is missing".to_string())
         })?;
         if cursor.height != height {
-            let header_id = self
-                .store
-                .read()?
-                .chain_index_header(height)?
-                .ok_or_else(|| {
-                    WalletServiceError::InvalidRequest(format!(
-                        "rescan boundary {height} is missing"
-                    ))
-                })?;
+            let header_id = read.chain_index_header(height)?.ok_or_else(|| {
+                WalletServiceError::InvalidRequest(format!("rescan boundary {height} is missing"))
+            })?;
             return Ok(ChainCursor { height, header_id });
         }
         let header_id = cursor.header_id.ok_or_else(|| {
@@ -756,8 +771,9 @@ impl WalletService {
         initial_cursor: ChainCursor,
         first_height: u32,
         last_height: u32,
-    ) -> Result<Vec<(u32, RescanBlock)>, WalletServiceError> {
-        let mut result: Vec<(u32, RescanBlock)> = Vec::new();
+        scanner: &BlockScanner,
+    ) -> Result<Vec<ScannedBlock>, WalletServiceError> {
+        let mut result = Vec::with_capacity((last_height - (first_height - 1)) as usize);
         let mut next_height = first_height;
         let mut cursor = initial_cursor;
         while next_height <= last_height {
@@ -790,6 +806,12 @@ impl WalletService {
                     format!("chain returned no block at wallet rescan height {next_height}"),
                 )));
             }
+            if blocks.len() > remaining.min(MAX_BLOCKS_PER_REQUEST) as usize {
+                return Err(ChainClientError::Failure(
+                    "chain returned more blocks than requested".to_owned(),
+                )
+                .into());
+            }
             let mut expected_height = next_height;
             let mut expected_parent = (cursor.height > 0).then_some(cursor.header_id);
             let mut last_block_id = None;
@@ -812,8 +834,11 @@ impl WalletService {
                 }
                 expected_parent = Some(block.block_id);
                 last_block_id = Some(block.block_id);
-                result.push((block.height, self.convert_block(block)?));
-                expected_height = expected_height.saturating_add(1);
+                result.push(scanner.scan(block)?);
+                if expected_height == last_height {
+                    return Ok(result);
+                }
+                expected_height += 1;
             }
             let Some(last_block_id) = last_block_id else {
                 return Err(WalletServiceError::Chain(ChainClientError::Failure(
@@ -830,70 +855,99 @@ impl WalletService {
     }
 
     pub fn convert_block(&self, block: ChainBlock) -> Result<RescanBlock, WalletServiceError> {
-        let transactions = block
-            .transactions
-            .into_iter()
-            .map(|transaction| {
-                let modifier_id = ModifierId::from_bytes(transaction.tx_id);
-                let outputs = transaction
-                    .outputs
-                    .into_iter()
-                    .filter_map(|output| {
-                        let read = crate::chain::read_chain_box(&output.bytes, &output.box_id)
-                            .map_err(|error| {
-                                WalletServiceError::InvalidRequest(format!(
-                                    "decode output {} of transaction {}: {error}",
-                                    hex::encode(output.box_id),
-                                    hex::encode(transaction.tx_id)
-                                ))
-                            });
-                        let ergo_box = match read {
-                            Ok(read) => read?,
-                            Err(error) => return Some(Err(error)),
-                        };
-                        if ergo_box.transaction_id != modifier_id || ergo_box.index != output.index
-                        {
-                            return Some(Err(WalletServiceError::InvalidRequest(format!(
-                                "chain output identity mismatch at {}:{}",
-                                hex::encode(transaction.tx_id),
-                                output.index
-                            ))));
-                        }
-                        Some(Ok(OwnedBlockOutput {
-                            box_id: output.box_id,
-                            output_index: output.index,
-                            ergo_tree_bytes: ergo_box.candidate.ergo_tree_bytes().to_vec(),
-                            value: ergo_box.candidate.value,
-                            assets: ergo_box
-                                .candidate
-                                .tokens
-                                .iter()
-                                .map(|token| (*token.token_id.as_bytes(), token.amount))
-                                .collect(),
-                            miner_reward_pubkey:
-                                ergo_wallet::proving::miner_reward::extract_miner_reward_pubkey(
-                                    ergo_box.candidate.ergo_tree_bytes(),
-                                ),
-                            box_bytes: output.bytes,
-                        }))
-                    })
-                    .collect::<Result<Vec<_>, WalletServiceError>>()?;
-                Ok(RescanTx {
-                    tx_id: transaction.tx_id,
-                    inputs: transaction
-                        .inputs
-                        .into_iter()
-                        .map(|input| input.box_id)
-                        .collect(),
-                    outputs,
-                })
-            })
-            .collect::<Result<Vec<_>, WalletServiceError>>()?;
-        Ok(RescanBlock {
-            block_id: block.block_id,
-            txs: transactions,
-        })
+        Ok(convert_block(block, None)?.block)
     }
+}
+
+/// Without a scanner the public conversion API returns every readable output,
+/// as required by address-index backfill. A scan can discard unrelated scripts,
+/// tokens and serialized bytes immediately, before buffering the next block.
+fn convert_block(
+    block: ChainBlock,
+    scanner: Option<&BlockScanner>,
+) -> Result<ScannedBlock, WalletServiceError> {
+    let matcher = scanner.and_then(|s| s.matcher.as_ref());
+    let mut records = matcher.map(|_| Vec::new());
+    let mut txs = Vec::with_capacity(block.transactions.len());
+    for transaction in block.transactions {
+        let tx_id = transaction.tx_id;
+        let modifier_id = ModifierId::from_bytes(tx_id);
+        let mut outputs = Vec::new();
+        for output in transaction.outputs {
+            let Some(ergo_box) = crate::chain::read_chain_box(&output.bytes, &output.box_id)
+                .map_err(|error| {
+                    WalletServiceError::InvalidRequest(format!(
+                        "decode output {} of transaction {}: {error}",
+                        hex::encode(output.box_id),
+                        hex::encode(tx_id)
+                    ))
+                })?
+            else {
+                continue;
+            };
+            if ergo_box.transaction_id != modifier_id || ergo_box.index != output.index {
+                return Err(WalletServiceError::InvalidRequest(format!(
+                    "chain output identity mismatch at {}:{}",
+                    hex::encode(tx_id),
+                    output.index
+                )));
+            }
+            let tree = ergo_box.candidate.ergo_tree_bytes();
+            let reward = ergo_wallet::proving::miner_reward::extract_miner_reward_pubkey(tree);
+            let owned = scanner.is_none_or(|s| match reward {
+                Some(pk) => s.reward_keys.contains(&pk),
+                None => s.trees.contains(tree),
+            });
+            let mut bytes = output.bytes;
+            if let (Some(matcher), Some(records)) = (matcher, &mut records) {
+                let scan_ids = matcher.registry().matching_scan_ids(&ergo_box);
+                if !scan_ids.is_empty() {
+                    records.push(crate::wallet::ScanMatchRecord {
+                        box_id: output.box_id,
+                        scan_ids,
+                        inclusion_height: block.height,
+                        creation_out_index: output.index,
+                        box_bytes: if owned {
+                            bytes.clone()
+                        } else {
+                            std::mem::take(&mut bytes)
+                        },
+                    });
+                } else if !owned {
+                    continue;
+                }
+            } else if !owned {
+                continue;
+            }
+            outputs.push(OwnedBlockOutput {
+                box_id: output.box_id,
+                output_index: output.index,
+                ergo_tree_bytes: tree.to_vec(),
+                value: ergo_box.candidate.value,
+                assets: ergo_box
+                    .candidate
+                    .tokens
+                    .iter()
+                    .map(|t| (*t.token_id.as_bytes(), t.amount))
+                    .collect(),
+                miner_reward_pubkey: reward,
+                box_bytes: bytes,
+            });
+        }
+        txs.push(RescanTx {
+            tx_id,
+            inputs: transaction.inputs.into_iter().map(|i| i.box_id).collect(),
+            outputs,
+        });
+    }
+    Ok(ScannedBlock {
+        height: block.height,
+        block: RescanBlock {
+            block_id: block.block_id,
+            txs,
+        },
+        records,
+    })
 }
 
 fn map_rescan_error(error: RescanError) -> WalletServiceError {
@@ -1715,6 +1769,13 @@ mod tests {
             blocks: Vec::new(),
         });
         let service = WalletService::new(store, chain);
+        // The store rejects every writer. A sync at this exact tip is read-only.
+        let idle = service.sync_default().unwrap();
+        assert!(idle.completed);
+        assert_eq!(
+            (idle.from_height, idle.to_height, idle.blocks_processed),
+            (5, 4, 0)
+        );
         assert_eq!(
             service.confirmed_balance().unwrap().confirmed_nano_ergs,
             100
@@ -1737,8 +1798,7 @@ mod tests {
         assert_eq!(service.status().unwrap().wallet_height, 4);
     }
 
-    #[test]
-    fn service_rescan_rebuilds_registered_scan_rows() {
+    fn scan_fixture() -> (Arc<dyn WalletStore>, ChainBlock) {
         use ergo_primitives::digest::ModifierId;
         use ergo_ser::ergo_box::{serialize_ergo_box, ErgoBox, ErgoBoxCandidate};
         use ergo_ser::ergo_tree::ErgoTree;
@@ -1797,9 +1857,9 @@ mod tests {
         };
         let bytes = serialize_ergo_box(&ergo_box).unwrap();
         let box_id = *ergo_box.box_id().unwrap().as_bytes();
-        let chain = Arc::new(FakeChain {
-            tip: CommittedTip::new(1, [1; 32]),
-            blocks: vec![ChainBlock {
+        (
+            store,
+            ChainBlock {
                 block_id: [1; 32],
                 height: 1,
                 parent_id: [0; 32],
@@ -1814,12 +1874,86 @@ mod tests {
                     }],
                     bytes: None,
                 }],
+            },
+        )
+    }
+
+    #[test]
+    fn service_rescan_rebuilds_registered_scan_rows() {
+        let (store, block) = scan_fixture();
+        let output = &block.transactions[0].outputs[0];
+        let box_id = output.box_id;
+        let bytes = output.bytes.clone();
+        let spend = ChainBlock {
+            block_id: [2; 32],
+            height: 2,
+            parent_id: block.block_id,
+            header_bytes: Vec::new(),
+            transactions: vec![ChainTransaction {
+                tx_id: [8; 32],
+                inputs: vec![crate::chain::ChainInput { box_id, index: 0 }],
+                outputs: Vec::new(),
+                bytes: None,
             }],
+        };
+        let chain = Arc::new(FakeChain {
+            tip: CommittedTip::new(2, [2; 32]),
+            blocks: vec![block, spend],
         });
         let service = WalletService::new(store.clone(), chain);
         let report = service.rescan_full().unwrap();
-        assert_eq!(report.blocks_processed, 1);
-        assert_eq!(store.read().unwrap().scan_boxes(11).unwrap().len(), 1);
+        assert_eq!(report.blocks_processed, 2);
+        let read = store.read().unwrap();
+        assert!(read.all_boxes().unwrap().is_empty());
+        let boxes = read.scan_boxes(11).unwrap();
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(boxes[0].box_bytes, bytes);
+        assert!(matches!(
+            boxes[0].status,
+            crate::wallet::ScanBoxStatus::Spent { spent_at: 2, .. }
+        ));
+        let txs = read.scan_transactions(11).unwrap();
+        assert_eq!(txs.len(), 2);
+        assert_eq!(txs[0].created, [box_id]);
+        assert_eq!(txs[1].spent, [box_id]);
+    }
+
+    #[test]
+    fn scanner_checks_unrelated_outputs_and_keeps_bytes_for_both_owners() {
+        let (store, block) = scan_fixture();
+        let mut scanner = BlockScanner::load(store.read().unwrap().as_ref(), false).unwrap();
+        let unrelated = scanner.scan(block.clone()).unwrap();
+        assert!(unrelated.block.txs[0].outputs.is_empty());
+        assert!(unrelated.records.is_none());
+
+        let mut bad_id = block.clone();
+        bad_id.transactions[0].outputs[0].box_id[0] ^= 1;
+        assert!(matches!(
+            scanner.scan(bad_id),
+            Err(WalletServiceError::InvalidRequest(_))
+        ));
+        let mut bad_index = block.clone();
+        bad_index.transactions[0].outputs[0].index += 1;
+        assert!(matches!(
+            scanner.scan(bad_index),
+            Err(WalletServiceError::InvalidRequest(_))
+        ));
+        let mut bad_tx = block.clone();
+        bad_tx.transactions[0].tx_id[0] ^= 1;
+        assert!(matches!(
+            scanner.scan(bad_tx),
+            Err(WalletServiceError::InvalidRequest(_))
+        ));
+
+        let full = convert_block(block.clone(), None).unwrap();
+        let output = &full.block.txs[0].outputs[0];
+        scanner.trees.insert(output.ergo_tree_bytes.clone());
+        scanner.matcher = BlockScanner::load(store.read().unwrap().as_ref(), true)
+            .unwrap()
+            .matcher;
+        let both = scanner.scan(block).unwrap();
+        assert_eq!(both.block.txs[0].outputs[0].box_bytes, output.box_bytes);
+        assert_eq!(both.records.unwrap()[0].box_bytes, output.box_bytes);
     }
 
     #[test]
@@ -1845,6 +1979,30 @@ mod tests {
         let service = WalletService::new(store.clone(), chain);
         service.rescan_full().unwrap();
         assert!(store.read().unwrap().scan_boxes(11).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bounded_genesis_rebuild_publishes_an_empty_cursor_without_fetching() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(RedbWalletStore::open_standalone(dir.path().join("wallet.redb")).unwrap());
+        let cursors = Arc::new(Mutex::new(Vec::new()));
+        let chain = Arc::new(RecordingChain {
+            inner: FakeChain {
+                tip: CommittedTip::new(0, [0; 32]),
+                blocks: Vec::new(),
+            },
+            cursors: cursors.clone(),
+        });
+        let service = WalletService::new(store.clone(), chain);
+        let report = service.rescan(0, 1).unwrap();
+        assert!(report.completed);
+        assert_eq!((report.to_height, report.blocks_processed), (0, 0));
+        assert!(cursors.lock().unwrap().is_empty());
+        let read = store.read().unwrap();
+        assert_eq!(read.scan_cursor().unwrap().unwrap().height, 0);
+        assert!(!read.scan_invalidated().unwrap());
+        assert_eq!(read.rescan_state().unwrap(), RescanState::Idle);
     }
 
     #[test]

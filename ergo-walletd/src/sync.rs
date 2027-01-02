@@ -1,15 +1,12 @@
 #![allow(clippy::result_large_err)]
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ergo_ser::address::build_p2pk_tree_bytes;
-use ergo_wallet_service::wallet::scan::{RescanBlock, ScanRescanMatcher, WalletScanMatcher};
 use ergo_wallet_service::{
-    ChainBlock, ChainClientError, ChainCursor, CommittedTip, RescanState, ScanMatchRecord,
-    WalletService, WalletServiceError, WalletStoreError,
+    ChainBlock, ChainClientError, ChainCursor, CommittedTip, RescanState, WalletService,
+    WalletServiceError, WalletStoreError,
 };
 use thiserror::Error;
 
@@ -159,6 +156,7 @@ pub struct StandaloneSyncer {
 struct SyncStart {
     cursor: ChainCursor,
     rebuild: bool,
+    idle: bool,
     from_height: u32,
 }
 
@@ -222,13 +220,13 @@ impl StandaloneSyncer {
 
     /// Whether a pass has anything to match blocks against: a tracked key or a
     /// registered `/scan/*` rule. These are exactly the inputs of the matcher
-    /// (`tracked_keys` and `WalletScanMatcher::from_store`); watch-only
+    /// (`WalletService::block_scanner`); watch-only
     /// accounts are tracked keys too, so no other table counts. A caller that
     /// finds nothing skips the pass: it would fetch the chain to match
     /// nothing, and would create a cursor that a later first key must reset.
     pub fn has_tracking(&self) -> Result<bool, SyncError> {
         let read = self.service.store().read()?;
-        Ok(!read.tracked_pubkeys_with_paths()?.is_empty() || read.registered_scan_count()? > 0)
+        Ok(!read.validated_tracked_pubkeys()?.is_empty() || read.registered_scan_count()? > 0)
     }
 
     /// One pass. A fault that passes leaves the durable state as it was, for the
@@ -306,6 +304,9 @@ impl StandaloneSyncer {
         // `Running` with the post-rewind `from_height`, so this stays true
         // across them.
         let mut running_published = false;
+        // Seed mode holds the engine lock for this pass. Descriptor mode
+        // has fixed tracking. Refresh on every new pass, never across one.
+        let mut scanner = None;
 
         loop {
             self.check_cancelled()?;
@@ -322,8 +323,16 @@ impl StandaloneSyncer {
                 full_rebuild = false;
             }
             if cursor.height == tip.height && cursor.header_id == tip.header_id {
-                self.finish_rebuild(rebuild_origin)?;
-                self.persist_state(RescanState::Idle)?;
+                if rebuild_origin || running_published || !start.idle {
+                    // Publish completion and release the invalidation fence
+                    // atomically. An idle poll needs no transaction.
+                    let mut write = self.service.store().begin_write()?;
+                    if rebuild_origin {
+                        write.finish_rescan(0)?;
+                    }
+                    write.set_rescan_state(&RescanState::Idle)?;
+                    write.commit()?;
+                }
                 return Ok(SyncReport {
                     from_height,
                     wallet_height: cursor.height,
@@ -416,23 +425,26 @@ impl StandaloneSyncer {
                         continue;
                     }
                     self.note_page(&forward.blocks);
-                    let (tracked_trees, cached_pubkeys) = self.tracked_keys()?;
-                    let matcher = WalletScanMatcher::from_store(self.service.store().as_ref())?;
+                    let scanner = match &scanner {
+                        Some(scanner) => scanner,
+                        None => {
+                            scanner.insert(self.service.block_scanner().map_err(
+                                |error| match error {
+                                    WalletServiceError::Store(error) => SyncError::Store(error),
+                                    error => SyncError::Protocol(error.to_string()),
+                                },
+                            )?)
+                        }
+                    };
                     for block in forward.blocks {
                         self.check_cancelled()?;
                         let height = block.height;
-                        let rescan_block = self.service.convert_block(block).map_err(|error| {
+                        let header_id = block.block_id;
+                        let scanned = scanner.scan(block).map_err(|error| {
                             SyncError::Protocol(format!("block conversion failed: {error}"))
                         })?;
-                        let records = scan_records(&matcher, height, &rescan_block)?;
                         let mut write = self.service.store().begin_write()?;
-                        write.apply_rescan_block(
-                            height,
-                            &tracked_trees,
-                            &cached_pubkeys,
-                            &rescan_block,
-                            records.as_deref(),
-                        )?;
+                        scanner.apply(write.as_mut(), &scanned)?;
                         self.check_cancelled()?;
                         write.commit()?;
                         #[cfg(test)]
@@ -444,10 +456,7 @@ impl StandaloneSyncer {
                                 "injected post-commit failure".to_string(),
                             ));
                         }
-                        cursor = ChainCursor {
-                            height,
-                            header_id: rescan_block.block_id,
-                        };
+                        cursor = ChainCursor { height, header_id };
                         processed = processed.saturating_add(1);
                         if processed >= self.config.batch {
                             break;
@@ -605,15 +614,18 @@ impl StandaloneSyncer {
     fn initial_cursor(&self) -> Result<SyncStart, SyncError> {
         let read = self.service.store().read()?;
         let invalidated = read.scan_invalidated()?;
+        let idle = matches!(read.rescan_state()?, RescanState::Idle);
         let cursor = read.scan_cursor()?;
         drop(read);
         match cursor {
             None => Ok(SyncStart {
+                idle,
                 cursor: ChainCursor::genesis(),
                 rebuild: true,
                 from_height: 0,
             }),
             Some(cursor) if cursor.height == 0 && cursor.header_id.is_none() => Ok(SyncStart {
+                idle,
                 cursor: ChainCursor::genesis(),
                 rebuild: invalidated,
                 from_height: 0,
@@ -623,6 +635,7 @@ impl StandaloneSyncer {
                     SyncError::Protocol("positive wallet cursor has no header identity".to_string())
                 })?;
                 Ok(SyncStart {
+                    idle,
                     cursor: ChainCursor {
                         height: cursor.height,
                         header_id,
@@ -665,11 +678,7 @@ impl StandaloneSyncer {
             return Ok(None);
         };
         let read = self.service.store().read()?;
-        let keys: Vec<(u64, [u8; 33])> = read
-            .tracked_pubkeys_with_paths()?
-            .into_iter()
-            .map(|(index, pubkey, _)| (index, pubkey))
-            .collect();
+        let keys = read.validated_tracked_pubkeys()?;
         let has_scans = read.registered_scan_count()? > 0;
         drop(read);
         if keys.is_empty() || has_scans {
@@ -711,22 +720,6 @@ impl StandaloneSyncer {
             "wallet history restored from the node's address index"
         );
         Ok(Some(report.cursor))
-    }
-
-    fn finish_rebuild(&self, was_rebuild: bool) -> Result<(), SyncError> {
-        if !was_rebuild {
-            return Ok(());
-        }
-        let read = self.service.store().read()?;
-        let invalidated = read.scan_invalidated()?;
-        drop(read);
-        if !invalidated {
-            return Ok(());
-        }
-        let mut write = self.service.store().begin_write()?;
-        write.finish_rescan(0)?;
-        write.commit()?;
-        Ok(())
     }
 
     fn tip(&self) -> Result<CommittedTip, SyncError> {
@@ -812,23 +805,6 @@ impl StandaloneSyncer {
             .min(current.saturating_mul(2))
             .clamp(1, self.config.page);
         self.page.store(next, Ordering::SeqCst);
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn tracked_keys(&self) -> Result<(BTreeSet<Vec<u8>>, BTreeMap<u64, [u8; 33]>), SyncError> {
-        let read = self.service.store().read()?;
-        let tracked = read.tracked_pubkeys_with_paths()?;
-        drop(read);
-        let mut trees = BTreeSet::new();
-        let mut pubkeys = BTreeMap::new();
-        for (index, pubkey, _) in tracked {
-            let tree = build_p2pk_tree_bytes(&pubkey).map_err(|error| {
-                SyncError::Protocol(format!("tracked public key {index} is invalid: {error:?}"))
-            })?;
-            trees.insert(tree);
-            pubkeys.insert(index, pubkey);
-        }
-        Ok((trees, pubkeys))
     }
 
     fn persist_state(&self, state: RescanState) -> Result<(), SyncError> {
@@ -1044,53 +1020,12 @@ fn validate_block(cursor: &ChainCursor, block: &ChainBlock) -> Result<(), SyncEr
     Ok(())
 }
 
-fn scan_records(
-    matcher: &WalletScanMatcher,
-    height: u32,
-    block: &RescanBlock,
-) -> Result<Option<Vec<ScanMatchRecord>>, SyncError> {
-    if matcher.registry().is_empty() {
-        return Ok(None);
-    }
-    let mut bytes = Vec::new();
-    let mut metadata = Vec::new();
-    for transaction in &block.txs {
-        for output in &transaction.outputs {
-            bytes.push(output.box_bytes.as_slice());
-            metadata.push((output.box_id, output.output_index));
-        }
-    }
-    let matches = matcher
-        .match_boxes(&bytes)
-        .map_err(|reason| SyncError::Protocol(format!("scan matcher failed: {reason}")))?;
-    if matches.len() != bytes.len() {
-        return Err(SyncError::Protocol(
-            "scan matcher returned the wrong result count".to_string(),
-        ));
-    }
-    Ok(Some(
-        metadata
-            .into_iter()
-            .zip(matches)
-            .zip(bytes)
-            .filter(|((_, scan_ids), _)| !scan_ids.is_empty())
-            .map(
-                |(((box_id, output_index), scan_ids), box_bytes)| ScanMatchRecord {
-                    box_id,
-                    scan_ids,
-                    box_bytes: box_bytes.to_vec(),
-                    inclusion_height: height,
-                    creation_out_index: output_index,
-                },
-            )
-            .collect(),
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ergo_wallet_service::wallet::scan::RescanBlock;
     use ergo_wallet_service::{ChainClient, RedbWalletStore, WalletStore};
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone)]
@@ -1267,6 +1202,42 @@ mod tests {
             Some([2; 32])
         );
         assert!(!read.scan_invalidated().unwrap());
+    }
+
+    #[test]
+    fn an_idle_poll_does_not_open_a_write_transaction() {
+        use ergo_wallet_service::{WalletRead, WalletWrite};
+
+        struct ReadOnly(Arc<dyn WalletStore>);
+        impl WalletStore for ReadOnly {
+            fn begin_read(&self) -> Result<Box<dyn WalletRead>, WalletStoreError> {
+                self.0.begin_read()
+            }
+            fn begin_write(&self) -> Result<Box<dyn WalletWrite>, WalletStoreError> {
+                panic!("an idle poll must not rewrite the rescan state")
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let tip = CommittedTip::new(1, [1; 32]);
+        let mut syncer = syncer(
+            &dir,
+            vec![ergo_wallet_service::BlocksSinceResponse::Forward(
+                ergo_wallet_service::ForwardBlocksSince {
+                    tip: tip.clone(),
+                    blocks: vec![block(1, 0)],
+                },
+            )],
+            tip,
+        );
+        assert!(syncer.sync_once().unwrap().completed);
+        syncer.service = Arc::new(WalletService::new(
+            Arc::new(ReadOnly(syncer.service.store().clone())),
+            syncer.service.chain().clone(),
+        ));
+        let report = syncer.sync_once().unwrap();
+        assert!(report.completed);
+        assert_eq!(report.blocks_processed, 0);
     }
 
     #[test]

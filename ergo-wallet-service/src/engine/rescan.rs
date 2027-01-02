@@ -13,7 +13,7 @@
 //! (or cursor) a restart interrupted.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ergo_wallet_protocol::WalletAdminError;
@@ -439,9 +439,7 @@ impl RebuildRescan {
             tip_h,
             scan_matcher,
         } = self;
-        let reached_height = Arc::new(AtomicU32::new(start_h));
-        let reached_for_block = reached_height.clone();
-        let reached_for_tip = reached_height.clone();
+        let reached_height = std::cell::Cell::new(start_h);
         let mut flags = flags;
         flags.start();
         let generation = flags.generation;
@@ -462,13 +460,13 @@ impl RebuildRescan {
             |height| {
                 let result = chain.read_block_at(height);
                 if matches!(&result, Ok(Some(_))) {
-                    reached_for_block.store(height, Ordering::SeqCst);
+                    reached_height.set(height);
                 }
                 result
             },
             || {
                 chain.tip_height().map_err(|e| RescanReadError::Storage {
-                    height: reached_for_tip.load(Ordering::SeqCst),
+                    height: reached_height.get(),
                     source: WalletStoreError::decode(e.to_string()),
                 })
             },
@@ -630,7 +628,7 @@ impl WalletEngine {
         let (trees, pks) = {
             let state = self.state.read();
             (
-                state.tracked_p2pk_trees().iter().cloned().collect(),
+                state.tracked_p2pk_trees().clone(),
                 state.cached_pubkeys().clone(),
             )
         };
@@ -749,10 +747,11 @@ fn rescan_tip(chain: &dyn WalletChainAccess) -> Result<u32, WalletAdminError> {
             "chain block-read history is unavailable at height 1".into(),
         ));
     }
-    if chain
-        .read_block_at(tip)
-        .map_err(map_rescan_read_error)?
-        .is_none()
+    if tip != 1
+        && chain
+            .read_block_at(tip)
+            .map_err(map_rescan_read_error)?
+            .is_none()
     {
         return Err(WalletAdminError::RescanUnavailable(format!(
             "chain tip block is unavailable at height {tip}"
@@ -907,14 +906,10 @@ pub fn recover_interrupted_rescan(
         let invalidated = read.scan_invalidated()?;
         let cursor = read.scan_cursor()?;
         let committed_tip = read.committed_tip()?.map(|(height, _)| height);
-        let tracked_count = read.tracked_pubkeys_with_paths()?.len();
-        let box_count = read.all_boxes()?.len();
-        let transaction_count = read.all_transactions()?.len();
+        let has_keys = !read.validated_tracked_pubkeys()?.is_empty();
+        let has_history = read.has_wallet_history()?;
         let registered_scan_count = read.registered_scan_count()?;
-        let has_wallet_facts = tracked_count > 0
-            || box_count > 0
-            || transaction_count > 0
-            || registered_scan_count > 0;
+        let has_wallet_facts = has_keys || has_history || registered_scan_count > 0;
         let cursor_behind = has_wallet_facts
             && cursor.is_some_and(|cursor| {
                 committed_tip.is_some_and(|tip_height| cursor.height < tip_height)

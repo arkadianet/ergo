@@ -22,7 +22,8 @@ use crate::scan::{
     Scan, ScanRegister, ScanRegistry, ScanRequest, ScanningPredicate, WalletInteraction,
     MAX_SCAN_NAME_LENGTH, MINING_SCAN_ID, PAYMENTS_SCAN_ID,
 };
-use crate::wallet::store::WalletStoreError;
+use crate::wallet::reader::ReservedScanBox;
+use crate::wallet::store::{WalletRead, WalletStoreError};
 #[cfg(test)]
 use crate::wallet::tables::*;
 use crate::wallet::types::{BoxProvenance, BoxStatus, ScanBoxStatus};
@@ -122,11 +123,12 @@ impl WalletEngine {
         filter: ScanBoxFilter,
     ) -> Result<Vec<ScanBoxEntry>, WalletAdminError> {
         self.require_valid_scan()?;
-        read_wallet_boxes(
+        read_owned_boxes(
             self.store.as_ref(),
-            unspent_only,
+            None,
+            OwnedView::Wallet { unspent_only },
             &filter,
-            self.mempool.as_ref(),
+            Some(self.mempool.as_ref()),
         )
     }
 
@@ -135,19 +137,9 @@ impl WalletEngine {
         &self,
         box_ids: &[String],
     ) -> Result<Vec<ScanBoxEntry>, WalletAdminError> {
-        let every = ScanBoxFilter {
-            limit: i32::MAX,
-            ..Default::default()
-        };
-        let mut boxes: std::collections::HashMap<_, _> = self
-            .wallet_boxes(true, every)?
-            .into_iter()
-            .map(|entry| (entry.box_id.clone(), entry))
-            .collect();
-        box_ids
-            .iter()
-            .map(|id| boxes.remove(id).ok_or(WalletAdminError::BoxNotFound))
-            .collect()
+        self.require_valid_scan()?;
+        let read = self.store.read().map_err(internal)?;
+        selected_boxes(read.as_ref(), box_ids)
     }
 
     /// One page of a registered scan's transactions: those in blocks, then those
@@ -195,7 +187,11 @@ impl WalletEngine {
         skipped: usize,
         room: usize,
     ) -> Result<Vec<PoolTransaction>, WalletAdminError> {
-        let registry = load_registry(self.store.as_ref())?;
+        if room == 0 {
+            return Ok(Vec::new());
+        }
+        let read = self.store.read().map_err(internal)?;
+        let registry = registry_in(read.as_ref())?;
         let mut ids: std::collections::BTreeSet<[u8; 32]> = self
             .mempool
             .pool_outputs()
@@ -204,7 +200,6 @@ impl WalletEngine {
             .map(|output| *output.transaction_id.as_bytes())
             .collect();
         if !ids.is_empty() {
-            let read = self.store.read().map_err(internal)?;
             for row in read.scan_transactions(scan_id).map_err(internal)? {
                 ids.remove(&row.tx_id);
             }
@@ -252,11 +247,7 @@ impl WalletEngine {
     }
 }
 
-/// Owns a registry snapshot for a `/wallet/rescan`, implementing the rescan's
-/// `ScanRescanMatcher`: it parses each serialized output box and matches it
-/// against the registered scan rules with the same
-/// `ScanRegistry::matching_scan_ids` live sync uses, so a rescan reproduces
-/// live scan tracking exactly.
+/// Registry recovery must distinguish bad data from transient read errors.
 #[derive(Debug, Error)]
 pub(crate) enum ScanRegistryLoadError {
     #[error("corrupt scan registry: {0}")]
@@ -265,28 +256,10 @@ pub(crate) enum ScanRegistryLoadError {
     Read(String),
 }
 
-pub(crate) struct RescanScanMatcher {
-    registry: Option<ScanRegistry>,
-}
+pub(crate) use crate::wallet::WalletScanMatcher as RescanScanMatcher;
 
 pub(crate) fn empty_rescan_matcher() -> RescanScanMatcher {
-    RescanScanMatcher { registry: None }
-}
-
-impl crate::wallet::scan::ScanRescanMatcher for RescanScanMatcher {
-    fn match_boxes(&self, boxes: &[&[u8]]) -> Result<Vec<Vec<u16>>, String> {
-        let Some(registry) = &self.registry else {
-            return Ok(vec![Vec::new(); boxes.len()]);
-        };
-        boxes
-            .iter()
-            .map(|bytes| {
-                Ok(crate::chain::read_output_for_scans(bytes)?
-                    .map(|b| registry.matching_scan_ids(&b))
-                    .unwrap_or_default())
-            })
-            .collect()
-    }
+    RescanScanMatcher::empty()
 }
 
 /// Build a rescan scan-matcher snapshot. Registry decode failures are
@@ -308,13 +281,7 @@ pub(crate) fn build_rescan_matcher_from_store(
 }
 
 fn build_rescan_matcher_from_registry(registry: ScanRegistry) -> Option<RescanScanMatcher> {
-    if registry.list().is_empty() {
-        None
-    } else {
-        Some(RescanScanMatcher {
-            registry: Some(registry),
-        })
-    }
+    (!registry.is_empty()).then(|| RescanScanMatcher::from_registry(registry))
 }
 
 /// Convert the opaque API request to the domain `ScanRequest`. A malformed
@@ -363,41 +330,13 @@ fn load_registry_from_store_classified(
     let read = store
         .read()
         .map_err(|error| ScanRegistryLoadError::Read(error.to_string()))?;
-    let snapshot = read
-        .scan_registry()
-        .map_err(classify_registry_store_error)?;
-    let mut scans = Vec::new();
-    let mut embedded_ids = std::collections::BTreeSet::new();
-    for stored in snapshot.scans {
-        let scan: Scan = serde_json::from_slice::<Scan>(&stored.json)
-            .map_err(|error| ScanRegistryLoadError::Corrupt(error.to_string()))?;
-        scan.tracking_rule.validate().map_err(|error| {
-            ScanRegistryLoadError::Corrupt(format!("invalid tracking rule: {error}"))
-        })?;
-        if !embedded_ids.insert(scan.scan_id) {
-            return Err(ScanRegistryLoadError::Corrupt(format!(
-                "duplicate embedded scan id {}",
-                scan.scan_id
-            )));
-        }
-        if scan.scan_id <= PAYMENTS_SCAN_ID {
-            return Err(ScanRegistryLoadError::Corrupt(format!(
-                "reserved or invalid scan id {}",
-                scan.scan_id
-            )));
-        }
-        if scan.scan_id != stored.id {
-            return Err(ScanRegistryLoadError::Corrupt(format!(
-                "scan key {} does not match embedded scanId {}",
-                stored.id, scan.scan_id
-            )));
-        }
-        scans.push(scan);
-    }
-    Ok(ScanRegistry::from_persisted(
-        scans,
-        snapshot.last_used_id.unwrap_or(PAYMENTS_SCAN_ID),
-    ))
+    crate::wallet::scan::read_registry(read.as_ref()).map_err(classify_registry_store_error)
+}
+
+fn registry_in(read: &dyn crate::wallet::WalletRead) -> Result<ScanRegistry, WalletAdminError> {
+    crate::wallet::scan::read_registry(read)
+        .map_err(classify_registry_store_error)
+        .map_err(internal)
 }
 
 fn register_impl_with_store(
@@ -703,11 +642,11 @@ pub(crate) fn scan_transactions_impl(
         return Ok(Default::default());
     }
     require_user_scan_id(scan_id)?;
-    if scan_id > PAYMENTS_SCAN_ID && load_registry(store)?.get(scan_id).is_none() {
+    let read = store.read().map_err(internal)?;
+    if registry_in(read.as_ref())?.get(scan_id).is_none() {
         return Ok(Default::default());
     }
 
-    let read = store.read().map_err(internal)?;
     let records = read.scan_transactions(scan_id).map_err(internal)?;
 
     // Table order is (height, tx_id) ascending. Single pass: count every
@@ -755,14 +694,14 @@ pub(super) fn scans_of(
 
 /// The wallet's keys, to classify a pool box the way a block's boxes are.
 struct OwnKeys {
-    pubkeys: Vec<[u8; 33]>,
+    pubkeys: std::collections::HashSet<[u8; 33]>,
     trees: std::collections::HashSet<Vec<u8>>,
 }
 
 impl OwnKeys {
     fn read(read: &dyn crate::wallet::store::WalletRead) -> Result<Self, WalletAdminError> {
-        let tracked = read.tracked_pubkeys_with_paths().map_err(internal)?;
-        let pubkeys: Vec<_> = tracked.into_iter().map(|(_, pk, _)| pk).collect();
+        let tracked = read.validated_tracked_pubkeys().map_err(internal)?;
+        let pubkeys: std::collections::HashSet<_> = tracked.into_iter().map(|(_, pk)| pk).collect();
         let trees = pubkeys
             .iter()
             .filter_map(|pk| ergo_ser::address::build_p2pk_tree_bytes(pk).ok())
@@ -793,49 +732,12 @@ impl OwnKeys {
     }
 }
 
-/// The wallet's own boxes for `/wallet/boxes` and `/wallet/boxes/unspent`:
-/// payments, and mining rewards that can be spent. Immature rewards are listed
-/// by scan 9 only, as in the Scala node.
-fn read_wallet_boxes(
-    store: &dyn crate::wallet::WalletStore,
-    unspent_only: bool,
-    filter: &ScanBoxFilter,
-    mempool: &dyn MempoolOverlay,
-) -> Result<Vec<ScanBoxEntry>, WalletAdminError> {
-    let whole = ScanBoxFilter {
-        limit: i32::MAX,
-        offset: 0,
-        ..filter.clone()
-    };
-    let mut entries = Vec::new();
-    for want_spent in [false, true] {
-        if want_spent && unspent_only {
-            continue;
-        }
-        for mining in [false, true] {
-            entries.extend(read_reserved_scan_boxes(
-                store,
-                None,
-                mining,
-                want_spent,
-                &whole,
-                Some(mempool),
-            )?);
-        }
-    }
-    entries.retain(|entry| !entry.immature);
-    if unspent_only && filter.min_confirmations == -1 {
-        // As when the wallet picks inputs: not what the pool already spends.
-        entries.retain(|entry| {
-            let id = hex::decode(&entry.box_id).ok();
-            id.and_then(|id| <[u8; 32]>::try_from(id).ok())
-                .is_none_or(|id| {
-                    !mempool.is_spent_by_pool(&ergo_primitives::digest::Digest32::from_bytes(id))
-                })
-        });
-    }
-    sort_boxes(&mut entries);
-    Ok(page_of(entries, filter))
+#[derive(Clone, Copy)]
+enum OwnedView {
+    /// Payments and mature rewards for the wallet endpoints.
+    Wallet { unspent_only: bool },
+    /// A single reserved scan. Mining also lists immature rewards.
+    Reserved { mining: bool, spent: bool },
 }
 
 fn sort_boxes(entries: &mut [ScanBoxEntry]) {
@@ -874,11 +776,13 @@ fn read_scan_boxes(
     // Reserved scan ids 9 (Mining) / 10 (Payments) surface the wallet's OWN
     // boxes, which live in WALLET_BOXES — the scan tables only hold user scans.
     if scan_id == MINING_SCAN_ID || scan_id == PAYMENTS_SCAN_ID {
-        return read_reserved_scan_boxes(
+        return read_owned_boxes(
             store,
             tip_override,
-            scan_id == MINING_SCAN_ID,
-            want_spent,
+            OwnedView::Reserved {
+                mining: scan_id == MINING_SCAN_ID,
+                spent: want_spent,
+            },
             filter,
             mempool,
         );
@@ -892,24 +796,31 @@ fn read_scan_boxes(
     // Deliberate divergence from Scala: `ErgoWalletService.removeScan` neither
     // purges nor hides, so Scala keeps serving boxes tagged with a removed id.
     // This build removes them and fails closed for an unknown user scan.
-    if scan_id > PAYMENTS_SCAN_ID && load_registry(store)?.get(scan_id).is_none() {
+    let read = store.read().map_err(internal)?;
+    let registry = registry_in(read.as_ref())?;
+    if registry.get(scan_id).is_none() {
         return Ok(Vec::new());
     }
 
-    let read = store.read().map_err(internal)?;
     let (current_height, tracked_boxes) = match tip_override {
         Some(height) => (height, read.scan_boxes(scan_id).map_err(internal)?),
         None => read.scan_boxes_with_tip(scan_id).map_err(internal)?,
     };
 
     let mut entries: Vec<ScanBoxEntry> = Vec::new();
-    // Every box id this scan knows on-chain, in ANY status and regardless of the
-    // confirmation/height filters — the off-chain overlay dedups against this so
-    // a box that is already on-chain (even one filtered out of `entries`, e.g.
-    // now spent or outside the window) is never re-surfaced as off-chain.
-    let mut on_chain_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Only retain ids common to the pool and this scan. Check all statuses
+    // before filtering, so a spent or out-of-window box stays off the overlay.
+    let pool = mempool
+        .filter(|_| !want_spent && filter.min_confirmations == -1)
+        .map(|mp| (mp, mp.pool_outputs()));
+    let mut on_chain_ids = std::collections::HashSet::new();
     for tb in tracked_boxes {
-        on_chain_ids.insert(hex::encode(tb.box_id));
+        if let Some((_, outputs)) = &pool {
+            let id = ergo_primitives::digest::Digest32::from_bytes(tb.box_id);
+            if outputs.contains_key(&id) {
+                on_chain_ids.insert(id);
+            }
+        }
 
         let spent = matches!(tb.status, ScanBoxStatus::Spent { .. });
         if spent != want_spent {
@@ -967,53 +878,49 @@ fn read_scan_boxes(
     // component). Off-chain boxes carry no inclusion height / confirmations and
     // sort to the front (None < Some) before pagination — `(unspent ++
     // unconfirmed).sortBy(inclusionHeightOpt)`.
-    if !want_spent && filter.min_confirmations == -1 {
-        if let Some(mp) = mempool {
-            let registry = load_registry(store)?;
-            let own = OwnKeys::read(read.as_ref())?;
-            for (box_id, b) in mp.pool_outputs().iter() {
-                let scan_ids = own.scans_of_pool_box(&registry, b);
-                if !scan_ids.contains(&scan_id) {
+    if let Some((mp, outputs)) = pool {
+        let own = OwnKeys::read(read.as_ref())?;
+        for (box_id, b) in outputs.iter() {
+            if on_chain_ids.contains(box_id) {
+                continue;
+            }
+            let scan_ids = own.scans_of_pool_box(&registry, b);
+            if !scan_ids.contains(&scan_id) {
+                continue;
+            }
+            // removeOffchain retention (Scala `OffChainRegistry.
+            // updateOnTransaction`): a pool-created box spent within the pool
+            // is dropped from the unspent list UNLESS it belongs to >1 scan,
+            // or to a single USER scan (> PaymentsScanId), AND some tracking
+            // scan opted out of off-chain removal (remove_offchain == false).
+            if mp.is_spent_by_pool(box_id) {
+                let qualifies =
+                    scan_ids.len() > 1 || (scan_ids.len() == 1 && scan_ids[0] > PAYMENTS_SCAN_ID);
+                let leave = qualifies
+                    && scan_ids.iter().any(|sid| {
+                        registry
+                            .get(*sid)
+                            .map(|s| !s.remove_offchain)
+                            .unwrap_or(false)
+                    });
+                if !leave {
                     continue;
                 }
-                let hex_id = hex::encode(box_id.as_bytes());
-                if on_chain_ids.contains(&hex_id) {
-                    continue; // already confirmed on-chain in the read gap — dedup
-                }
-                // removeOffchain retention (Scala `OffChainRegistry.
-                // updateOnTransaction`): a pool-created box spent within the pool
-                // is dropped from the unspent list UNLESS it belongs to >1 scan,
-                // or to a single USER scan (> PaymentsScanId), AND some tracking
-                // scan opted out of off-chain removal (remove_offchain == false).
-                if mp.is_spent_by_pool(box_id) {
-                    let qualifies = scan_ids.len() > 1
-                        || (scan_ids.len() == 1 && scan_ids[0] > PAYMENTS_SCAN_ID);
-                    let leave = qualifies
-                        && scan_ids.iter().any(|sid| {
-                            registry
-                                .get(*sid)
-                                .map(|s| !s.remove_offchain)
-                                .unwrap_or(false)
-                        });
-                    if !leave {
-                        continue;
-                    }
-                }
-                let bytes = ergo_ser::ergo_box::serialize_ergo_box(b).map_err(internal)?;
-                entries.push(ScanBoxEntry {
-                    box_id: hex_id,
-                    value: b.candidate.value,
-                    inclusion_height: None,
-                    confirmations_num: None,
-                    spent: false,
-                    onchain: false,
-                    spent_in: None,
-                    immature: false,
-                    scans: scan_ids,
-                    bytes: hex::encode(&bytes),
-                    origin: None,
-                });
             }
+            let bytes = ergo_ser::ergo_box::serialize_ergo_box(b).map_err(internal)?;
+            entries.push(ScanBoxEntry {
+                box_id: hex::encode(box_id.as_bytes()),
+                value: b.candidate.value,
+                inclusion_height: None,
+                confirmations_num: None,
+                spent: false,
+                onchain: false,
+                spent_in: None,
+                immature: false,
+                scans: scan_ids,
+                bytes: hex::encode(&bytes),
+                origin: None,
+            });
         }
     }
 
@@ -1025,129 +932,188 @@ fn read_scan_boxes(
     Ok(page_of(entries, filter))
 }
 
-/// Reserved-scan-id read bridge: `/scan/{unspent,spent}Boxes/9|10` over the
-/// wallet's own boxes (`WALLET_BOXES` + `WALLET_BOX_BYTES`). `mining` selects
-/// the Mining scan (9 = `MinerReward`); otherwise Payments (10 = `Owned`).
-/// Mirrors [`read_scan_boxes`]'s confirmation/inclusion-height filtering,
-/// height-asc ordering, and pagination — the value comes straight from
-/// `WalletBox.value` and `bytes` from the companion table (empty for boxes that
-/// predate it, until a `/wallet/rescan` backfills them).
-fn read_reserved_scan_boxes(
+/// The collection endpoint has already selected the inputs. Read just their
+/// rows, preserving request order and the default unspent view's filters.
+fn selected_boxes(
+    read: &dyn WalletRead,
+    box_ids: &[String],
+) -> Result<Vec<ScanBoxEntry>, WalletAdminError> {
+    let tip = read
+        .committed_tip()
+        .map_err(internal)?
+        .map_or(0, |(h, _)| h);
+    let filter = ScanBoxFilter::default();
+    let mut seen = std::collections::HashSet::with_capacity(box_ids.len());
+    box_ids
+        .iter()
+        .map(|id| {
+            let mut key = [0; 32];
+            hex::decode_to_slice(id, &mut key).map_err(|_| WalletAdminError::BoxNotFound)?;
+            if !seen.insert(key) {
+                return Err(WalletAdminError::BoxNotFound);
+            }
+            let wallet_box = read
+                .box_by_id(&key)
+                .map_err(internal)?
+                .filter(|wb| {
+                    matches!(wb.status, BoxStatus::Confirmed)
+                        && matches!(
+                            wb.provenance,
+                            BoxProvenance::Owned | BoxProvenance::MinerReward
+                        )
+                })
+                .ok_or(WalletAdminError::BoxNotFound)?;
+            let row = ReservedScanBox {
+                wallet_box,
+                box_bytes: read.box_bytes(&key).map_err(internal)?.unwrap_or_default(),
+            };
+            owned_box_entry(read, tip, &filter, &row)?
+                .filter(|entry| entry.box_id == *id)
+                .ok_or(WalletAdminError::BoxNotFound)
+        })
+        .collect()
+}
+
+fn owned_box_entry(
+    read: &dyn WalletRead,
+    current_height: u32,
+    filter: &ScanBoxFilter,
+    rb: &ReservedScanBox,
+) -> Result<Option<ScanBoxEntry>, WalletAdminError> {
+    let wb = &rb.wallet_box;
+    let reserved = if wb.provenance == BoxProvenance::MinerReward {
+        MINING_SCAN_ID
+    } else {
+        PAYMENTS_SCAN_ID
+    };
+    let known = read.inclusion_height_known(wb.box_id).map_err(internal)?;
+    let inclusion_height = known.then_some(wb.creation_height);
+    let confirmations = inclusion_height.map(|h| current_height as i64 - h as i64);
+    if let Some(h) = inclusion_height {
+        if (h as i64) < filter.min_inclusion_height as i64 {
+            return Ok(None);
+        }
+        if filter.max_inclusion_height >= 0 && h as i64 > filter.max_inclusion_height as i64 {
+            return Ok(None);
+        }
+    }
+    if let Some(confirmations) = confirmations {
+        if filter.min_confirmations >= 0 && confirmations < filter.min_confirmations as i64 {
+            return Ok(None);
+        }
+        if filter.max_confirmations >= 0 && confirmations > filter.max_confirmations as i64 {
+            return Ok(None);
+        }
+    }
+    Ok(Some(ScanBoxEntry {
+        box_id: hex::encode(wb.box_id),
+        value: wb.value,
+        inclusion_height,
+        confirmations_num: confirmations,
+        spent: matches!(wb.status, BoxStatus::Spent { .. }),
+        onchain: true,
+        spent_in: match &wb.status {
+            BoxStatus::Spent {
+                spent_in_tx,
+                spent_at,
+            } => Some((hex::encode(spent_in_tx), *spent_at)),
+            _ => None,
+        },
+        immature: matches!(wb.status, BoxStatus::Immature { .. }),
+        scans: {
+            let mut ids = vec![reserved];
+            ids.extend(read.scans_of_box(&wb.box_id).map_err(internal)?);
+            ids
+        },
+        bytes: hex::encode(&rb.box_bytes),
+        origin: rb
+            .box_bytes
+            .is_empty()
+            .then(|| (hex::encode(wb.creation_tx_id), wb.creation_output_index)),
+    }))
+}
+
+/// Read the wallet or one reserved scan from a single snapshot. Classify
+/// pool outputs once and paginate the combined result in inclusion order.
+fn read_owned_boxes(
     store: &dyn crate::wallet::WalletStore,
     tip_override: Option<u32>,
-    mining: bool,
-    want_spent: bool,
+    view: OwnedView,
     filter: &ScanBoxFilter,
     mempool: Option<&dyn MempoolOverlay>,
 ) -> Result<Vec<ScanBoxEntry>, WalletAdminError> {
     let read = store.read().map_err(internal)?;
-    let (current_height, boxes) = match tip_override {
-        Some(height) => (
-            height,
-            read.reserved_scan_boxes(mining, want_spent)
-                .map_err(internal)?,
-        ),
+    let current_height = match tip_override {
+        Some(height) => height,
         None => read
-            .reserved_scan_boxes_with_tip(mining, want_spent)
-            .map_err(internal)?,
+            .committed_tip()
+            .map_err(internal)?
+            .map_or(0, |(height, _)| height),
     };
-
+    let boxes = match view {
+        OwnedView::Wallet { unspent_only } => read.wallet_boxes_with_bytes(unspent_only),
+        OwnedView::Reserved { mining, spent } => read.reserved_scan_boxes(mining, spent),
+    }
+    .map_err(internal)?;
+    let pool = mempool.filter(|_| {
+        filter.min_confirmations == -1 && !matches!(view, OwnedView::Reserved { spent: true, .. })
+    });
     let mut entries: Vec<ScanBoxEntry> = Vec::new();
     for rb in boxes {
         let wb = &rb.wallet_box;
-        let known = read.inclusion_height_known(wb.box_id).map_err(internal)?;
-        let inclusion_height = known.then_some(wb.creation_height);
-        let confirmations = inclusion_height.map(|h| current_height as i64 - h as i64);
-        if let Some(h) = inclusion_height {
-            if (h as i64) < filter.min_inclusion_height as i64 {
-                continue;
-            }
-            if filter.max_inclusion_height >= 0 && h as i64 > filter.max_inclusion_height as i64 {
-                continue;
-            }
+        if matches!(view, OwnedView::Wallet { unspent_only: true })
+            && pool.is_some_and(|mp| {
+                mp.is_spent_by_pool(&ergo_primitives::digest::Digest32::from_bytes(wb.box_id))
+            })
+        {
+            continue;
         }
-        if let Some(confirmations) = confirmations {
-            if filter.min_confirmations >= 0 && confirmations < filter.min_confirmations as i64 {
-                continue;
-            }
-            if filter.max_confirmations >= 0 && confirmations > filter.max_confirmations as i64 {
-                continue;
-            }
+        if let Some(entry) = owned_box_entry(read.as_ref(), current_height, filter, &rb)? {
+            entries.push(entry);
         }
-        entries.push(ScanBoxEntry {
-            box_id: hex::encode(wb.box_id),
-            value: wb.value,
-            inclusion_height,
-            confirmations_num: confirmations,
-            spent: want_spent,
-            onchain: true,
-            spent_in: match &wb.status {
-                BoxStatus::Spent {
-                    spent_in_tx,
-                    spent_at,
-                } => Some((hex::encode(spent_in_tx), *spent_at)),
-                _ => None,
-            },
-            immature: matches!(wb.status, BoxStatus::Immature { .. }),
-            scans: scans_of(read.as_ref(), &wb.box_id)?,
-            bytes: hex::encode(&rb.box_bytes),
-            origin: rb
-                .box_bytes
-                .is_empty()
-                .then(|| (hex::encode(wb.creation_tx_id), wb.creation_output_index)),
-        });
     }
 
-    // Off-chain (mempool) overlay for the wallet's OWN boxes, mirroring the
-    // user-scan overlay in [`read_scan_boxes`]. Only the unspent view at
-    // minConfirmations == -1 merges off-chain boxes. The reserved ids aren't
-    // registry rules, so classify each pool box the same way the apply path
-    // does: tree ∈ tracked p2pk trees → Owned (id 10); else an extracted
-    // miner-reward pubkey ∈ tracked pubkeys → MinerReward (id 9). A reserved
-    // box spent within the pool is always dropped from the unspent list (Scala
-    // retains only multi-scan / user-scan boxes).
-    if !want_spent && filter.min_confirmations == -1 {
-        if let Some(mp) = mempool {
-            let own = OwnKeys::read(read.as_ref())?;
-            let registry = load_registry(store)?;
-            let reserved = if mining {
-                MINING_SCAN_ID
-            } else {
-                PAYMENTS_SCAN_ID
-            };
-            // Dedup against EVERY wallet box (any provenance/status), not just
-            // the want_spent-filtered `entries`: a box already in WALLET_BOXES
-            // is on-chain and must never be re-surfaced from a stale pool
-            // snapshot as off-chain.
-            let on_chain_ids: std::collections::HashSet<String> = read
-                .all_boxes()
-                .map_err(internal)?
-                .into_iter()
-                .map(|wb| hex::encode(wb.box_id))
-                .collect();
-            for (box_id, b) in mp.pool_outputs().iter() {
-                if own.reserved_scan(b) != Some(reserved) || mp.is_spent_by_pool(box_id) {
-                    continue;
-                }
-                let hex_id = hex::encode(box_id.as_bytes());
-                if on_chain_ids.contains(&hex_id) {
-                    continue; // already confirmed on-chain — dedup
-                }
-                let bytes = ergo_ser::ergo_box::serialize_ergo_box(b).map_err(internal)?;
-                entries.push(ScanBoxEntry {
-                    box_id: hex_id,
-                    value: b.candidate.value,
-                    inclusion_height: None,
-                    confirmations_num: None,
-                    spent: false,
-                    onchain: false,
-                    spent_in: None,
-                    immature: mining,
-                    scans: own.scans_of_pool_box(&registry, b),
-                    bytes: hex::encode(&bytes),
-                    origin: None,
-                });
+    if let Some(mp) = pool {
+        // Off-chain rewards are immature and only belong to scan 9.
+        let mining = matches!(view, OwnedView::Reserved { mining: true, .. });
+        let reserved = if mining {
+            MINING_SCAN_ID
+        } else {
+            PAYMENTS_SCAN_ID
+        };
+        let own = OwnKeys::read(read.as_ref())?;
+        let registry = registry_in(read.as_ref())?;
+        // Check every eligible pool id against all on-chain statuses
+        // by key, including spent and filtered-out wallet boxes.
+        for (box_id, b) in mp.pool_outputs().iter() {
+            if own.reserved_scan(b) != Some(reserved) || mp.is_spent_by_pool(box_id) {
+                continue;
             }
+            if read
+                .box_by_id(box_id.as_bytes())
+                .map_err(internal)?
+                .is_some()
+            {
+                continue; // already confirmed on-chain — dedup
+            }
+            let bytes = ergo_ser::ergo_box::serialize_ergo_box(b).map_err(internal)?;
+            entries.push(ScanBoxEntry {
+                box_id: hex::encode(box_id.as_bytes()),
+                value: b.candidate.value,
+                inclusion_height: None,
+                confirmations_num: None,
+                spent: false,
+                onchain: false,
+                spent_in: None,
+                immature: mining,
+                scans: {
+                    let mut ids = vec![reserved];
+                    ids.extend(registry.matching_scan_ids(b));
+                    ids
+                },
+                bytes: hex::encode(&bytes),
+                origin: None,
+            });
         }
     }
 
@@ -2837,14 +2803,15 @@ mod reserved_scan_read_tests {
 
     use ergo_ser::ergo_box::{ErgoBox, ErgoBoxCandidate};
 
-    /// A `MempoolView` over a fixed pool-output set (no pool spends).
+    /// A fixed pool with an optional pending spend.
     struct FakePool {
         outputs:
             std::sync::Arc<std::collections::HashMap<ergo_primitives::digest::Digest32, ErgoBox>>,
+        spent: Option<ergo_primitives::digest::Digest32>,
     }
     impl MempoolOverlay for FakePool {
-        fn is_spent_by_pool(&self, _box_id: &ergo_primitives::digest::Digest32) -> bool {
-            false
+        fn is_spent_by_pool(&self, box_id: &ergo_primitives::digest::Digest32) -> bool {
+            self.spent.as_ref() == Some(box_id)
         }
         fn pool_spending_tx(
             &self,
@@ -2866,6 +2833,7 @@ mod reserved_scan_read_tests {
         outputs.insert(id, b);
         FakePool {
             outputs: std::sync::Arc::new(outputs),
+            spent: None,
         }
     }
 
@@ -2909,6 +2877,133 @@ mod reserved_scan_read_tests {
             .unwrap()
             .try_into()
             .unwrap()
+    }
+
+    #[test]
+    fn selected_ids_follow_request_order_and_default_unspent_visibility() {
+        let (_dir, db) = temp_db();
+        let spent = BoxStatus::Spent {
+            spent_in_tx: [7; 32],
+            spent_at: 9,
+        };
+        for (id, height, status, provenance) in [
+            (0xab, 0, BoxStatus::Confirmed, BoxProvenance::Owned),
+            (0xcd, 9, BoxStatus::Confirmed, BoxProvenance::MinerReward),
+            (3, 0, spent, BoxProvenance::Owned),
+            (
+                4,
+                0,
+                BoxStatus::Immature { matures_at: 720 },
+                BoxProvenance::MinerReward,
+            ),
+            (
+                5,
+                0,
+                BoxStatus::Confirmed,
+                BoxProvenance::Custom { scan_id: 11 },
+            ),
+            (6, 1, BoxStatus::Confirmed, BoxProvenance::Owned),
+        ] {
+            put_wallet_box(&db, [id; 32], u64::from(id), height, status, provenance);
+        }
+        // The default tip is zero. The discovered box has unknown height
+        // and remains visible, while a known positive height is filtered out.
+        let txn = db.begin_write().unwrap();
+        txn.open_table(WALLET_DISCOVERED_BOXES)
+            .unwrap()
+            .insert([0xcd; 32], 1)
+            .unwrap();
+        txn.open_table(WALLET_BOX_BYTES)
+            .unwrap()
+            .remove([0xab; 32])
+            .unwrap();
+        txn.commit().unwrap();
+        let read = crate::wallet::WalletStore::read(&db).unwrap();
+        let id = |n: u8| hex::encode([n; 32]);
+        let rows = selected_boxes(read.as_ref(), &[id(0xcd), id(0xab)]).unwrap();
+        assert_eq!(rows[0].box_id, id(0xcd));
+        assert_eq!(rows[0].scans, [MINING_SCAN_ID]);
+        assert_eq!(rows[0].bytes, "cdaa");
+        assert_eq!(rows[0].inclusion_height, None);
+        assert_eq!(rows[1].box_id, id(0xab));
+        assert_eq!(rows[1].scans, [PAYMENTS_SCAN_ID]);
+        assert!(rows[1].origin.is_some());
+        for invalid in [
+            id(3),
+            id(4),
+            id(5),
+            id(6),
+            id(7),
+            id(0xab),
+            id(0xcd).to_uppercase(),
+            "zz".into(),
+        ] {
+            assert!(matches!(
+                selected_boxes(read.as_ref(), &[id(0xab), invalid]),
+                Err(WalletAdminError::BoxNotFound)
+            ));
+        }
+    }
+
+    #[test]
+    fn wallet_view_merges_both_provenances_before_paginating() {
+        let (_d, db) = temp_db();
+        let pk = tracked_pk();
+        track_pubkey(&db, 0, pk);
+        let tree = ergo_ser::address::build_p2pk_tree_bytes(&pk).unwrap();
+        let mut pool = pool_of(pool_box_from_tree(&tree, 4_000_000));
+        pool.spent = Some(ergo_primitives::digest::Digest32::from_bytes([2; 32]));
+        let spent = BoxStatus::Spent {
+            spent_in_tx: [0xaa; 32],
+            spent_at: 6,
+        };
+        for (i, status, provenance) in [
+            (
+                1,
+                BoxStatus::Immature { matures_at: 700 },
+                BoxProvenance::MinerReward,
+            ),
+            (2, BoxStatus::Confirmed, BoxProvenance::Owned),
+            (3, spent, BoxProvenance::MinerReward),
+            (4, BoxStatus::Confirmed, BoxProvenance::MinerReward),
+            (5, spent, BoxProvenance::Owned),
+            (
+                6,
+                BoxStatus::Confirmed,
+                BoxProvenance::Custom { scan_id: 11 },
+            ),
+        ] {
+            put_wallet_box(&db, [i; 32], u64::from(i), u32::from(i), status, provenance);
+        }
+        let query = |unspent_only, f: &ScanBoxFilter| {
+            read_owned_boxes(
+                &db,
+                Some(7),
+                OwnedView::Wallet { unspent_only },
+                f,
+                Some(&pool),
+            )
+            .unwrap()
+        };
+        let mut f = filter();
+        let all = query(false, &f);
+        assert_eq!(
+            all.iter().map(|b| b.value).collect::<Vec<_>>(),
+            [2, 3, 4, 5]
+        );
+        assert_eq!(all[0].scans, [PAYMENTS_SCAN_ID]);
+        assert_eq!(all[1].scans, [MINING_SCAN_ID]);
+        assert!(all[1].spent && all[3].spent);
+        assert_eq!(query(true, &f).len(), 2);
+        f.min_confirmations = -1;
+        let unspent = query(true, &f);
+        assert_eq!(unspent.len(), 2);
+        assert!(!unspent[0].onchain);
+        assert_eq!(unspent[1].value, 4);
+        f.offset = 1;
+        f.limit = 2;
+        let page = query(false, &f);
+        assert_eq!(page.iter().map(|b| b.value).collect::<Vec<_>>(), [2, 3]);
     }
 
     #[test]

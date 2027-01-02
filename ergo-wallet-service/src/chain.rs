@@ -110,7 +110,7 @@ pub struct ChainInput {
 /// An error means that the bytes are not a box.
 pub fn read_output_for_scans(bytes: &[u8]) -> Result<Option<ergo_ser::ergo_box::ErgoBox>, String> {
     let id = blake2b256(bytes);
-    if let Some(read) = read_chain_box(bytes, id.as_bytes())? {
+    if let Some(read) = read_hashed_box(bytes, id.as_bytes())? {
         return Ok(Some(read));
     }
     ergo_ser::ergo_box::read_box_of_accepted_transaction(bytes, &|_| false)
@@ -129,6 +129,15 @@ pub fn read_chain_box(
     if blake2b256(bytes).as_bytes() != box_id {
         return Err("box id does not match the hash of the box bytes".to_owned());
     }
+    read_hashed_box(bytes, box_id)
+}
+
+// The caller has just hashed these bytes, either to verify the supplied
+// identity or to derive it for a scan with no external id.
+fn read_hashed_box(
+    bytes: &[u8],
+    box_id: &BoxId,
+) -> Result<Option<ergo_ser::ergo_box::ErgoBox>, String> {
     let Some(read) = ergo_validation::read_state_box(bytes) else {
         tracing::debug!(
             box_id = %hex::encode(box_id),

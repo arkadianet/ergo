@@ -165,29 +165,15 @@ fn rebuild_applied_header_ids(txn: &WriteTransaction) -> Result<(), WalletStoreE
     if index.len()? == applied.len()? {
         return Ok(());
     }
-    let stale: Vec<[u8; 32]> = index
-        .iter()?
-        .map(|entry| entry.map(|(key, _)| key.value()))
-        .collect::<Result<_, _>>()?;
-    for block_id in stale {
-        index.remove(block_id)?;
-    }
-    let rows: Vec<(u64, [u8; 32])> = applied
-        .iter()?
-        .map(|entry| {
-            let (key, value) = entry?;
-            let height = key.value();
-            if value.value().len() != 32 {
-                return Err(WalletStoreError::decode(format!(
-                    "standalone applied-header row at {height} is not 32 bytes"
-                )));
-            }
-            let mut block_id = [0u8; 32];
-            block_id.copy_from_slice(value.value());
-            Ok((height, block_id))
-        })
-        .collect::<Result<_, WalletStoreError>>()?;
-    for (height, block_id) in rows {
+    index.retain(|_, _| false)?;
+    for row in applied.iter()? {
+        let (height, value) = row?;
+        let height = height.value();
+        let block_id: [u8; 32] = value.value().try_into().map_err(|_| {
+            WalletStoreError::decode(format!(
+                "standalone applied-header row at {height} is not 32 bytes"
+            ))
+        })?;
         index.insert(block_id, height)?;
     }
     Ok(())
