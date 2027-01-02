@@ -16,7 +16,7 @@
 //!
 //! - It was read at the top level of its reader (`Settings::of`).
 //! - It was parsed against no earlier variable bindings, so every variable it
-//!   uses is one it binds itself (`read_box_script_in`).
+//!   uses is one it binds itself (`read_script`).
 //! - No tree was kept unparsed during the parse, neither the script nor one
 //!   nested in a box it holds (`Before::finish`): such a tree leaves reader
 //!   levels open and its constants on the reader.
@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use ergo_primitives::reader::{BindingTypes, ReadError, VlqReader};
 
-use crate::ergo_tree::ErgoTree;
+use crate::ergo_tree::{ErgoTree, DEFAULT_ACTIVATED_SCRIPT_VERSION};
 use crate::error::WriteError;
 use crate::opcode::BoundTypes;
 
@@ -112,17 +112,30 @@ pub fn script_sharing_report() -> ScriptSharingReport {
 /// Read the script of a box at the reader's position: the parse, the
 /// acceptance gates of an untrusted reader, and the canonical bytes.
 pub(super) fn read_box_script(r: &mut VlqReader) -> Result<BoxScript, ReadError> {
-    read_box_script_in(script_sharing(), kept(), r)
+    read_script(script_sharing(), kept(), r, Scope::Box)
 }
 
-fn read_box_script_in(
+/// Only transaction outputs use the indexed token table. A tree version
+/// on this reader can come from the block section's ambient context.
+pub(super) fn read_indexed_box_script(r: &mut VlqReader) -> Result<BoxScript, ReadError> {
+    read_script(script_sharing(), kept(), r, Scope::IndexedOutput)
+}
+
+#[derive(Clone, Copy)]
+enum Scope {
+    Box,
+    IndexedOutput,
+}
+
+fn read_script(
     mode: ScriptSharing,
     kept: &Kept,
     r: &mut VlqReader,
+    scope: Scope,
 ) -> Result<BoxScript, ReadError> {
     let settings = match mode {
         ScriptSharing::Off => None,
-        ScriptSharing::On | ScriptSharing::Verify => Settings::of(r),
+        ScriptSharing::On | ScriptSharing::Verify => Settings::of(r, scope),
     };
     let Some(settings) = settings else {
         return parse_box_script(r).map(|(script, _)| script);
@@ -261,6 +274,7 @@ fn parse_box_script(r: &mut VlqReader) -> Result<(BoxScript, bool), ReadError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Settings {
     activated_script_version: Option<u8>,
+    ambient_tree_version: Option<u8>,
     embeddable_activated_version: Option<u8>,
     trusted: bool,
     strict_method_resolution: bool,
@@ -287,11 +301,21 @@ impl Settings {
     /// after a script on the same reader was kept unparsed and left reader
     /// levels open, or with too little of the box window left for the
     /// script's header.
-    fn of(r: &VlqReader) -> Option<Self> {
+    fn of(r: &VlqReader, scope: Scope) -> Option<Self> {
+        // For v1-v3 blocks, enter_block_scope sets both versions to 1.
+        // The output's own header scopes its script, then the reader must
+        // still use the ambient version for registers. Keep this context
+        // distinct in the key and never relax the nested-box guard.
+        let ambient = Some(DEFAULT_ACTIVATED_SCRIPT_VERSION);
+        let block_output = matches!(scope, Scope::IndexedOutput)
+            && r.ergo_tree_version() == ambient
+            && r.activated_script_version() == ambient
+            && r.tracks_val_bindings()
+            && r.scala_level() == 0;
         let top_level = r.nesting_depth_base() == 0
             && r.leaked_levels() == 0
             && r.unresolved_method_checkpoint().is_none()
-            && r.ergo_tree_version().is_none()
+            && (r.ergo_tree_version().is_none() || block_output)
             && r.constant_pool_len().is_none()
             // A reader that does not track its bindings cannot read a script
             // against none of them; the types of earlier ones can shape it.
@@ -304,6 +328,7 @@ impl Settings {
         }
         Some(Self {
             activated_script_version: r.activated_script_version(),
+            ambient_tree_version: r.ergo_tree_version(),
             embeddable_activated_version: r.embeddable_activated_version(),
             trusted: r.is_trusted(),
             strict_method_resolution: r.strict_method_resolution(),
@@ -809,6 +834,14 @@ mod tests {
         r
     }
 
+    fn read_box_script_in(
+        mode: ScriptSharing,
+        kept: &Kept,
+        r: &mut VlqReader,
+    ) -> Result<BoxScript, ReadError> {
+        read_script(mode, kept, r, Scope::Box)
+    }
+
     fn read(mode: ScriptSharing, kept: &Kept, r: &mut VlqReader) -> BoxScript {
         read_box_script_in(mode, kept, r).unwrap()
     }
@@ -816,6 +849,7 @@ mod tests {
     fn settings() -> Settings {
         Settings {
             activated_script_version: None,
+            ambient_tree_version: None,
             embeddable_activated_version: None,
             trusted: false,
             strict_method_resolution: false,
@@ -1430,6 +1464,49 @@ mod tests {
     }
 
     #[test]
+    fn early_block_outputs_share_without_changing_the_register_context() {
+        let kept = Kept::new();
+        let script = reward(720, &KEY);
+        let candidate = candidate_bytes(1, &script);
+        let block_reader = || {
+            let mut r = at_script(&candidate);
+            r.set_activated_script_version(Some(1));
+            r.set_ergo_tree_version(Some(1));
+            r
+        };
+        let mut first = block_reader();
+        let settings = Settings::of(&first, Scope::IndexedOutput).unwrap();
+        assert!(Settings::of(&first, Scope::Box).is_none());
+        let parse = |r: &mut VlqReader| {
+            read_script(ScriptSharing::On, &kept, r, Scope::IndexedOutput).unwrap()
+        };
+        let original = parse(&mut first);
+        let mut again = block_reader();
+        let shared = parse(&mut again);
+        assert!(Arc::ptr_eq(&original.tree, &shared.tree));
+        assert_eq!(again.ergo_tree_version(), Some(1));
+        assert_eq!(again.activated_script_version(), Some(1));
+        assert_eq!(again.position(), first.position());
+        assert_eq!(again.group_elements(), first.group_elements());
+        assert!(template_hit(&kept, &reward(721, &KEY), settings));
+
+        let mut other = block_reader();
+        other.set_ergo_tree_version(None);
+        assert!(!Arc::ptr_eq(&original.tree, &parse(&mut other).tree));
+        for change in [
+            |r: &mut VlqReader| r.set_scala_level(1),
+            |r: &mut VlqReader| r.set_nesting_depth_base(1),
+            |r: &mut VlqReader| r.set_constant_pool_len(Some(0)),
+            |r: &mut VlqReader| r.set_val_bindings(None),
+            |r: &mut VlqReader| r.set_ergo_tree_version(Some(2)),
+        ] {
+            let mut r = block_reader();
+            change(&mut r);
+            assert!(Settings::of(&r, Scope::IndexedOutput).is_none());
+        }
+    }
+
+    #[test]
     fn a_script_inside_another_is_not_shared() {
         let kept = Kept::new();
         let script = binding_script(7);
@@ -1444,8 +1521,9 @@ mod tests {
         ] {
             let mut r = at_script(&candidate);
             nest(&mut r);
-            assert!(Settings::of(&r).is_none());
+            assert!(Settings::of(&r, Scope::Box).is_none());
+            assert!(Settings::of(&r, Scope::IndexedOutput).is_none());
         }
-        assert!(Settings::of(&at_script(&candidate)).is_some());
+        assert!(Settings::of(&at_script(&candidate), Scope::Box).is_some());
     }
 }
