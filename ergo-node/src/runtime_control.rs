@@ -116,6 +116,8 @@ impl RuntimeControl {
                 "addr_v2": config.addr_v2,
                 "addr_v2_announce_count": config.addr_v2_announce.len(),
                 "keepalive": config.keepalive,
+                "fee_filter": config.fee_filter,
+                "mempool_sync": config.mempool_sync,
             },
             "sync": {
                 "download_window": config.download_window,

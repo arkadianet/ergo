@@ -503,7 +503,8 @@ fn valid_extensions(offers: &[[u8; 2]]) -> bool {
 impl Handshake {
     /// Only features actually sent count. Duplicate or malformed lists
     /// disable the extension, including an unknown revision alongside v1.
-    pub(crate) fn offers_extension(&self, extension: [u8; 2]) -> bool {
+    /// A local offer alone never grants permission to exchange messages.
+    pub fn offers_extension(&self, extension: [u8; 2]) -> bool {
         let mut found = false;
         for feature in self.peer_spec.features.iter().take(FEATURE_CAP) {
             match feature {
@@ -730,6 +731,19 @@ mod tests {
         assert_extension_offer(
             keepalive,
             "78164552474f2d4558010101020103010401070108010901",
+        );
+        let fees = Extensions {
+            fee_filter: true,
+            ..keepalive
+        };
+        assert_extension_offer(fees, "78184552474f2d45580101010201030104010701080109010a01");
+        let mempool = Extensions {
+            mempool_sync: true,
+            ..fees
+        };
+        assert_extension_offer(
+            mempool,
+            "781a4552474f2d45580101010201030104010701080109010a010b01",
         );
     }
 

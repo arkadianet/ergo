@@ -17,5 +17,6 @@ mod popow;
 mod utxo_chunk;
 
 pub(in crate::node) use dispatch::{
-    admit_frame, handle_message, note_chunk_asked, refetch_transactions, undelivered_modifiers,
+    admit_frame, handle_message, note_chunk_asked, refetch_transactions, tx_fetch_open,
+    undelivered_modifiers,
 };

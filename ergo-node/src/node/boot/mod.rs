@@ -880,6 +880,8 @@ async fn run_inner_with_backend(
         proofs: config.proofs,
         addr_v2: config.addr_v2,
         keepalive: config.keepalive,
+        fee_filter: config.fee_filter && config.mempool_config.enabled,
+        mempool_sync: config.mempool_sync && config.mempool_config.enabled,
     }
     .offers();
     if !offers.is_empty() {

@@ -31,6 +31,8 @@ A single Scorex message code carries the agreed messages.
 | (7, 1) | Unavailable | 7 |
 | (8, 1) | GetAddrV2 / AddrV2 | 7 / 8–1,160 |
 | (9, 1) | Ping / Pong | 11 |
+| (10, 1) | FeeFilter | 10 |
+| (11, 1) | GetMempool / Mempool | 20 / 8–131,072 |
 
 A digest verifier needs the AD proof for block *h*. A UTXO archive may
 have the transactions and extension but retain proofs only for recent
@@ -101,7 +103,7 @@ payload = extensionId:u8 | version:u8 | body
 
 Reject negative lengths, payloads too short for the pair, and declarations
 above the largest negotiated cap at the header. Inspect a bounded prefix
-(pair and, for IDs 2, 4, 7, 8 and 9, operation) to enforce the tighter cap before
+(pair and, for IDs 2, 4, 7, 8, 9 and 11, operation) to enforce the tighter cap before
 a large allocation. Close a connection that sends 120 without agreement or uses
 an unnegotiated pair, without a misbehavior penalty for that mismatch.
 Verify the frame checksum before dispatch or decompression. Reject
@@ -500,6 +502,81 @@ and echoes at most one challenge per second per socket. It measures
 monotonic elapsed time from successful enqueue, including write delay,
 and disconnects without penalty on a 60-second timeout.
 
+## (10, 1) Transaction announcement fee filter
+
+```text
+FeeFilter = 0a 01 | minRate:u64
+```
+
+Rate is nanoERG per 1,024 bytes, using the canonical serialized transaction
+including proofs. Divide the sum of ordinary miner-fee outputs times 1,024
+by the byte length, rounding down. Use wide intermediates and clamp to
+the largest u64. A zero threshold clears a previous preference.
+
+A sender SHOULD omit unsolicited transaction inventory for this recipient
+when the transaction's own rate is strictly below the last live threshold.
+Equality passes. Apply this to new and repeated announcements, independently
+on each socket. It MUST NOT affect local admission, block propagation,
+other peers, or the handling of explicit RequestModifier messages. A hint
+is advisory. It conveys neither a consensus rule nor a guarantee that
+a transaction will be accepted.
+
+The reference implementation enables this pair with `[peers] fee_filter`.
+Its baseline is the absolute minimum relay fee converted at the largest
+permitted transaction size. When the pool reaches its count limit or
+lacks room for another maximum-size transaction, it raises the hint to
+at least the following local threshold.
+
+* For fee-per-size and minimum-of-size-and-cost ranking, use one more
+  than the lowest eviction weight, saturating at the u64 maximum.
+* For cost ranking there is no exact byte-rate cutoff. Use the lowest
+  priority transaction's own rate as an estimate.
+
+Recompute when pressure subsides. Coalesce changes for at least 30 seconds
+between sends, refresh after 120 seconds and forget hints after 180 seconds
+or on disconnect. Rate-limit incoming updates as well. No hint means zero.
+
+## (11, 1) Bounded mempool sync
+
+```text
+GetMempool = 0b 01 00 | tag:u32 | minRate:u64 | maxCount:u8 | maxBytes:u32
+Mempool    = 0b 01 01 | tag:u32 | count:u8 | (length:u32 | tx[length]) × count
+```
+
+GetMempool requests one bounded sample of public, unconfirmed transactions.
+No separate inventory or fetch round is required. This pair works without
+(10, 1) and uses its rate definition. A tag is nonzero, strictly increasing
+per direction and socket, with no wrap. Require 1–16 for maxCount and
+8–131,072 for maxBytes. The latter includes the **complete reply payload**
+starting at `0b`, including all length fields, and excludes the outer
+13-byte Scorex frame. The minimum permits an empty reply.
+
+Return 0–maxCount transactions. Each is 1–98,304 ordinary serialized
+transaction bytes. Exclude duplicates, private transactions and entries
+below the requested rate. The supplier may apply a stricter live
+FeeFilter from the same peer. Keep pooled parents before children where
+possible. A partial sample implies no ordering or completeness guarantee
+for the rest of the pool. Never serve staged or unchecked transactions.
+
+Match socket, tag, deadline, count and byte limits before copying or
+parsing transactions. Reject repeated byte strings. Deduplicate by the
+locally computed transaction ID as different witnesses can share an ID.
+Recheck the fee rate and pass transactions through normal untrusted peer
+admission, including script validation, cost budgets and chain readiness.
+Never install a remote pool directly. Cancel stale batches on disconnect
+or tip change. Ignore late and unsolicited replies. Sampling may expose
+pool contents and timing to the requester.
+
+The reference node enables `[peers] mempool_sync` independently. It omits
+both pool offers when the mempool is disabled. It waits for a usable
+UTXO tip and the normal transaction download gate. Suppliers examine at
+most 256 priority entries per request, serve once per 30 seconds per socket
+and at most twice per second globally. The client allows one outstanding
+request or batch across the node, waits 10 seconds for a reply and tries
+up to three sockets at least 30 seconds apart until admission succeeds.
+It drains one transaction per mempool tick, normally every 250 ms,
+and discards unprocessed entries after 30 seconds.
+
 ## Resource and deployment considerations
 
 Charge every frame to message and wire limits. Bound decoded bytes,
@@ -856,4 +933,47 @@ Ping and Pong echo the same nonce.
 ```text
 01 00 02 04 78 00 00 00 0b 0d 17 72 16 09 01 01
 01 02 03 04 05 06 07 08
+```
+
+### Fee and mempool vectors
+
+The nine offers occupy 28 bytes. Each can be omitted independently.
+
+```text
+78 1a 45 52 47 4f 2d 45 58 01 01 01 02 01 03 01
+04 01 07 01 08 01 09 01 0a 01 0b 01
+```
+
+FeeFilter advertises 1,000,000 nanoERG per 1,024 bytes, then clears it.
+
+```text
+01 00 02 04 78 00 00 00 0a d4 0c ee 62 0a 01 00
+00 00 00 00 0f 42 40
+```
+
+```text
+01 00 02 04 78 00 00 00 0a ce 5e 7f 07 0a 01 00
+00 00 00 00 00 00 00
+```
+
+GetMempool uses tag 7, the same nonzero minimum rate, 16 transactions
+and 131,072 payload bytes. The two alternative replies show an empty
+sample and two opaque codec examples. The short sample entries are
+deliberately invalid transactions and must fail admission.
+
+```text
+01 00 02 04 78 00 00 00 14 f5 af 90 0e 0b 01 00
+00 00 00 07 00 00 00 00 00 0f 42 40 10 00 02 00
+00
+```
+
+```text
+01 00 02 04 78 00 00 00 08 12 40 8a 47 0b 01 01
+00 00 00 07 00
+```
+
+```text
+01 00 02 04 78 00 00 00 15 22 16 d5 4a 0b 01 01
+00 00 00 07 02 00 00 00 03 01 02 03 00 00 00 02
+04 05
 ```

@@ -2267,6 +2267,8 @@ mod tests {
             proofs: true,
             addr_v2: true,
             keepalive: true,
+            fee_filter: true,
+            mempool_sync: true,
         };
         let ranges = Extensions {
             history_ranges: true,
@@ -2290,6 +2292,14 @@ mod tests {
         };
         let keepalive = Extensions {
             keepalive: true,
+            ..Default::default()
+        };
+        let fees = Extensions {
+            fee_filter: true,
+            ..Default::default()
+        };
+        let mempool = Extensions {
+            mempool_sync: true,
             ..Default::default()
         };
         for (agreement, len, prefix, negotiated) in [
@@ -2328,6 +2338,18 @@ mod tests {
             (all, 12, &[9, 1, 1], true),
             (discovery, 11, &[9, 1], false),
             (keepalive, 7, &[8, 1], false),
+            (fees, 11, &[], true),
+            (fees, 9, &[10, 1, 0], true),
+            (all, 11, &[10, 1, 255], true),
+            (mempool, 131_073, &[], true),
+            (mempool, 19, &[11, 1, 0], true),
+            (mempool, 21, &[11, 1, 0], true),
+            (mempool, 7, &[11, 1, 1], true),
+            (mempool, 12, &[11, 1, 1], true),
+            (mempool, 20, &[11, 1, 2], true),
+            (all, 131_073, &[11, 1, 1], true),
+            (fees, 8, &[11, 1], false),
+            (mempool, 10, &[10, 1], false),
             (headers, 78, &[1, 1], false),
             (declines, 41, &[4, 1], false),
             (all, 2_048_576, &[], true),

@@ -480,6 +480,8 @@ async fn mixed_section_requests_and_history_on_live_sockets() {
         proofs: true,
         addr_v2: false,
         keepalive: false,
+        fee_filter: false,
+        mempool_sync: false,
     };
     let original = reply(102);
     for offers in [

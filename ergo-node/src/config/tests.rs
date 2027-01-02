@@ -2315,6 +2315,8 @@ fn p2p_extensions_require_independent_opt_in() {
             cfg.proofs,
             cfg.addr_v2,
             cfg.keepalive,
+            cfg.fee_filter,
+            cfg.mempool_sync,
         ]
     };
     assert!(flags(&defaults).iter().all(|&on| !on));
@@ -2326,6 +2328,8 @@ fn p2p_extensions_require_independent_opt_in() {
         "proofs",
         "addr_v2",
         "keepalive",
+        "fee_filter",
+        "mempool_sync",
     ];
     for mask in 0..(1 << names.len()) {
         let mut config = String::from("[peers]\nknown = [\"127.0.0.1:9030\"]\n");

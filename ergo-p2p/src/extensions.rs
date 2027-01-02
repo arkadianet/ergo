@@ -15,6 +15,10 @@ mod addr_v2;
 pub use addr_v2::{InvalidPeerAddress, PeerAddress, ADDR_V2, MAX_ADDR_V2, MAX_ADDR_V2_PAYLOAD};
 mod header_ranges;
 pub use header_ranges::{compress_header_page, HEADER_RANGES, MAX_HEADER_BYTES, MAX_HEADER_COUNT};
+mod mempool;
+pub use mempool::{
+    FEE_FILTER, MAX_MEMPOOL_BYTES, MAX_MEMPOOL_COUNT, MAX_MEMPOOL_TX_BYTES, MEMPOOL_SYNC,
+};
 mod proofs;
 pub use proofs::{
     valid_tx_proof_ids, ProofMessage, TxProofBranch, TxProofStep, MAX_BOX_PROOF_BYTES,
@@ -44,6 +48,8 @@ pub struct Extensions {
     pub proofs: bool,
     pub addr_v2: bool,
     pub keepalive: bool,
+    pub fee_filter: bool,
+    pub mempool_sync: bool,
 }
 
 impl Extensions {
@@ -57,6 +63,8 @@ impl Extensions {
             PROOFS,
             ADDR_V2,
             KEEPALIVE,
+            FEE_FILTER,
+            MEMPOOL_SYNC,
         ]
         .into_iter()
         .filter(|pair| self.supports(*pair))
@@ -72,6 +80,8 @@ impl Extensions {
             PROOFS => self.proofs,
             ADDR_V2 => self.addr_v2,
             KEEPALIVE => self.keepalive,
+            FEE_FILTER => self.fee_filter,
+            MEMPOOL_SYNC => self.mempool_sync,
             _ => false,
         }
     }
@@ -86,6 +96,8 @@ impl Extensions {
             proofs: agreed(PROOFS),
             addr_v2: agreed(ADDR_V2),
             keepalive: agreed(KEEPALIVE),
+            fee_filter: agreed(FEE_FILTER),
+            mempool_sync: agreed(MEMPOOL_SYNC),
         }
     }
 
@@ -98,6 +110,8 @@ impl Extensions {
             (self.proofs, proofs::MAX_PAYLOAD),
             (self.addr_v2, MAX_ADDR_V2_PAYLOAD),
             (self.keepalive, KEEPALIVE_SIZE),
+            (self.fee_filter, mempool::FEE_FILTER_SIZE),
+            (self.mempool_sync, MAX_MEMPOOL_BYTES as usize),
         ]
         .into_iter()
         .filter_map(|(enabled, size)| enabled.then_some(size))
@@ -120,6 +134,8 @@ pub(crate) fn valid_length(pair: [u8; 2], operation: u8, len: usize) -> bool {
         PROOFS => proofs::valid_length(operation, len),
         ADDR_V2 => addr_v2::valid_length(operation, len),
         KEEPALIVE => matches!(operation, 0 | 1) && len == KEEPALIVE_SIZE,
+        FEE_FILTER => len == mempool::FEE_FILTER_SIZE,
+        MEMPOOL_SYNC => mempool::valid_length(operation, len),
         _ => false,
     }
 }
@@ -216,6 +232,22 @@ pub enum ExtensionMessage {
     Pong {
         nonce: u64,
     },
+    /// nanoERG per KiB. Zero clears the filter.
+    FeeFilter {
+        min_rate: u64,
+    },
+    GetMempool {
+        tag: u32,
+        min_rate: u64,
+        max_count: u8,
+        /// Includes the entire reply payload, starting with the pair.
+        max_bytes: u32,
+    },
+    /// Opaque until the node checks the live request and its tighter limits.
+    Mempool {
+        tag: u32,
+        transactions: Vec<Vec<u8>>,
+    },
     GetHeaders {
         tag: u32,
         after: [u8; 32],
@@ -254,6 +286,8 @@ pub enum ExtensionError {
     InvalidAddresses,
     #[error("zero keepalive nonce")]
     InvalidNonce,
+    #[error("invalid mempool request or reply")]
+    InvalidMempool,
 }
 
 fn check_request(modifier_type: u8, ids: &[[u8; 32]]) -> Result<(), ExtensionError> {
@@ -363,6 +397,19 @@ impl ExtensionMessage {
             Self::Proof(message) => message.encode(),
             Self::GetAddrV2 { tag } => tagged(ADDR_V2, GET, *tag, 0),
             Self::AddrV2 { tag, addresses } => addr_v2::reply(*tag, addresses),
+            Self::FeeFilter { min_rate } => {
+                let mut out = Vec::with_capacity(mempool::FEE_FILTER_SIZE);
+                out.extend_from_slice(&FEE_FILTER);
+                out.extend_from_slice(&min_rate.to_be_bytes());
+                Ok(out)
+            }
+            Self::GetMempool {
+                tag,
+                min_rate,
+                max_count,
+                max_bytes,
+            } => mempool::get(*tag, *min_rate, *max_count, *max_bytes),
+            Self::Mempool { tag, transactions } => mempool::reply(*tag, transactions),
             Self::Ping { nonce } | Self::Pong { nonce } => {
                 if *nonce == 0 {
                     return Err(ExtensionError::InvalidNonce);
@@ -450,6 +497,10 @@ impl ExtensionMessage {
             HEADER_RANGES => header_ranges::decode(payload),
             PROOFS => proofs::decode(payload).map(Self::Proof),
             ADDR_V2 => addr_v2::decode(payload),
+            FEE_FILTER => Ok(Self::FeeFilter {
+                min_rate: u64::from_be_bytes(payload[2..].try_into().unwrap()),
+            }),
+            MEMPOOL_SYNC => mempool::decode(payload),
             KEEPALIVE => {
                 let nonce = u64::from_be_bytes(payload[3..].try_into().unwrap());
                 if nonce == 0 {

@@ -516,6 +516,8 @@ pub(super) struct TomlPeers {
     pub(super) addr_v2: Option<bool>,
     pub(super) addr_v2_announce: Vec<String>,
     pub(super) keepalive: Option<bool>,
+    pub(super) fee_filter: Option<bool>,
+    pub(super) mempool_sync: Option<bool>,
 }
 
 /// `[sync]` TOML section: tunables for the download pipeline.

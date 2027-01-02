@@ -121,6 +121,10 @@ pub struct NodeConfig {
     pub addr_v2_announce: Vec<ergo_p2p::extensions::PeerAddress>,
     /// Use nonce-matched Ping and Pong for RTT and dead socket detection.
     pub keepalive: bool,
+    /// Share advisory transaction relay floors in nanoERG per 1024 bytes.
+    pub fee_filter: bool,
+    /// Request and serve one-round-trip batches of public mempool transactions.
+    pub mempool_sync: bool,
     /// Address to bind our inbound TCP listener on. `None` → outbound
     /// only (no inbound listener spawned). When present, the node
     /// accepts inbound peers up to `peer_limits.max_inbound()`.

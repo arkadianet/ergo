@@ -36,6 +36,7 @@ use crate::weight::WeightInputs;
 use crate::MempoolObserver;
 
 mod rebroadcast;
+mod relay;
 
 /// One member of an assembled package: a fully-validated transaction whose
 /// facts (weight, cost, materialized outputs) are known, ready for the atomic
