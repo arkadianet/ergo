@@ -253,8 +253,9 @@ selected header at that height has the same ID. Never fetch headers to
 satisfy a hint. Discard a conflicting record, recheck after chain changes
 and expire stale records. Senders SHOULD coalesce changes and send at most
 once per 30 seconds, with a refresh around 120 seconds. Receivers SHOULD
-expire records after 180 seconds. Loss of a hint restores ordinary
-selection.
+allow for delivery jitter (for example, accept updates 29 seconds apart)
+and expire records 180 seconds after the last accepted update. Loss of a
+hint restores ordinary selection.
 
 Use coverage per type and height alongside demonstrated performance,
 capacity and peer diversity. Prefer suppliers likely to have that item,
@@ -342,7 +343,9 @@ count. Let `L` be the entire compressed payload length including its
 4. Continue from the validated selected tip after a full page. Use
    standard sync on an empty page, mismatch or timeout. A short page
    can be followed by standard sync to check for a fork or tip.
-   Keep independent suppliers available while waiting.
+   If the local validation budget is exhausted after a full page, use
+   standard sync until the budget resets without applying a peer failure
+   cooldown. Keep independent suppliers available while waiting.
 
 A suggested policy caps requests at one per socket and eight globally,
 avoids duplicate anchors and uses a three-second deadline. Bound queued

@@ -149,6 +149,57 @@ fn empty_or_timed_out_pages_resume_legacy_without_retrying_the_same_tag() {
 }
 
 #[test]
+fn full_page_resumes_after_the_peer_or_global_work_window_resets() {
+    let raw = std::fs::read("../test-vectors/mainnet/headers_1_2000.json").unwrap();
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&raw).unwrap();
+    let page = ExtensionMessage::Headers {
+        tag: 1,
+        headers: rows[1..=usize::from(MAX_HEADER_COUNT)]
+            .iter()
+            .map(|row| hex::decode(row["bytes"].as_str().unwrap()).unwrap())
+            .collect(),
+    }
+    .encode()
+    .unwrap();
+    for global in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = make_state(&dir.path().join("node.redb"));
+        let now = Instant::now();
+        let a = peer(1);
+        let mut rx = connect(&mut state, a, now);
+        seed(&mut state, 1);
+        assert!(try_request(&mut state, a, now));
+        next(&mut rx);
+        // Spend the rest of this window before the full response arrives.
+        let (window, cap) = if global {
+            (&mut state.registry.header_work, GLOBAL_WORK)
+        } else {
+            let runtime = state.registry.peers.get_mut(&a).unwrap();
+            (&mut runtime.extensions.headers.request_work, PEER_WORK)
+        };
+        assert!(window.reserve(now, cap - u32::from(MAX_HEADER_COUNT), cap));
+        expects_fallback(&handle(&mut state, a, &page, now), a);
+        let tip = state.store.chain_state_meta();
+        assert_eq!(tip.best_header_height, 1 + u32::from(MAX_HEADER_COUNT));
+        assert!(!waiting(&state, &a));
+        assert!(!try_request(
+            &mut state,
+            a,
+            now + Duration::from_millis(999)
+        ));
+        assert!(try_request(&mut state, a, now + Duration::from_secs(1)));
+        assert_eq!(
+            next(&mut rx),
+            ExtensionMessage::GetHeaders {
+                tag: 2,
+                after: tip.best_header_id,
+                limit: MAX_HEADER_COUNT,
+            }
+        );
+    }
+}
+
+#[test]
 fn budget_and_queue_bound_even_empty_or_replayed_requests() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = make_state(&dir.path().join("node.redb"));
@@ -245,6 +296,7 @@ fn a_short_page_uses_canonical_successors_and_a_stale_anchor_is_ignored() {
     assert_eq!(client.sections_received_total, 3);
     assert_eq!(client.store.chain_state_meta().best_header_height, 5);
     assert_eq!(client.executor.orphan_headers_len(), 0);
+    assert!(!try_request(&mut client, a, later + Duration::from_secs(1)));
 }
 
 #[test]

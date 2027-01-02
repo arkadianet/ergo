@@ -116,6 +116,37 @@ fn moving_serving_floor_coalesces_and_an_inflight_request_gets_pruned() {
 }
 
 #[test]
+fn history_accepts_receive_jitter_without_allowing_rapid_replacements() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = make_state(&dir.path().join("state.redb"));
+    let peer = ([10, 0, 0, 3], 9030).into();
+    let now = Instant::now();
+    let _rx = connect(&mut state, peer, now);
+    recovery_chain(state.store.as_utxo_mut().unwrap());
+    let mut hint = local_history_ranges(&state).unwrap();
+    let coverage = |s: &NodeState| s.registry.peers[&peer].extensions.snapshot_coverage(2);
+
+    // Sends are 30 seconds apart, but the second packet arrives 100 ms faster.
+    hint.ranges[4] = HistoryRange::Empty;
+    receive_history(&mut state, peer, hint, now + Duration::from_millis(200));
+    assert_eq!(coverage(&state), Some(false));
+    hint.ranges[4] = HistoryRange::Inclusive { low: 2, high: 2 };
+    let second = now + UPDATE + Duration::from_millis(100);
+    receive_history(&mut state, peer, hint, second);
+    assert_eq!(coverage(&state), Some(true));
+
+    hint.ranges[4] = HistoryRange::Empty;
+    receive_history(&mut state, peer, hint, second + Duration::from_secs(28));
+    assert_eq!(coverage(&state), Some(true));
+    tick(&mut state, second + EXPIRE);
+    assert_eq!(
+        coverage(&state),
+        None,
+        "rejected updates cannot refresh a hint"
+    );
+}
+
+#[test]
 fn history_needs_a_local_anchor_and_loses_weight_on_conflict_expiry_or_reconnect() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = make_state(&dir.path().join("state.redb"));

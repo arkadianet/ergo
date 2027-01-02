@@ -158,6 +158,30 @@ fn a_proof_expiring_while_the_worker_is_delayed_is_swept_after_commit() {
 }
 
 #[test]
+fn ad_proof_serving_floor_survives_reopen_without_sweeping() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (mut store, first, proof) = staged_proof(&path);
+    assert_eq!(store.ad_proof_serving_floor(), Some(1));
+    let root = store.root_digest();
+    store.apply_block_unchecked(1, &first, &root, &[]).unwrap();
+    store.chain_state.best_header_height = 2;
+    store.chain_state.best_header_id = header_at(2).1;
+    assert_eq!(store.remove_expired_ad_proofs(WIDE).unwrap(), 1);
+    drop(store);
+
+    // A wider suffix cannot restore the removed proof. The first range
+    // advertisement must respect the saved boundary before any sweep runs.
+    let mut store = StateStore::open(&path).unwrap();
+    store.set_ad_proofs_suffix_length(Some(100), false);
+    assert!(store.get_block_section(&proof).unwrap().is_none());
+    assert_eq!(store.ad_proof_serving_floor(), Some(2));
+    assert_eq!(store.ad_proof_scan_position(), 2);
+    store.set_ad_proofs_apply_policy(super::super::AdProofsApplyPolicy::VerifyShipped);
+    assert_eq!(store.ad_proof_serving_floor(), Some(2));
+}
+
+#[test]
 fn sections_below_the_floor_are_removed_in_steps() {
     let dir = tempfile::tempdir().unwrap();
     // What 0.17.0 left of heights 4 to 11, and the blocks it keeps.

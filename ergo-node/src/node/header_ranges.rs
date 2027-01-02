@@ -91,15 +91,25 @@ pub(super) fn solicited(state: &NodeState, peer: &PeerId, payload: &[u8]) -> boo
 /// Only replace a normal header sync when a validated anchor exists. Keep
 /// discovery on other peers running, including during a slow page.
 pub(super) fn try_request(state: &mut NodeState, peer: PeerId, now: Instant) -> bool {
+    matches!(request_page(state, peer, now), PageRequest::Pending)
+}
+
+enum PageRequest {
+    Pending,
+    BudgetExhausted,
+    Unavailable,
+}
+
+fn request_page(state: &mut NodeState, peer: PeerId, now: Instant) -> PageRequest {
     let Some(runtime) = state.registry.peers.get(&peer) else {
-        return false;
+        return PageRequest::Unavailable;
     };
     let ext = &runtime.extensions;
     if !ext.agreed.header_ranges || sync_helpers::popow_blocks_sync_info(state) {
-        return false;
+        return PageRequest::Unavailable;
     }
     if ext.headers.request.is_some() {
-        return true;
+        return PageRequest::Pending;
     }
     let chain = state.store.chain_state_meta();
     if chain.best_header_height == 0
@@ -109,11 +119,11 @@ pub(super) fn try_request(state: &mut NodeState, peer: PeerId, now: Instant) -> 
             .fallback_at
             .is_some_and(|t| now.saturating_duration_since(t) < FALLBACK_INTERVAL)
     {
-        return false;
+        return PageRequest::Unavailable;
     }
     let after = chain.best_header_id;
     let Some(tag) = ext.headers.last_sent.checked_add(1) else {
-        return false;
+        return PageRequest::Unavailable;
     };
     let mut live = 0;
     for pending in state
@@ -124,7 +134,7 @@ pub(super) fn try_request(state: &mut NodeState, peer: PeerId, now: Instant) -> 
     {
         live += 1;
         if pending.after == after || live >= MAX_OUTSTANDING {
-            return false;
+            return PageRequest::Unavailable;
         }
     }
     let runtime = state.registry.peers.get_mut(&peer).unwrap();
@@ -137,12 +147,15 @@ pub(super) fn try_request(state: &mut NodeState, peer: PeerId, now: Instant) -> 
             .registry
             .header_work
             .reserve(now, limit.into(), GLOBAL_WORK)
-        || runtime
-            .outbound_tx
-            .try_send_extension(ExtensionMessage::GetHeaders { tag, after, limit })
-            .is_err()
     {
-        return false;
+        return PageRequest::BudgetExhausted;
+    }
+    if runtime
+        .outbound_tx
+        .try_send_extension(ExtensionMessage::GetHeaders { tag, after, limit })
+        .is_err()
+    {
+        return PageRequest::Unavailable;
     }
     h.last_sent = tag;
     h.request = Some(Pending {
@@ -151,7 +164,7 @@ pub(super) fn try_request(state: &mut NodeState, peer: PeerId, now: Instant) -> 
         limit,
         at: now,
     });
-    true
+    PageRequest::Pending
 }
 
 fn fallback(state: &mut NodeState, peer: PeerId, now: Instant, actions: &mut Vec<Action>) {
@@ -160,6 +173,13 @@ fn fallback(state: &mut NodeState, peer: PeerId, now: Instant, actions: &mut Vec
     };
     runtime.extensions.headers.request = None;
     runtime.extensions.headers.fallback_at = Some(now);
+    send_sync_info(state, peer, actions);
+}
+
+fn send_sync_info(state: &NodeState, peer: PeerId, actions: &mut Vec<Action>) {
+    let Some(runtime) = state.registry.peers.get(&peer) else {
+        return;
+    };
     if let Ok(payload) = build_sync_info_payload(runtime.sync_version, &state.store) {
         actions.push(Action::SendToPeer {
             peer,
@@ -268,11 +288,15 @@ pub(super) fn handle(
             ));
         }
     }
-    if !result.complete
-        || result.accepted != usize::from(req.limit)
-        || !try_request(state, peer, now)
-    {
+    if !result.complete || result.accepted != usize::from(req.limit) {
         fallback(state, peer, now, &mut actions);
+    } else {
+        match request_page(state, peer, now) {
+            PageRequest::Pending => {}
+            // Keep syncing while local work replenishes. The peer succeeded.
+            PageRequest::BudgetExhausted => send_sync_info(state, peer, &mut actions),
+            PageRequest::Unavailable => fallback(state, peer, now, &mut actions),
+        }
     }
     actions
 }

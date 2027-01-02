@@ -10,6 +10,8 @@ use super::section_serving::local_history_ranges;
 use super::{NodeState, PeerRuntime};
 
 const UPDATE: Duration = Duration::from_secs(30);
+// Consecutive advertisements sent on schedule can arrive slightly closer together.
+const RECEIVE_INTERVAL: Duration = UPDATE.saturating_sub(Duration::from_secs(1));
 const REFRESH: Duration = Duration::from_secs(120);
 const EXPIRE: Duration = Duration::from_secs(180);
 
@@ -95,7 +97,7 @@ pub(super) fn receive_history(
     if !ext.agreed.history_ranges
         || ext
             .last_received
-            .is_some_and(|t| now.saturating_duration_since(t) < UPDATE)
+            .is_some_and(|t| now.saturating_duration_since(t) < RECEIVE_INTERVAL)
     {
         return;
     }

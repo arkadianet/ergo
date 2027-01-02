@@ -26,13 +26,26 @@ pub const MAX_SENDABLE_SECTION_BYTES: usize = 8_194_263;
 const AD_PROOFS_REMOVED_BELOW_KEY: &str = "ad_proofs_removed_below_v1";
 
 /// Position of the search, kept in memory between calls.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct AdProofRemoval {
     enabled: bool,
-    /// Heights below are done; `None` until the saved position was read.
-    next: Option<u32>,
+    /// Heights below this one have already been searched.
+    next: u32,
     saved: u32,
     retry_at: Option<Instant>,
+}
+
+impl AdProofRemoval {
+    /// Serving needs the persisted boundary even if sweeping is disabled.
+    pub(super) fn load(read_txn: &redb::ReadTransaction) -> Result<Self, StateError> {
+        let saved = section_removal::saved_position(read_txn, AD_PROOFS_REMOVED_BELOW_KEY)?;
+        Ok(Self {
+            enabled: false,
+            next: saved,
+            saved,
+            retry_at: None,
+        })
+    }
 }
 
 impl StateStore {
@@ -51,7 +64,7 @@ impl StateStore {
     /// Consumers of stored section sizes must account for the actual sweep,
     /// which can take many ticks to reach the configured retention boundary.
     pub fn ad_proof_scan_position(&self) -> u32 {
-        self.ad_proof_removal.next.unwrap_or(1)
+        self.ad_proof_removal.next
     }
 
     /// Lowest height whose AD proof is kept, `None` when none is.
@@ -65,7 +78,7 @@ impl StateStore {
     /// Individual proofs may still be missing or too large to send.
     pub fn ad_proof_serving_floor(&self) -> Option<u32> {
         if self.ad_proofs_apply_policy == AdProofsApplyPolicy::VerifyShipped {
-            return Some(1);
+            return Some(self.ad_proof_scan_position());
         }
         self.lowest_kept_ad_proof()
             .map(|low| low.max(self.ad_proof_scan_position()))
@@ -164,19 +177,10 @@ impl StateStore {
         let end = self
             .lowest_kept_ad_proof()
             .map_or(applied_end, |lowest| lowest.min(applied_end));
-        let start = match self.ad_proof_removal.next {
-            Some(next) => next,
-            None => {
-                let saved =
-                    section_removal::saved_position(&read_txn, AD_PROOFS_REMOVED_BELOW_KEY)?;
-                self.ad_proof_removal.saved = saved;
-                saved
-            }
-        }
         // After a rollback, blocks are applied again at searched heights.
-        .min(applied_end);
+        let start = self.ad_proof_removal.next.min(applied_end);
         if start >= end {
-            self.ad_proof_removal.next = Some(start);
+            self.ad_proof_removal.next = start;
             return Ok(0);
         }
 
@@ -204,7 +208,7 @@ impl StateStore {
             )?;
             self.ad_proof_removal.saved = found.next;
         }
-        self.ad_proof_removal.next = Some(found.next);
+        self.ad_proof_removal.next = found.next;
         if !found.ids.is_empty() {
             tracing::debug!(
                 removed = found.ids.len(),
