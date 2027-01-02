@@ -43,7 +43,7 @@ fn generator_key_box() -> ErgoBox {
 }
 
 /// A node at height 12 whose UTXO set holds [`generator_key_box`].
-fn node_at_tip(directory: &Path) -> NodeState {
+pub(in crate::node) fn node_at_tip(directory: &Path) -> NodeState {
     let spendable = generator_key_box();
     let mut store = StateStore::open(&directory.join("state.redb"))
         .unwrap()
@@ -445,3 +445,6 @@ fn the_unconfirmed_view_is_kept_until_the_pool_changes() {
     handle_sync_tick_at(&mut node, now);
     assert!(std::sync::Arc::ptr_eq(&filled, &view.pool_output_index()));
 }
+
+#[path = "tx_refetch/mempool_extensions.rs"]
+mod mempool_extensions;

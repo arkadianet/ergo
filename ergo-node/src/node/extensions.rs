@@ -44,6 +44,8 @@ pub(super) struct PeerExtensions {
     pub proof_work: WorkWindow,
     pub discovery: super::addr_v2::Discovery,
     pub keepalive: super::keepalive::Keepalive,
+    pub fees: super::fee_filter::Fees,
+    pub pool: super::mempool_sync::Session,
     pub headers: super::header_ranges::HeaderRanges,
     last_received: Option<Instant>,
     remote: Option<HistoryRanges>,

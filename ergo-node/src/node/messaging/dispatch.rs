@@ -532,6 +532,9 @@ fn handle_extension(
     payload: &[u8],
     now: Instant,
 ) -> Vec<Action> {
+    if payload.starts_with(&ergo_p2p::extensions::MEMPOOL_SYNC) {
+        return crate::node::mempool_sync::handle(state, peer, payload, now);
+    }
     if payload.starts_with(&ergo_p2p::extensions::HEADER_RANGES) {
         return crate::node::header_ranges::handle(state, peer, payload, now);
     }
@@ -597,6 +600,10 @@ fn handle_extension(
         }
         ExtensionMessage::Pong { nonce } if ext.agreed.keepalive => {
             crate::node::keepalive::pong(state, peer, nonce, now);
+            Vec::new()
+        }
+        ExtensionMessage::FeeFilter { min_rate } if ext.agreed.fee_filter => {
+            ext.fees.receive(min_rate, now);
             Vec::new()
         }
         ExtensionMessage::History(ranges) if ext.agreed.history_ranges => {
@@ -827,7 +834,7 @@ fn collect_requested_modifiers(
 /// have room (the caller checks [`ergo_mempool::Mempool::peer_budget_spent`]).
 /// Admission refuses both cases before reading the bytes, so fetching them
 /// would only spend bandwidth.
-fn tx_fetch_open(state: &NodeState) -> bool {
+pub(in crate::node) fn tx_fetch_open(state: &NodeState) -> bool {
     let chain = state.store.chain_state_meta();
     let block_gap = chain
         .best_header_height

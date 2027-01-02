@@ -21,7 +21,7 @@ use super::{flush_actions, NodeState};
 
 /// Route the actions a mempool admission produced into outer-loop
 /// `Action`s. `BroadcastInv` becomes one `SendToPeer(Inv)` per
-/// connected peer except the source; `Penalize` becomes
+/// eligible peer except the source; `Penalize` becomes
 /// `Action::Penalize` for `peer_manager` consumption; `Observe` is
 /// already traced at the source so it's a structural no-op here.
 pub(super) fn route_mempool_actions(
@@ -46,9 +46,23 @@ pub(super) fn route_mempool_actions(
                         continue;
                     }
                 };
-                for peer in state.registry.peers.keys().copied().collect::<Vec<_>>() {
+                let now = Instant::now();
+                let mut rate = None;
+                for (&peer, runtime) in &state.registry.peers {
                     if Some(peer) == except {
                         continue;
+                    }
+                    // Only unsolicited transaction inventories are filtered.
+                    // Look up the actual byte rate at most once per broadcast.
+                    if runtime.extensions.agreed.fee_filter {
+                        let floor = runtime.extensions.fees.remote_floor(now);
+                        if floor > 0
+                            && rate
+                                .get_or_insert_with(|| state.mempool.relay_rate(&tx_id))
+                                .is_some_and(|actual| actual < floor)
+                        {
+                            continue;
+                        }
                     }
                     out.push(Action::SendToPeer {
                         peer,

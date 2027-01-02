@@ -1368,6 +1368,8 @@ impl NodeConfig {
             addr_v2: toml_cfg.peers.addr_v2.unwrap_or(false),
             addr_v2_announce,
             keepalive: toml_cfg.peers.keepalive.unwrap_or(false),
+            fee_filter: toml_cfg.peers.fee_filter.unwrap_or(false),
+            mempool_sync: toml_cfg.peers.mempool_sync.unwrap_or(false),
             bind_addr,
             declared_addr,
             agent_name,

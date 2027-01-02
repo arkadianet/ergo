@@ -43,6 +43,7 @@ pub(crate) struct PeerRegistry {
     pub(super) header_work: super::extensions::WorkWindow,
     pub(super) proof_work: super::extensions::WorkWindow,
     pub(super) addresses: super::addr_v2::Book,
+    pub(super) pool_budget: super::mempool_sync::Budget,
 }
 
 impl PeerRegistry {
@@ -52,6 +53,7 @@ impl PeerRegistry {
             header_work: Default::default(),
             proof_work: Default::default(),
             addresses: Default::default(),
+            pool_budget: Default::default(),
         }
     }
 

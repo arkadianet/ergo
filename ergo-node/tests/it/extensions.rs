@@ -123,3 +123,66 @@ async fn discovery_and_keepalive_are_independent_of_each_other_and_peers_code_tw
         node.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn cold_mempools_negotiate_independently_without_serving_or_requesting_transactions() {
+    use ergo_p2p::extensions::{FEE_FILTER, MAX_MEMPOOL_BYTES, MAX_MEMPOOL_COUNT, MEMPOOL_SYNC};
+
+    for offers in [
+        vec![],
+        vec![[1, 1]],
+        vec![FEE_FILTER],
+        vec![MEMPOOL_SYNC],
+        vec![FEE_FILTER, MEMPOOL_SYNC],
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::common::make_test_config(dir.path().to_owned());
+        config.known_peers = vec![listener.local_addr().unwrap()];
+        config.block_compression = true;
+        config.fee_filter = true;
+        config.mempool_sync = true;
+        let node = crate::common::spawn_node(config).await;
+        let mut conn = accept(&listener, &offers).await;
+        assert_eq!(conn.extensions().offers(), offers);
+        if conn.extensions().fee_filter {
+            send(
+                &mut conn,
+                ExtensionMessage::FeeFilter { min_rate: u64::MAX },
+            )
+            .await;
+        }
+        if conn.extensions().mempool_sync {
+            send(
+                &mut conn,
+                ExtensionMessage::GetMempool {
+                    tag: 7,
+                    min_rate: 0,
+                    max_count: MAX_MEMPOOL_COUNT,
+                    max_bytes: MAX_MEMPOOL_BYTES,
+                },
+            )
+            .await;
+        }
+        // Code 2 acts as a barrier for the preceding controls on this socket.
+        conn.send(message::CODE_GET_PEERS, Vec::new())
+            .await
+            .unwrap();
+        let budget = ReadBudget::new(PER_READER_MAX);
+        timeout(WAIT, async {
+            loop {
+                let admitted = conn.read_admitted_frame(&budget).await.unwrap();
+                let (frame, _permit) = admitted.into_message().await.unwrap();
+                match frame.code {
+                    message::CODE_GET_PEERS | message::CODE_SYNC_INFO => {}
+                    message::CODE_PEERS => break,
+                    other => panic!("unexpected frame while bootstrapping {other}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        drop(conn);
+        node.shutdown().await.unwrap();
+    }
+}

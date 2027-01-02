@@ -46,6 +46,8 @@ pub fn make_test_config(data_dir: PathBuf) -> NodeConfig {
         addr_v2: false,
         addr_v2_announce: vec![],
         keepalive: false,
+        fee_filter: false,
+        mempool_sync: false,
         peer_limits: PeerLimits::default(),
         bind_addr: None,
         declared_addr: None,

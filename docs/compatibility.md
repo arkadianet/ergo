@@ -89,7 +89,7 @@ continues to use standard messages. A compression-only peer keeps
 standard requests and its existing choice of reply encoding.
 
 The Scala 6.0.9 serializers at `cf631e4c` parsed Rust handshakes for
-all 128 combinations through `keepalive`. They preserved the standard
+all 512 combinations through `mempool_sync`. They preserved the standard
 features on both sides of the [extension offer](eip-draft-p2p-extensions.md#legacy-handshake).
 Standard 22 and 33 payloads for types 102, 104 and 108 round-tripped
 byte for byte. Scala's header serializer also reproduced the draft's
@@ -117,6 +117,17 @@ I2P and Reticulum hints. The TCP dialer uses IP addresses only.
 Publishing `addr_v2_announce` can link a public overlay destination to
 your TCP address. Keepalive records matched RTT at debug level and
 disconnects an unresponsive peer after 60 seconds without a ban.
+
+### Optional fee hints and mempool sampling
+
+Set `fee_filter = true` or `mempool_sync = true` independently under
+`[peers]` and restart. Both require an enabled mempool. All nine offers
+use 28 bytes in one feature. Fee hints use nanoERG per 1,024 bytes and
+affect only announcements to the requesting peer. The normal absolute
+fee and cost policy still governs admission. When the node is near its
+tip, a single GetMempool exchange can supply up to 16 public transactions
+in 128 KiB. Each transaction must pass the normal checks. The sample
+can omit dependencies, including data inputs.
 
 ### Optional contiguous header sync
 

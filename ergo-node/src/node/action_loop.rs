@@ -102,6 +102,14 @@ pub(super) async fn action_loop(
     // IBD fed off this timer.
     let mut sync_tick = tokio::time::interval(Duration::from_secs(1));
     let mut mempool_tick = tokio::time::interval(Duration::from_millis(mempool_tick_ms));
+    // Avoid scanning the registry on every pool tick when disabled. Every
+    // send still requires the live socket's negotiated pair.
+    let filter_fees = state
+        .our_handshake
+        .offers_extension(ergo_p2p::extensions::FEE_FILTER);
+    let hydrate = state
+        .our_handshake
+        .offers_extension(ergo_p2p::extensions::MEMPOOL_SYNC);
     // Memory observability: enabled by `ERGO_MEM_CSV=<path>`. When
     // unset the tick still fires but `sample_memory` is a no-op,
     // keeping overhead negligible. Path captured once at loop start;
@@ -254,6 +262,13 @@ pub(super) async fn action_loop(
                     }
                     _ = mempool_tick.tick() => {
                         handle_mempool_tick(&mut state, mining.as_ref().map(|w| &w.handle));
+                        // Hydrate incrementally after reconciling the pool with the tip.
+                        if filter_fees {
+                            super::fee_filter::tick(&mut state, Instant::now());
+                        }
+                        if hydrate {
+                            super::mempool_sync::tick(&mut state, Instant::now());
+                        }
                     }
                     _ = wait_for_mining_deadline(mining_deadline) => {}
                     Some(first) = event_rx.recv() => {
