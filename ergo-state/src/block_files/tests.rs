@@ -91,10 +91,79 @@ fn range_reads_check_the_full_section_id_across_a_rollback() -> Result<()> {
 }
 
 #[test]
+fn batched_large_bodies_share_only_with_their_own_extension() -> Result<()> {
+    use ergo_storage::block::{BODY_TARGET, LARGE_TX_TARGET, PROOF_TARGET};
+
+    let dir = tempdir().unwrap();
+    let (db, files) = attach(&dir.path().join("state.redb"));
+    let large = vec![7; BODY_TARGET + 1];
+    let split = vec![8; LARGE_TX_TARGET + 1];
+    let proof = vec![9; PROOF_TARGET + 1];
+    let inputs = [
+        section(1, 102, 1, b"first"),
+        section(2, 102, 2, &large),
+        section(3, 104, 2, &proof),
+        section(4, 108, 2, b"ext"),
+        section(5, 102, 3, &split), // no extension
+        section(6, 108, 4, b"x"),   // no transactions
+        section(7, 102, 5, &large[..BODY_TARGET]),
+    ];
+    apply(&db, &files, &inputs)?;
+    let read = db.begin_read()?;
+    let layout = |height| -> Result<Vec<_>> {
+        catalog::at_height(&read, Stream::Body, height)?
+            .into_iter()
+            .map(|row| {
+                Ok((
+                    row.first,
+                    row.last,
+                    active::plan(&read, row.at, row.stream)?.raw_size(),
+                ))
+            })
+            .collect()
+    };
+    assert_eq!(layout(1)?, [(1, 1, 5)]);
+    assert_eq!(layout(2)?, [(2, 2, large.len() + 3)]);
+    assert_eq!(layout(3)?, [(3, 3, LARGE_TX_TARGET), (3, 3, 1)]);
+    // The missing transaction section starts a new ordinary frame. A
+    // transaction section exactly at the threshold can still share it.
+    assert_eq!(layout(5)?, [(4, 5, BODY_TARGET), (5, 5, 1)]);
+    assert_eq!(catalog::at_height(&read, Stream::Proof, 2)?.len(), 2);
+    for s in inputs {
+        assert_eq!(
+            sections::read_with(&read, Some(&files), &s.id)?.unwrap(),
+            s.bytes
+        );
+    }
+    let at = catalog::at_height(&read, Stream::Body, 2)?[0].at;
+    let plan = active::plan(&read, at, Stream::Body)?;
+    plan.rebuild(
+        &files.dictionary,
+        [large.as_slice(), b"ext"].concat(),
+        at.hash,
+    )
+    .unwrap();
+
+    // Both tip publication and a by-ID override still split at 64 KiB.
+    apply(&db, &files, &[section(8, 102, 6, &large)])?;
+    let tables = HeaderSectionTables::new(db.clone());
+    tables.store_block_section_typed(&[9; 32], &large, 102)?;
+    let current = db.begin_read()?;
+    assert_eq!(catalog::at_height(&current, Stream::Body, 6)?.len(), 2);
+    assert!(matches!(catalog::by_id(&current, &[9; 32])?,
+        Some(ById::Present { frames, .. }) if frames.len() == 2));
+    Ok(())
+}
+
+#[test]
 fn one_snapshot_resolves_ranges_across_frames_by_height_and_by_id() -> Result<()> {
     let dir = tempdir().unwrap();
     let path = dir.path().join("state.redb");
-    let big: Vec<_> = (0..200_123).map(|i| (i % 241) as u8).collect();
+    const FRAME: u32 = ergo_storage::block::LARGE_TX_TARGET as u32;
+    const END: u32 = 3 * FRAME + 123;
+    let cross = FRAME - 7..2 * FRAME + 15;
+    let big: Vec<_> = (0..END).map(|i| (i % 241) as u8).collect();
+    let middle = &big[cross.start as usize..cross.end as usize];
     let first = section(1, 102, 1, b"first");
     let body = section(2, 102, 2, &big);
     let extension = section(3, 108, 2, b"extension");
@@ -107,7 +176,7 @@ fn one_snapshot_resolves_ranges_across_frames_by_height_and_by_id() -> Result<()
         let current = db.begin_read()?;
         let rows = catalog::at_height(&current, Stream::Body, 2)?;
         assert_eq!(rows.len(), 4);
-        assert_eq!(rows[0].first, 1);
+        assert!(rows.iter().all(|row| (row.first, row.last) == (2, 2)));
         assert_eq!(catalog::at_height(&current, Stream::Proof, 2)?.len(), 1);
         let tx = crate::begin_write_qr(&db)?;
         files.rollback(&tx, 1)?;
@@ -122,7 +191,7 @@ fn one_snapshot_resolves_ranges_across_frames_by_height_and_by_id() -> Result<()
         let query = Request {
             id: body.id,
             expected: Some((2, 102)),
-            range: Some(65_529..131_087),
+            range: Some(cross.clone()),
         };
         for tx in [&current, &after] {
             let ids = [first.id, body.id, extension.id, proof.id, body.id, [55; 32]];
@@ -139,29 +208,29 @@ fn one_snapshot_resolves_ranges_across_frames_by_height_and_by_id() -> Result<()
                 range: None,
             };
             let result = sections.transactions(&[
-                range(65_529..131_087),
+                range(cross.clone()),
                 range(1..2),
                 range(70_000..70_000),
                 legacy,
-                range(65_529..131_087),
+                range(cross.clone()),
             ])?;
             assert_eq!(
                 result,
                 [
-                    Some(big[65_529..131_087].to_vec()),
+                    Some(middle.to_vec()),
                     Some(vec![big[1]]),
                     Some(vec![]),
                     None,
-                    Some(big[65_529..131_087].to_vec())
+                    Some(middle.to_vec())
                 ]
             );
             // The middle range alone needs the last frame. A neighbouring
             // bad range or conflicting expected height must still fail.
             assert_eq!(
-                sections.transactions(&[range(2..4), range(200_120..200_123), range(2..4)])?,
+                sections.transactions(&[range(2..4), range(END - 3..END), range(2..4)])?,
                 [
                     Some(big[2..4].to_vec()),
-                    Some(big[200_120..].to_vec()),
+                    Some(big[END as usize - 3..].to_vec()),
                     Some(big[2..4].to_vec()),
                 ]
             );
@@ -180,7 +249,7 @@ fn one_snapshot_resolves_ranges_across_frames_by_height_and_by_id() -> Result<()
                 [Some(big[2..4].to_vec()), Some(big.clone()), Some(vec![])]
             );
             assert!(sections
-                .transactions(&[range(1..2), range(200_123..200_124)])
+                .transactions(&[range(1..2), range(END..END + 1)])
                 .is_err());
             assert!(sections
                 .transactions(&[
@@ -191,8 +260,8 @@ fn one_snapshot_resolves_ranges_across_frames_by_height_and_by_id() -> Result<()
                     }
                 ])
                 .is_err());
-            assert!(sections.transactions(&[range(200_123..200_124)]).is_err());
-            assert!(sections.transactions(&[range(200_124..200_124)]).is_err());
+            assert!(sections.transactions(&[range(END..END + 1)]).is_err());
+            assert!(sections.transactions(&[range(END + 1..END + 1)]).is_err());
             assert!(sections
                 .transactions(&[TransactionRead {
                     id: extension.id,
@@ -217,7 +286,7 @@ fn one_snapshot_resolves_ranges_across_frames_by_height_and_by_id() -> Result<()
                 true,
             )?;
             for (answer, (s, expected)) in results.into_iter().zip([
-                (body, &big[65_529..131_087]),
+                (body, middle),
                 (first, first.bytes),
                 (extension, extension.bytes),
                 (proof, proof.bytes),

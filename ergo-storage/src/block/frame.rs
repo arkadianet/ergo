@@ -1,6 +1,6 @@
 //! EGF1 frames. Bounds are independent of the encoder's packing target.
 
-use super::{Dictionary, Section, Stream};
+use super::{Dictionary, Section, Stream, BODY_TARGET, LARGE_TX_TARGET};
 use crate::{hash, invalid, wire::Cursor};
 use std::io::Result;
 use zstd::bulk::{Compressor, Decompressor};
@@ -193,6 +193,37 @@ impl Encoder {
             plain: Vec::with_capacity(target),
             parts: Vec::new(),
         })
+    }
+
+    /// Start a height in an ordered body batch. Pass zero if its transaction
+    /// section is absent. A large section can share with its own extension
+    /// but never with either neighbor, even if both neighbors are large.
+    pub fn begin_batched_body(
+        &mut self,
+        transaction_bytes: usize,
+        emit: &mut impl FnMut(Packed) -> Result<()>,
+    ) -> Result<()> {
+        self.begin_body_with_cap(transaction_bytes, LARGE_TX_TARGET, emit)
+    }
+
+    pub(super) fn begin_body_with_cap(
+        &mut self,
+        transaction_bytes: usize,
+        cap: usize,
+        emit: &mut impl FnMut(Packed) -> Result<()>,
+    ) -> Result<()> {
+        if self.stream != Stream::Body || !(BODY_TARGET..=MAX_RAW).contains(&cap) {
+            return Err(invalid("invalid batched body target"));
+        }
+        let large = transaction_bytes > BODY_TARGET && cap > BODY_TARGET;
+        if large || self.target != BODY_TARGET {
+            self.flush(emit)?;
+            self.target = if large { cap } else { BODY_TARGET };
+            // Grow once, only on demand. Appending a small extension to a
+            // nearly full transaction section could otherwise double capacity.
+            self.plain.reserve_exact(self.target);
+        }
+        Ok(())
     }
 
     /// `emit` receives each complete frame in order. Call `flush` before
