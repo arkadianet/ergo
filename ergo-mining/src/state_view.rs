@@ -33,6 +33,24 @@ use ergo_validation::{
     ActiveProtocolParameters, CheckedTransaction, ErgoValidationSettings, UtxoView,
 };
 
+/// The ordered validation results paired with their canonical transaction
+/// stream, excluding the section framing. Only the builder can supply this
+/// pairing. Callers of the public dry-run API cannot inject a cache key.
+pub struct PreparedTransactions<'a> {
+    pub(crate) checked: &'a [CheckedTransaction],
+    pub(crate) bytes: &'a [u8],
+    pub(crate) lengths: &'a [usize],
+}
+
+impl PreparedTransactions<'_> {
+    fn identifiers(&self) -> impl Iterator<Item = ([u8; 32], usize)> + '_ {
+        self.checked
+            .iter()
+            .map(|tx| *tx.tx_id())
+            .zip(self.lengths.iter().copied())
+    }
+}
+
 /// One consistent committed view of the chain + authenticated state, as
 /// the candidate builder consumes it. Implemented for the live
 /// `StateStore` (on-loop) and for `CommittedSnapshot` (off-loop engine).
@@ -73,6 +91,15 @@ pub trait CandidateStateView: UtxoView {
         &self,
         checked: &[CheckedTransaction],
     ) -> Result<(ADDigest, Vec<u8>, [u8; 32]), StateError>;
+    /// Same operation when the candidate builder has already produced the
+    /// complete canonical bytes. Only the proof cache needs that extra input.
+    fn candidate_dry_run_prepared(
+        &self,
+        transactions: &PreparedTransactions<'_>,
+    ) -> Result<(ADDigest, Vec<u8>, [u8; 32]), StateError> {
+        self.candidate_dry_run(transactions.checked)
+    }
+
     /// Whether the Mode 2 (UTXO-snapshot) first-epoch trust sentinel is armed in
     /// this committed view. While armed, the cumulative validation settings the
     /// view reports are still the launch defaults (not the real pre-snapshot
@@ -332,13 +359,14 @@ pub struct CandidateProofCache {
     entry: Option<CachedCandidateProof>,
 }
 
-#[derive(PartialEq, Eq)]
 struct CandidateProofKey {
     parent_id: [u8; 32],
     parent_root: ADDigest,
     /// Exact equality avoids a hash-only cache key. The checked id is included
     /// because it supplies output-box identity to the state-change builder.
-    transactions: Vec<([u8; 32], Vec<u8>)>,
+    /// Lengths preserve exact transaction boundaries in the flat byte stream.
+    identifiers: Vec<([u8; 32], usize)>,
+    bytes: Vec<u8>,
 }
 
 struct CachedCandidateProof {
@@ -434,27 +462,42 @@ impl<V: CandidateStateView> CandidateStateView for ProofCachingView<'_, V> {
         &self,
         checked: &[CheckedTransaction],
     ) -> Result<(ADDigest, Vec<u8>, [u8; 32]), StateError> {
+        // Standalone dry runs have no prepared block section. Keep their
+        // cache keys interchangeable with those supplied by the builder.
+        let mut writer = VlqWriter::new();
+        let mut lengths = Vec::with_capacity(checked.len());
+        for tx in checked {
+            let start = writer.len();
+            write_transaction(&mut writer, tx.transaction())
+                .map_err(|e| StateError::Serialization(format!("candidate proof key: {e}")))?;
+            lengths.push(writer.len() - start);
+        }
+        self.candidate_dry_run_prepared(&PreparedTransactions {
+            checked,
+            bytes: writer.as_slice(),
+            lengths: &lengths,
+        })
+    }
+
+    fn candidate_dry_run_prepared(
+        &self,
+        transactions: &PreparedTransactions<'_>,
+    ) -> Result<(ADDigest, Vec<u8>, [u8; 32]), StateError> {
         self.hit.set(Some(false));
         let parent_id = self.view.best_full_block_id();
-        let transactions = checked
-            .iter()
-            .map(|tx| {
-                let mut writer = VlqWriter::new();
-                write_transaction(&mut writer, tx.transaction())
-                    .map_err(|e| StateError::Serialization(format!("candidate proof key: {e}")))?;
-                Ok((*tx.tx_id(), writer.result()))
-            })
-            .collect::<Result<Vec<_>, StateError>>()?;
-        let key = CandidateProofKey {
-            parent_id,
-            parent_root: self.parent_root,
-            transactions,
-        };
-
         {
             let mut cache = self.cache.borrow_mut();
             if let Some(entry) = &cache.entry {
-                if entry.key == key {
+                let key = &entry.key;
+                if key.parent_id == parent_id
+                    && key.parent_root == self.parent_root
+                    && key.bytes == transactions.bytes
+                    && key
+                        .identifiers
+                        .iter()
+                        .copied()
+                        .eq(transactions.identifiers())
+                {
                     self.hit.set(Some(true));
                     return Ok((entry.state_root, entry.proof.clone(), parent_id));
                 }
@@ -465,10 +508,15 @@ impl<V: CandidateStateView> CandidateStateView for ProofCachingView<'_, V> {
             cache.entry = None;
         }
 
-        let result = self.view.candidate_dry_run(checked)?;
+        let result = self.view.candidate_dry_run_prepared(transactions)?;
         if result.2 == parent_id {
             self.cache.borrow_mut().entry = Some(CachedCandidateProof {
-                key,
+                key: CandidateProofKey {
+                    parent_id,
+                    parent_root: self.parent_root,
+                    identifiers: transactions.identifiers().collect(),
+                    bytes: transactions.bytes.to_vec(),
+                },
                 state_root: result.0,
                 proof: result.1.clone(),
             });
@@ -944,6 +992,49 @@ mod tests {
             assert_eq!(result.2, *header.parent_id.as_bytes());
             assert_eq!(blake2b256(&result.1), header.ad_proofs_root);
         }
+    }
+
+    #[test]
+    fn prepared_proof_keys_match_direct_calls_and_miss_on_witness_only_changes() {
+        let fixture = oracle_fixture();
+        let (_directory, store) = oracle_store(&fixture);
+        let snapshot = store.committed_snapshot().unwrap().unwrap();
+        let header = oracle_header(&fixture.block);
+        let mut cache = CandidateProofCache::default();
+        let original = oracle_checked(&fixture, &snapshot, header.timestamp, false, |_| {});
+        let mut section = crate::assembled_block::TransactionSection::new(header.version).unwrap();
+        for tx in &original {
+            let form =
+                ergo_ser::block_transactions::block_form(tx.transaction(), header.version).unwrap();
+            section.push(form.bytes);
+        }
+        let section = section.finish();
+        let prepared = section.prepared(&original);
+        let view = ProofCachingView::new(&snapshot, snapshot.state_root(), &mut cache);
+        let result = view.candidate_dry_run_prepared(&prepared).unwrap();
+        assert_eq!(view.cache_hit(), Some(false));
+        assert_eq!(view.candidate_dry_run(&original).unwrap(), result);
+        assert_eq!(view.cache_hit(), Some(true));
+
+        // Scripts are skipped only to construct an altered witness with
+        // identical bytes-to-sign. The AVL operation stream stays the same.
+        let changed = oracle_checked(&fixture, &snapshot, header.timestamp, true, |tx| {
+            tx.inputs[0].spending_proof.proof.push(1);
+        });
+        assert!(original
+            .iter()
+            .map(CheckedTransaction::tx_id)
+            .eq(changed.iter().map(CheckedTransaction::tx_id)));
+        assert_eq!(view.candidate_dry_run(&changed).unwrap(), result);
+        assert_eq!(view.cache_hit(), Some(false));
+        assert_eq!(view.candidate_dry_run_prepared(&prepared).unwrap(), result);
+        assert_eq!(view.cache_hit(), Some(false));
+
+        let another_root = ADDigest::from_bytes([7; 33]);
+        assert_ne!(another_root, snapshot.state_root());
+        let view = ProofCachingView::new(&snapshot, another_root, &mut cache);
+        assert_eq!(view.candidate_dry_run_prepared(&prepared).unwrap(), result);
+        assert_eq!(view.cache_hit(), Some(false));
     }
 
     #[test]

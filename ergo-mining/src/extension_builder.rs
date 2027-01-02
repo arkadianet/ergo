@@ -105,6 +105,26 @@ pub fn build_candidate_extension_fields(
     epoch_boundary_fields: &[([u8; 2], Vec<u8>)],
     custom_fields: &[([u8; 2], Vec<u8>)],
 ) -> Result<ExtensionFields, MiningError> {
+    prepare_candidate_extension(
+        parent_header,
+        parent_interlinks,
+        new_height,
+        voting_length,
+        epoch_boundary_fields,
+        custom_fields,
+    )
+    .map(|(fields, _)| fields)
+}
+
+/// Retain the exact bytes measured for rule 400 for the final block check.
+pub(crate) fn prepare_candidate_extension(
+    parent_header: &Header,
+    parent_interlinks: &[ModifierId],
+    new_height: u32,
+    voting_length: u32,
+    epoch_boundary_fields: &[([u8; 2], Vec<u8>)],
+    custom_fields: &[([u8; 2], Vec<u8>)],
+) -> Result<(ExtensionFields, Vec<u8>), MiningError> {
     let is_boundary = new_height > 0 && new_height.is_multiple_of(voting_length);
     if is_boundary && epoch_boundary_fields.is_empty() {
         return Err(MiningError::InvalidConfig(format!(
@@ -120,6 +140,7 @@ pub fn build_candidate_extension_fields(
     validate_custom_extension_fields(custom_fields)?;
     let new_interlinks = update_interlinks(parent_header, parent_interlinks)?;
     let mut fields = pack_interlinks(&new_interlinks);
+    fields.reserve(epoch_boundary_fields.len() + custom_fields.len());
     fields.extend(
         epoch_boundary_fields
             .iter()
@@ -131,20 +152,24 @@ pub fn build_candidate_extension_fields(
     // final duplicate-key sweep is the actual consensus rule.
     let mut seen = BTreeSet::new();
     for (key, _) in &fields {
-        if !seen.insert(key.clone()) {
+        if !seen.insert(key.as_slice()) {
             return Err(MiningError::InvalidConfig(format!(
                 "duplicate extension field key {key:02x?} in assembled candidate (rule 405)"
             )));
         }
     }
-    validate_candidate_extension_size(&fields)?;
-    Ok(fields)
+    let bytes = prepare_extension_bytes(&fields)?;
+    Ok((fields, bytes))
 }
 
 /// Check the complete extension section's wire-size cap using the canonical
 /// serializer. A placeholder header ID has the same fixed 32-byte width as
 /// the final ID. Applies to genesis and ordinary candidates alike.
 pub fn validate_candidate_extension_size(fields: &ExtensionFields) -> Result<(), MiningError> {
+    prepare_extension_bytes(fields).map(drop)
+}
+
+pub(crate) fn prepare_extension_bytes(fields: &ExtensionFields) -> Result<Vec<u8>, MiningError> {
     use ergo_primitives::writer::VlqWriter;
     use ergo_ser::extension::{write_extension, Extension, ExtensionField};
     let fields = fields
@@ -167,13 +192,13 @@ pub fn validate_candidate_extension_size(fields: &ExtensionFields) -> Result<(),
     };
     let mut writer = VlqWriter::new();
     write_extension(&mut writer, &extension)?;
-    let size = writer.result().len();
+    let size = writer.len();
     if size > MAX_EXTENSION_SIZE {
         return Err(MiningError::InvalidConfig(format!(
             "candidate extension section is {size} bytes > {MAX_EXTENSION_SIZE} (rule 400)"
         )));
     }
-    Ok(())
+    Ok(writer.result())
 }
 
 /// Extension-section field list as canonical wire pairs: `(key_bytes,

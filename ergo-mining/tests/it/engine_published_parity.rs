@@ -75,6 +75,8 @@ use ergo_validation::popow::algos::pack_interlinks;
 use num_bigint::BigUint;
 use std::sync::Arc;
 
+mod candidate_workloads;
+
 // ----- helpers -----
 
 const MINER_PK: [u8; 33] = [0x02u8; 33];
@@ -354,12 +356,27 @@ fn synced_store_with_launch(
     launch: ergo_validation::ActiveProtocolParameters,
     interlinks_fields: impl Fn(&[u8; 32]) -> Vec<(Vec<u8>, Vec<u8>)>,
 ) -> (tempfile::TempDir, StateStore, [u8; 32]) {
+    synced_store_with_history(regime, extra_boxes, launch, None, interlinks_fields)
+}
+
+/// Optionally seed a complete voting history from an explicit epoch row.
+fn synced_store_with_history(
+    regime: &Regime,
+    extra_boxes: &[ErgoBox],
+    launch: ergo_validation::ActiveProtocolParameters,
+    voted: Option<ergo_validation::ActiveProtocolParameters>,
+    interlinks_fields: impl Fn(&[u8; 32]) -> Vec<(Vec<u8>, Vec<u8>)>,
+) -> (tempfile::TempDir, StateStore, [u8; 32]) {
     let dir = tempfile::tempdir().unwrap();
     let mut store =
         StateStore::open_with_launch_params(dir.path().join("state.redb").as_path(), launch)
             .unwrap();
 
-    let em_tx = parent_emission_tx(regime);
+    let mut em_tx = parent_emission_tx(regime);
+    if voted.is_some() {
+        // Exercise the emission branch of rule 123 (> 100,000 ERG).
+        em_tx.output_candidates[0].value = 730_000_000_000_000;
+    }
     let em_box = emission_box_from(&em_tx);
     let em_box_id = *em_box.box_id().expect("emission box id").as_bytes();
     let em_box_bytes = write_box_bytes(&em_box);
@@ -379,13 +396,15 @@ fn synced_store_with_launch(
     let parent_ext_root = Digest32::from_bytes([0x55u8; 32]);
 
     let parent_height = regime.parent_height;
-    let base_height = parent_height - 9;
+    let base_height = voted
+        .as_ref()
+        .map_or(parent_height - 9, |p| p.epoch_start_height);
     let mut parent_id: ModifierId = Digest32::from_bytes([0u8; 32]).into();
     let mut tip = [0u8; 32];
     for h in base_height..=parent_height {
         // Only the parent (top) header needs real section roots; the earlier
         // window headers just need to chain + index, so zeroed roots are fine.
-        let hdr = if h == parent_height {
+        let mut hdr = if h == parent_height {
             header(
                 h,
                 parent_id,
@@ -402,6 +421,10 @@ fn synced_store_with_launch(
                 Digest32::from_bytes([0u8; 32]),
             )
         };
+        if let Some(params) = &voted {
+            hdr.version = params.block_version;
+            hdr.votes = [3, 0, 0]; // approve a size increase next epoch
+        }
         let (bytes, id) = serialize_header(&hdr).expect("serialize header");
         let id_bytes: [u8; 32] = *id.as_bytes();
         store.store_header(&id_bytes, &bytes).expect("store_header");
@@ -420,7 +443,16 @@ fn synced_store_with_launch(
                 .expect("seed header chain index at base height");
         }
         store
-            .apply_block_unchecked_for_test(h, &id_bytes, &committed_root, &[])
+            .apply_block_unchecked_for_test_with_voted_params(
+                h,
+                &id_bytes,
+                &committed_root,
+                &[],
+                voted
+                    .as_ref()
+                    .filter(|p| h == p.epoch_start_height)
+                    .cloned(),
+            )
             .expect("apply empty block");
         parent_id = id;
         tip = id_bytes;
@@ -982,7 +1014,7 @@ fn candidate_keeps_user_transactions_when_fee_tokens_exceed_one_box() {
             last_checked_at: std::time::Instant::now(),
         }
     };
-    let (candidate, _, _) = generate_candidate(
+    let (candidate, work, _) = generate_candidate(
         &store,
         ergo_chain_spec::Network::Mainnet,
         BuildMode::Full,
@@ -1021,6 +1053,58 @@ fn candidate_keeps_user_transactions_when_fee_tokens_exceed_one_box() {
     assert_eq!(fee_tx.inputs.len(), 2);
     assert_eq!(miner_box.value, TOKEN_FEE + PLAIN_FEE);
     assert_eq!(miner_box.tokens, token_inputs[0].candidate.tokens);
+
+    // The fee reserve covers scripts and inputs. Token access adds cost
+    // during final validation. At exact equality the strict ceiling must
+    // trim the optional transaction, retaining the requested plain spend.
+    let mut launch = ergo_validation::scala_launch();
+    launch.max_block_cost = work.metrics.validation_cost.try_into().unwrap();
+    assert!(launch.max_block_cost < 1_000_000); // zero safety gap
+    let (_dir, limited, _) = synced_store_with_launch(&regime, &all_inputs, launch, |tip| {
+        pack_interlinks(&[ModifierId::from_bytes(*tip)])
+    });
+    let build = |entries, requested: &[Transaction]| {
+        ergo_mining::candidate::generate_candidate_with_transactions(
+            &limited,
+            ergo_chain_spec::Network::Mainnet,
+            BuildMode::Full,
+            &MempoolReadSnapshot::from_entries(entries),
+            requested,
+            &MINER_PK,
+            &MonetarySettings::mainnet(),
+            None,
+            None,
+            &DifficultyParams::mainnet(),
+            &[],
+            &std::collections::BTreeMap::new(),
+            &ergo_validation::VotingSettings::mainnet(),
+            &[],
+            &mut Vec::new(),
+        )
+    };
+    let prefix = std::slice::from_ref(&plain_tx);
+    let optional = entry(&token_tx, 3 * TOKEN_FEE);
+    let optional_id = optional.tx_id;
+    let (trimmed, retained, _) = build(vec![optional], prefix).unwrap().unwrap();
+    assert_eq!(trimmed.observation.excluded.len(), 1);
+    let exclusion = &trimmed.observation.excluded[0];
+    assert_eq!(exclusion.tx_id, optional_id);
+    assert_eq!(exclusion.reason, "final_fee_or_section_budget");
+    let (clean, expected, _) = build(vec![], prefix).unwrap().unwrap();
+    assert_eq!(retained, expected);
+    assert_eq!(retained.proof.as_ref().unwrap().tx_proofs.len(), 1);
+    assert_candidate_metrics(&trimmed, &retained, 0, PLAIN_FEE);
+    assert_eq!(trimmed.ad_proof_bytes, clean.ad_proof_bytes);
+    assert_eq!(
+        serialize_txs(&trimmed.transactions),
+        serialize_txs(&clean.transactions)
+    );
+
+    // The same pair supplied as an atomic request cannot be shortened.
+    assert!(matches!(
+        build(vec![], &[plain_tx, token_tx]),
+        Err(MiningError::InvalidRequest(reason)) if reason.contains("final fee")
+    ));
 }
 
 // ----- happy path -----

@@ -8,9 +8,12 @@
 
 use ergo_primitives::digest::ModifierId;
 use ergo_primitives::reader::VlqReader;
+use ergo_primitives::vlq::encode_vlq_into;
+use ergo_primitives::writer::VlqWriter;
 use ergo_ser::autolykos::AutolykosSolution;
 use ergo_ser::block_transactions::{
-    read_block_transactions_with_group_elements, BlockTransactions,
+    read_block_transactions_with_group_elements, write_block_transactions_with_version,
+    BlockTransactions,
 };
 use ergo_ser::extension::{read_extension, Extension};
 use ergo_ser::header::{serialize_header, Header};
@@ -20,7 +23,97 @@ use ergo_validation::block::{
 };
 use ergo_validation::{CheckedHeader, ProtocolParams, ReemissionRuleInputs, UtxoView};
 
-use crate::submit::{extension_from_fields, serialize_bt, serialize_extension};
+use crate::error::MiningError;
+
+/// Only bytes from a successfully validated block form go here. They already
+/// include the witnesses, independent of any different pool representation.
+/// The version-aware writer supplies the fixed header ID and optional marker.
+/// Only the count and the bodies change as the fee loop trims the suffix.
+pub(crate) struct TransactionSection {
+    prefix: Vec<u8>,
+    bodies: Vec<Vec<u8>>,
+    body_len: usize,
+}
+
+impl TransactionSection {
+    pub(crate) fn new(version: u8) -> Result<Self, MiningError> {
+        let empty = BlockTransactions {
+            header_id: ModifierId::from_bytes([0; 32]),
+            transactions: Vec::new(),
+        };
+        let mut writer = VlqWriter::with_capacity(40);
+        write_block_transactions_with_version(&mut writer, &empty, version)?;
+        let mut prefix = writer.result();
+        // An empty section ends in the one-byte VLQ count zero.
+        if prefix.pop() != Some(0) {
+            return Err(MiningError::IdComputation {
+                op: "block_transactions_size",
+                reason: "unexpected empty section framing".into(),
+            });
+        }
+        Ok(Self {
+            prefix,
+            bodies: Vec::new(),
+            body_len: 0,
+        })
+    }
+
+    pub(crate) fn push(&mut self, bytes: Vec<u8>) {
+        self.body_len += bytes.len();
+        self.bodies.push(bytes);
+    }
+
+    pub(crate) fn pop(&mut self) {
+        self.body_len -= self
+            .bodies
+            .pop()
+            .expect("trim an accepted transaction")
+            .len();
+    }
+
+    pub(crate) fn size(&self) -> usize {
+        self.prefix.len() + crate::tx_selection::vlq_size(self.bodies.len() as u64) + self.body_len
+    }
+
+    /// Retain the transaction boundaries for exact proof-cache comparisons.
+    pub(crate) fn finish(mut self) -> SectionBytes {
+        let size = self.size();
+        self.prefix.reserve_exact(size - self.prefix.len());
+        encode_vlq_into(self.bodies.len() as u64, &mut self.prefix);
+        let body_offset = self.prefix.len();
+        let mut lengths = Vec::with_capacity(self.bodies.len());
+        for bytes in self.bodies {
+            lengths.push(bytes.len());
+            self.prefix.extend_from_slice(&bytes);
+        }
+        debug_assert_eq!(self.prefix.len(), size);
+        SectionBytes {
+            wire: self.prefix,
+            body_offset,
+            lengths,
+        }
+    }
+}
+
+pub(crate) struct SectionBytes {
+    pub(crate) wire: Vec<u8>,
+    body_offset: usize,
+    lengths: Vec<usize>,
+}
+
+impl SectionBytes {
+    pub(crate) fn prepared<'a>(
+        &'a self,
+        checked: &'a [ergo_validation::CheckedTransaction],
+    ) -> crate::state_view::PreparedTransactions<'a> {
+        debug_assert_eq!(checked.len(), self.lengths.len());
+        crate::state_view::PreparedTransactions {
+            checked,
+            bytes: &self.wire[self.body_offset..],
+            lengths: &self.lengths,
+        }
+    }
+}
 
 /// What the assembled block is judged against: the parent's committed state
 /// and the target block's rules, as block processing would supply them.
@@ -58,10 +151,10 @@ impl AssembledBlockFault {
 /// The header's proof of work is a placeholder and is not checked.
 pub(crate) fn check_assembled_block(
     header: &Header,
-    transactions: &[Transaction],
-    extension_fields: &[(Vec<u8>, Vec<u8>)],
+    section_bytes: &mut [u8],
+    extension_bytes: &mut [u8],
     cx: &AssembledBlockContext<'_>,
-) -> Result<(), AssembledBlockFault> {
+) -> Result<Vec<Transaction>, AssembledBlockFault> {
     // A version 1 header has the longer solution, so its placeholder does too.
     let mut header = header.clone();
     if header.version == 1 {
@@ -73,32 +166,36 @@ pub(crate) fn check_assembled_block(
         };
     }
     let checked_header = checked(&header)?;
-    let header_id = ModifierId::from_bytes(*checked_header.header_id());
-    let section = BlockTransactions {
-        header_id,
-        transactions: transactions.to_vec(),
-    };
-    let section_bytes =
-        serialize_bt(&section, header.version).map_err(AssembledBlockFault::block)?;
-    let mut reader = VlqReader::new(&section_bytes);
+    // Both canonical sections start with a fixed-width header ID. The
+    // content and the lengths checked during assembly are otherwise final.
+    for bytes in [&mut *section_bytes, &mut *extension_bytes] {
+        bytes
+            .get_mut(..32)
+            .ok_or_else(|| AssembledBlockFault::block("missing section header id"))?
+            .copy_from_slice(checked_header.header_id());
+    }
+    let mut reader = VlqReader::new(section_bytes);
     let (section, group_elements) = read_block_transactions_with_group_elements(&mut reader)
         .map_err(AssembledBlockFault::block)?;
-    let extension = extension_from_fields(header_id, extension_fields.to_vec())
-        .and_then(|extension| serialize_extension(&extension))
-        .map_err(AssembledBlockFault::block)?;
-    let mut extension_reader = VlqReader::new(&extension);
+    let mut extension_reader = VlqReader::new(extension_bytes);
     let extension = read_extension(&mut extension_reader).map_err(AssembledBlockFault::block)?;
     if !reader.is_empty() || !extension_reader.is_empty() {
         return Err(AssembledBlockFault::block("trailing bytes in a section"));
     }
-    let parent = checked(cx.parent)?;
     let last_headers = cx
         .last_headers
         .iter()
         .map(checked)
         .collect::<Result<Vec<_>, _>>()?;
+    let separately_checked;
+    let parent = if let Some(first) = last_headers.first().filter(|h| h.header() == cx.parent) {
+        first
+    } else {
+        separately_checked = checked(cx.parent)?;
+        &separately_checked
+    };
     let context = BlockValidationContext {
-        parent: &parent,
+        parent,
         utxo: cx.utxo,
         params: cx.params,
         rule_306_max_block_size: cx.max_block_size,
@@ -127,7 +224,9 @@ pub(crate) fn check_assembled_block(
             _ => None,
         },
         reason: error.to_string(),
-    })
+    })?;
+    // Publish the exact transactions the receiving-node path just checked.
+    Ok(section.transactions)
 }
 
 fn checked(header: &Header) -> Result<CheckedHeader, AssembledBlockFault> {
@@ -144,4 +243,52 @@ fn checked(header: &Header) -> Result<CheckedHeader, AssembledBlockFault> {
         header.timestamp,
     )
     .map_err(AssembledBlockFault::block)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ergo_primitives::digest::Digest32;
+    use ergo_ser::input::{ContextExtension, Input, SpendingProof};
+    use ergo_ser::transaction::write_transaction;
+
+    #[test]
+    fn prepared_sections_match_the_canonical_writer_across_count_changes() {
+        let tx = Transaction {
+            inputs: vec![Input {
+                box_id: Digest32::from_bytes([7; 32]),
+                spending_proof: SpendingProof::new(vec![3; 130], ContextExtension::empty())
+                    .unwrap(),
+            }],
+            data_inputs: vec![],
+            output_candidates: vec![],
+        };
+        let mut writer = VlqWriter::new();
+        write_transaction(&mut writer, &tx).unwrap();
+        let body = writer.result();
+        for version in [1, 2, 3, 4, 127, 128, 255] {
+            for n in [1, 127, 128, 512] {
+                let mut section = TransactionSection::new(version).unwrap();
+                for _ in 0..n {
+                    section.push(body.clone());
+                }
+                let canonical = BlockTransactions {
+                    header_id: ModifierId::from_bytes([0; 32]),
+                    transactions: vec![tx.clone(); n],
+                };
+                let expected = crate::submit::serialize_bt(&canonical, version).unwrap();
+                assert_eq!(section.size(), expected.len());
+                section.push(body.clone());
+                assert_eq!(
+                    section.size(),
+                    expected.len() + body.len() + usize::from(n == 127)
+                );
+                section.pop();
+                let actual = section.finish();
+                assert_eq!(actual.wire, expected);
+                assert_eq!(&actual.wire[actual.body_offset..], body.repeat(n));
+                assert_eq!(actual.lengths, vec![body.len(); n]);
+            }
+        }
+    }
 }
