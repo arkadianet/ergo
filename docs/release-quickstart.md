@@ -84,6 +84,12 @@ through [ergo-solo](https://github.com/arkadianet/ergo-stratum-rs) or follow
 [the Lithos guide](lithos.md). Explorer and full mining also need time for
 historical index catch-up.
 
+For a general-purpose node, choose `archival` with `genesis` in the wizard.
+Compressed block files make an archive the recommended default. Starting
+with 0.21.0, you can also use [operator profiles](configuration.md#operator-profiles)
+at startup. The corresponding profile is `archive`. The wizard writes
+explicit settings, which take precedence over profile defaults.
+
 Free-space recommendations are provisional. On mainnet: 100 GiB for fast
 wallet/mining, 150 GiB for genesis wallet/mining-fast or archival, and 250 GiB
 for explorer or mining-full. On testnet: 20, 30 and 50 GiB respectively. Below the recommendation, the wizard needs `--allow-low-disk` or

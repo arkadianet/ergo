@@ -5,24 +5,28 @@ network = "mainnet"
 # data_dir = "./ergo-data"  # default
 
 [node]
+# Optional startup profile. Compressed storage makes a full archive
+# the recommended default. Use one name here or pass --profile.
+# Tier 1: archive, explorer (index + readiness), miner (index + rent
+# claims, needs a reward key), fast-sync (UTXO + NiPoPoW, no history).
+# Tier 2: light (headers only), or set the pruning/digest fields below.
+# Explicit fields, including false, override the selected defaults.
+# See docs/configuration.md for valid combinations and snapshot trust.
+# profile = "archive"
+
 # Peers see "ergo-rust" with the release of this node, such as ergo-rust/0.18.0.
 # Any other name is announced as it is.
 agent_name = "ergo-rust"
 node_name = "my-ergo-node"
 
-# Pruning suffix length (Mode 3 of the node mode-coverage roadmap).
-# -1 = full archive (default). N >= 0 = pruned: retain at least
-# max(N, 200) blocks below the tip. The eviction path is gated; the
-# default keeps every block.
-# Cannot coexist with [indexer] enabled = true (R2 rule from Scala
-# ErgoSettingsReader.consistentSettings) — extra-index needs the
-# full archive.
+# Mode 1 keeps all blocks (-1). For a pruned suffix (Mode 3, or Mode 4
+# with UTXO bootstrap), set a positive value >= keep_versions + 50
+# (250 by default) and disable the extra-index. Zero is for Mode 6 only.
 # blocks_to_keep = -1
 
-# State backend (Modes 5/6 of the roadmap). "utxo" (default) keeps
-# the full UTXO set on disk; "digest" keeps only the AD root and
-# header window. The digest backend itself is gated until the
-# Mode 5/6 sync paths ship.
+# "utxo" keeps the current UTXO set. "digest" with transaction
+# verification and -1 retention selects the Mode 5 AD-proof verifier.
+# Use separate data directories for the two backends.
 # state_type = "utxo"
 
 # Headers-only mode (Mode 6). When false, the node syncs only
@@ -38,8 +42,8 @@ node_name = "my-ergo-node"
 # [node.utxo] — UTXO snapshot bootstrap settings (Mode 2). Mirrors
 # Scala `ergo.node.utxo`. When utxo_bootstrap = true, the node
 # downloads a UTXO set snapshot at a fixed-cadence height instead
-# of replaying the chain from genesis. Gated until Mode 2 part 2
-# ships (snapshot codec + p2p messages + bootstrap orchestration).
+# of replaying the chain from genesis. Check the installed state root
+# independently. The skipped history stays absent after restart.
 # Cannot coexist with [indexer] enabled = true (R2 rule).
 # [node.utxo]
 # utxo_bootstrap = false
@@ -49,8 +53,8 @@ node_name = "my-ergo-node"
 # downloads a PoPoW proof at startup and jumps to the suffix tip
 # without full header sync. Per R3 rule, this requires EITHER
 # utxo_bootstrap = true OR blocks_to_keep >= 0 — a full archive
-# node cannot also PoPoW-bootstrap. Gated until nipopow part 2
-# ships (proof verification + p2p messages).
+# node cannot also PoPoW-bootstrap. Disable NiPoPoW to use a
+# [chain] checkpoint. A UTXO node needs a snapshot to skip headers.
 # [node.nipopow]
 # nipopow_bootstrap = false
 
@@ -249,6 +253,8 @@ peer_details.reverse_dns = false
 
 [mining]
 # External-miner API (GET /mining/candidate + POST /mining/solution).
+# The miner profile enables this by default. For snapshot mining use
+# fast-sync and enable mining here, without the extra-index or claims.
 # enabled = false
 
 # Reward key, as a P2PK address from any wallet (`ergo-walletd reward-key`
@@ -268,7 +274,7 @@ peer_details.reverse_dns = false
 
 # Sweep storage-rent-expired boxes into a pinned zero-fee self-claim in
 # each candidate. Requires [indexer] enabled = true (the eligible-box
-# scan reads the extra-index).
+# scan reads the extra-index). Enabled by the miner profile on an archive.
 # claim_storage_rent = false
 # max_storage_rent_claims = 4096
 

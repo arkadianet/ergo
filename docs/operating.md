@@ -49,8 +49,8 @@ cp ergo-node/ergo-node.toml.example ./ergo-node.toml
 
 The config path is optional. If `--config` is omitted, the node looks for
 `ergo-node.toml` inside the data directory; a missing file is not an error —
-built-in defaults apply. Precedence is **CLI flags > TOML values > built-in
-defaults**.
+built-in defaults apply. Explicit CLI fields take precedence over TOML
+fields. The selected profile fills gaps before built-in defaults apply.
 
 With the bundled defaults the node connects on mainnet (P2P port 9030),
 persists state under `./ergo-data/`, and serves the REST API on
@@ -66,11 +66,41 @@ unstable until 1.0; keys and shapes may change between minor versions.
 
 ## State modes and how to choose
 
-The backend is selected by a cross-product of three `[node]` fields:
-`state_type` (`"utxo"` | `"digest"`), `verify_transactions` (bool), and
-`blocks_to_keep` (`-1` archive, `0` headers-only, `N > 0` pruned). The node
-classifies each combination into exactly one mode at config-load and refuses
-to start on an unsupported combination.
+**Choose an archive for a new node.** Compressed block storage has reduced
+the cost of keeping history. A genesis sync takes longer up front, but keeps
+the blocks for historical queries, independent replay and future indexing.
+Budget separately for the UTXO set, extra-index, merges and backups.
+
+### Tier 1 — common deployments
+
+Set `profile` in `[node]` or use `--profile` when starting the node.
+
+| Choose | When you need | Operational check |
+|---|---|---|
+| `archive` (default) | A full UTXO node with all transaction and extension history | Allow the initial genesis sync to finish. Compare best full and header heights. |
+| `explorer` | Indexed address, box and token reads without running a wallet | Readiness waits for the index by default. Watch `GET /blockchain/indexedHeight`. |
+| `miner` | External mining with storage-rent self-claims | Configure a [reward key and API credential](configuration.md#mining). Claims need the index and can be partial during catch-up. |
+| `fast-sync` | A short first sync with the current UTXO set | Use a new directory and [check the snapshot](#fast-clean-db-boot-mode-2--nipopow). Earlier blocks, the extra-index and claims are unavailable. |
+
+For mining from a snapshot, select `fast-sync` and enable mining. The
+normal readiness and fresh-block gates for mining still apply. A profile
+change alone cannot fill missing history. To get a full archive today,
+sync from genesis in a fresh directory or restore a verified archive backup.
+Automatic historical backfill is a [design proposal](design-fast-to-archive.md).
+
+### Tier 2 — advanced and specialized modes
+
+Use a pruned suffix (Modes 3–4) when disk space is the constraint. Use a
+digest verifier (Mode 5) to verify transactions against AD proofs without a
+UTXO store. Choose `profile = "light"` for a headers-only node (Mode 6).
+Pruning still needs current UTXO state. Neither digest mode can serve
+boxes or build mining candidates. See the coverage notes below.
+
+### Resolved modes
+
+The [profile defaults](configuration.md#operator-profiles) can be overridden.
+The node validates the final combination of `[node]` fields, bootstrap flags
+and subsystem settings. Configurations using just those fields still work.
 
 | Mode | Config | Status | Use when |
 |---|---|---|---|
@@ -84,8 +114,8 @@ to start on an unsupported combination.
 The [operating-mode status](compatibility.md#operating-mode-status) describes
 current implementation coverage, bounded regression tests and remaining caveats.
 
-Defaults: `state_type = "utxo"`, `verify_transactions = true`,
-`blocks_to_keep = -1` — i.e. omitting all three knobs gives you Mode 1.
+With no profile or mode settings the defaults are `state_type = "utxo"`,
+`verify_transactions = true`, `blocks_to_keep = -1` and both bootstrap flags off.
 
 Notes on the modes that boot today:
 
@@ -103,8 +133,8 @@ Notes on the modes that boot today:
   is safe. **Trust caveat:** snapshot trust verification against the
   header's state root is provisional pending a Scala-oracle vector — before
   treating the bootstrapped UTXO state as authoritative, cross-check the
-  installed root against a known-good reference manifest. Set a
-  `[chain] checkpoint` (below) to anchor the install.
+  installed root against a known-good reference manifest. To use a
+  `[chain] checkpoint` (below), disable NiPoPoW bootstrap.
 - **Mode 6** never requests block sections and force-disables the mempool.
   `blocks_to_keep` must be exactly `0`
   for this combo.
@@ -196,23 +226,19 @@ migration runs — to switch backends, use a fresh `data_dir`.
 ## Fast clean-DB boot (Mode 2 + NiPoPoW)
 
 For a fast first boot on mainnet, combine the UTXO snapshot bootstrap
-(Mode 2) with the NiPoPoW header bootstrap. NiPoPoW handles the header phase
-(downloading a proof and jumping to the suffix tip instead of replaying the
-full header chain); Mode 2 handles the UTXO chunk download and install.
+(Mode 2) with the NiPoPoW header bootstrap. Start with this minimal config
+and an empty data directory.
 
 ```toml
 [node]
-state_type = "utxo"
-verify_transactions = true
-blocks_to_keep = -1
-
-[node.utxo]
-utxo_bootstrap = true
-
-[node.nipopow]
-nipopow_bootstrap = true
-p2p_nipopows = 2          # proof quorum; matches Scala mainnet
+profile = "fast-sync"
 ```
+
+This selects `[node.utxo] utxo_bootstrap = true` and
+`[node.nipopow] nipopow_bootstrap = true` with the usual quorum of two.
+NiPoPoW supplies a proof and dense header suffix. Mode 2 downloads and
+installs the UTXO chunks. Remove any explicit `[indexer] enabled = true`
+or bootstrap flags set to `false` before using this recipe.
 
 End-to-end, this has been observed to take on the order of tens of minutes
 from an empty `data_dir` to "bootstrap complete" on mainnet — far shorter

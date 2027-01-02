@@ -2,6 +2,22 @@
 
 The Rust operator API provides full mining artifacts and observed fee forecasts while retaining the existing block validation rules. Mining must be enabled in UTXO mode with a ready reward key. Mining endpoints require the operator `api_key`; the fee forecast is read-only. See [operating the node](operating.md) for configuration and authentication.
 
+## Choose a mining profile
+
+Use `[node] profile = "miner"` for a full archive with external mining,
+the extra-index and storage-rent self-claims. Claims change the contents
+of candidate blocks. Set `[mining] claim_storage_rent = false` to skip
+them. Pin a reward address or key on a new node and configure a mining
+credential. The profile leaves authentication, the fresh-block check and
+the optional full-tree candidate cache at their normal defaults.
+
+For a clean snapshot start, choose `fast-sync` and set
+`[mining] enabled = true`. You can mine near the tip without the
+extra-index. Leave claims off because the snapshot lacks history. See
+[operator profiles](configuration.md#operator-profiles) for overrides and
+[snapshot trust](operating.md#fast-clean-db-boot-mode-2--nipopow) before
+starting.
+
 ## Inspect the current template
 
 Use the authenticated `GET /api/v1/mining/candidate-details` to inspect a retained candidate. Its `work`, `header_without_pow` and `ad_proofs` fields accompany the existing ordered transactions (with canonical bytes), extensions, votes, metrics and accounting. Binary fields are lowercase hex; the BLAKE2b-256 hash of the decoded header equals `work.msg`. Optional `msg` and `template_seq` selectors inspect the same retained snapshot, including superseded work. Serialization runs outside the cache lock using the retained `Arc`. See [block policy and candidate inspection](miner-block-policy.md).

@@ -1,6 +1,7 @@
 //! Node configuration: TOML file + CLI overrides.
 //!
-//! Priority: CLI args override TOML file values override defaults.
+//! Priority: explicit CLI fields, explicit TOML fields, selected operator
+//! profile, then built-in defaults. The CLI can also select the profile.
 //!
 //! Example ergo-node.toml:
 //! ```toml
@@ -8,6 +9,7 @@
 //! data_dir = "./ergo-data"
 //!
 //! [node]
+//! profile = "archive"
 //! node_name = "my-node"
 //!
 //! [peers]
@@ -22,11 +24,13 @@ pub use ergo_chain_spec::Network;
 
 mod cli;
 mod load;
+mod profile;
 mod public_url;
 mod resolved;
 mod toml_sections;
 
-pub use cli::{ApiKeyCommand, Cli, Command};
+pub use cli::{ApiKeyCommand, Cli, Command, NetworkArgs};
+pub use profile::OperatorProfile;
 pub use public_url::PublicRestUrl;
 pub use resolved::{
     LoggingConfig, LoggingFileConfig, LoggingFormat, NodeConfig, RedbCacheBudgets, StateType,
@@ -118,12 +122,6 @@ pub(crate) fn is_canonical_mode_5_combo(
 ///
 /// Operator-supplied `mempool_disabled_via_cli` and
 /// `mempool_disabled_via_toml` also force off.
-///
-/// Extracted as a free function so the policy can be unit-tested
-/// against the Mode 5 truth row directly — the activation gate
-/// blocks Mode 5 through `NodeConfig::load`, so a TOML-driven test
-/// can only reach the policy through Mode 6, which would not prove
-/// the Mode 5 branch.
 pub(crate) fn mempool_force_off_for_mode(
     state_type: StateType,
     verify_transactions: bool,

@@ -7,6 +7,8 @@
 
 use std::time::Duration;
 
+use super::profile::{ExplicitSettings, OperatorProfile};
+
 // ---- TOML config ----
 
 /// The whole config file. Unknown top-level keys and sections are reported and
@@ -14,6 +16,10 @@ use std::time::Duration;
 #[derive(serde::Deserialize, Default, Debug)]
 #[serde(default)]
 pub(super) struct TomlConfig {
+    /// Field presence for profile defaults in shared types that deserialize
+    /// omitted flags as `false`. Filled by `load::parse`.
+    #[serde(skip)]
+    pub(super) explicit: ExplicitSettings,
     pub(super) network: Option<String>,
     pub(super) data_dir: Option<String>,
     pub(super) node: TomlNode,
@@ -389,16 +395,15 @@ pub(super) struct TomlStore {
 #[derive(serde::Deserialize, Default, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct TomlNode {
+    pub(super) profile: Option<OperatorProfile>,
     pub(super) check_reemission_rules: Option<bool>,
     pub(super) agent_name: Option<String>,
     pub(super) node_name: Option<String>,
     /// `[node] blocks_to_keep` — pruning suffix length (Mode 3 of the
     /// node mode-coverage roadmap). Mirrors Scala
     /// `ergo.node.blocksToKeep`. Accepts `-1` (full archive — default
-    /// when omitted) or a non-negative `N`. Wire sentinel `-2`
-    /// (UTXOSetBootstrapped) is not a valid configured value; that
-    /// state is reached at runtime when a UTXO snapshot bootstrap
-    /// completes (Mode 2, deferred).
+    /// when omitted) or a non-negative `N`. Only the handshake uses
+    /// `-2` (UTXOSetBootstrapped), derived from `utxo_bootstrap`.
     pub(super) blocks_to_keep: Option<i32>,
     /// `[node] keep_versions` — undo-retention window / max serviceable
     /// reorg depth. Mirrors Scala `ergo.node.keepVersions` (default 200,
@@ -432,8 +437,7 @@ pub(super) struct TomlNode {
     #[serde(default)]
     pub(super) utxo: TomlNodeUtxo,
     /// `[node.nipopow]` — NiPoPoW bootstrap settings. Mirrors Scala
-    /// `ergo.node.nipopow`. Part-1 schema only; the proof
-    /// verification + p2p message surface are deferred.
+    /// `ergo.node.nipopow`.
     #[serde(default)]
     pub(super) nipopow: TomlNodeNipopow,
 }
@@ -448,11 +452,8 @@ pub(super) struct TomlNodeUtxo {
     /// `utxo_bootstrap` — when `true`, the node downloads the
     /// UTXO set snapshot at a fixed-cadence height (Mode 2) instead
     /// of replaying the chain from genesis. Default `false`.
-    /// Operator intent flag: this is what the operator asked for.
-    /// The wire `blocks_to_keep = -2` sentinel
-    /// (`UTXOSetBootstrapped`) is set by the runtime *after* the
-    /// snapshot has actually been applied, not from this config
-    /// value directly.
+    /// The handshake advertises `blocks_to_keep = -2` whenever this
+    /// flag is enabled. Actual installation is recorded in the store.
     pub(super) utxo_bootstrap: Option<bool>,
 }
 
