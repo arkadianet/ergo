@@ -20,7 +20,7 @@ use tokio::time::timeout;
 
 const WAIT: Duration = Duration::from_secs(10);
 
-fn handshake(offers: &[[u8; 2]]) -> Handshake {
+pub(super) fn handshake(offers: &[[u8; 2]]) -> Handshake {
     Handshake {
         time: 1700000000000,
         peer_spec: PeerSpec {
@@ -478,6 +478,8 @@ async fn mixed_section_requests_and_history_on_live_sockets() {
         history_ranges: true,
         header_ranges: false,
         proofs: true,
+        addr_v2: false,
+        keepalive: false,
     };
     let original = reply(102);
     for offers in [

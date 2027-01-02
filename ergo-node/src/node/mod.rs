@@ -26,6 +26,7 @@ macro_rules! shutdown_log {
 }
 
 mod action_loop;
+mod addr_v2;
 mod admission;
 mod block_relay;
 mod block_upgrade;
@@ -40,6 +41,7 @@ mod heartbeat;
 pub mod identity;
 mod index_space;
 mod index_upgrade;
+mod keepalive;
 pub(crate) mod legacy_wallet;
 mod memory_sampler;
 mod messaging;

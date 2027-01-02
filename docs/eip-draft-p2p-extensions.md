@@ -29,6 +29,8 @@ A single Scorex message code carries the agreed messages.
 | (7, 1) | BoxProof | 8–131,079 |
 | (7, 1) | TxProof | 9–4,240 |
 | (7, 1) | Unavailable | 7 |
+| (8, 1) | GetAddrV2 / AddrV2 | 7 / 8–1,160 |
+| (9, 1) | Ping / Pong | 11 |
 
 A digest verifier needs the AD proof for block *h*. A UTXO archive may
 have the transactions and extension but retain proofs only for recent
@@ -99,7 +101,7 @@ payload = extensionId:u8 | version:u8 | body
 
 Reject negative lengths, payloads too short for the pair, and declarations
 above the largest negotiated cap at the header. Inspect a bounded prefix
-(pair and, for IDs 2, 4 and 7, operation) to enforce the tighter cap before
+(pair and, for IDs 2, 4, 7, 8 and 9, operation) to enforce the tighter cap before
 a large allocation. Close a connection that sends 120 without agreement or uses
 an unnegotiated pair, without a misbehavior penalty for that mismatch.
 Verify the frame checksum before dispatch or decompression. Reject
@@ -431,6 +433,73 @@ retention floor for transaction proofs, reads at most one section and
 parses at most 2 MiB and 32,768 transactions per request. These local
 limits imply no retention or storage mode on the wire.
 
+## (8, 1) Extended peer discovery
+
+Keep standard GetPeers (1) and Peers (2) for ordinary IP discovery on
+every connection. An independent request can accompany GetPeers on a
+negotiated socket. Each reply consumes only its own request allowance.
+
+```text
+GetAddrV2 = 08 01 00 | tag:u32
+AddrV2    = 08 01 01 | tag:u32 | count:u8 | endpoint × count
+endpoint  = network:u8 | size:u8 | address[size] | port:u16
+```
+
+The [BIP 155 network identifiers](https://bips.dev/155/) for IP, Tor v3
+and I2P keep their meanings. This Ergo encoding uses fixed-width integers,
+omits timestamps and service bits, and assigns 128 locally for Reticulum.
+
+| Network | Size | Address | Port |
+| --- | ---: | --- | --- |
+| 1 | 4 | IPv4 in network order | 1–65,535 |
+| 2 | 16 | IPv6 in network order, excluding IPv4-mapped addresses | 1–65,535 |
+| 4 | 32 | Tor v3 public key | 1–65,535 |
+| 5 | 32 | I2P destination hash | 0 |
+| 128 | 16 | Reticulum destination hash | 0 |
+
+Reject unsupported networks, incorrect sizes or ports, all-zero overlay
+identifiers and duplicate endpoints. Count is 0–32. Nothing on the wire
+is a hostname. Reconstruct a [Tor v3 address](https://spec.torproject.org/rend-spec/encoding-onion-addresses.html)
+by appending the two-byte checksum and version 3 to the key and encoding
+in unpadded base32 before the `.onion` suffix. Encode the I2P hash in
+unpadded base32 with `.b32.i2p`. This implementation writes Reticulum
+destinations as `rns:` followed by 32 hexadecimal digits.
+
+Tags are nonzero, strictly increasing per direction on each connection.
+Allow one pending request. Ignore stale, unsolicited and replayed replies.
+Apply the usual IP reachability, self-address, local-network and ban
+checks. Never hand an overlay identifier to a DNS resolver or IP dialer.
+Gossip conveys no authority to select extensions on a later connection.
+
+The reference node uses a 15-second response window and at least 30
+seconds between requests or answers per peer. It limits requests, imports
+and responses to eight batches each per second node-wide. Its volatile
+overlay cache holds at most 256 entries and eight per source IP for 30
+minutes. Duplicate reports cannot renew an entry. Configure `addr_v2`
+under `[peers]` to opt in and optionally publish up to eight destinations
+with `addr_v2_announce`. Publishing may link the overlay and IP identities.
+Discovery and relay require no native overlay transport.
+
+## (9, 1) Ping and Pong
+
+```text
+Ping = 09 01 00 | nonce:u64
+Pong = 09 01 01 | nonce:u64
+```
+
+A u64 is an unsigned eight-byte big-endian integer. Choose a fresh random
+nonzero nonce and allow only one outstanding Ping per socket. Answer
+a Ping with the identical nonce in a Pong. Only a timely matching Pong
+retires the challenge. Crossed Pings are independent. Ignore unsolicited,
+late or mismatched Pongs. Neither message counts as sync progress or
+extends a delivery deadline.
+
+The reference node opts in with `[peers] keepalive = true`. It probes
+when the write queue is empty, waits at least 30 seconds after a match
+and echoes at most one challenge per second per socket. It measures
+monotonic elapsed time from successful enqueue, including write delay,
+and disconnects without penalty on a 60-second timeout.
+
 ## Resource and deployment considerations
 
 Charge every frame to message and wire limits. Bound decoded bytes,
@@ -740,4 +809,51 @@ Here the right sibling commits to a witness ID.
 00 00 00 0a 01 01 00 16 5a cf 47 05 3d 38 63 66
 a5 09 a4 a6 c0 ac 25 d3 c2 c4 6d a6 92 dc 8a 22
 df 4e 61 18 94 dc 95
+```
+
+### AddrV2 and keepalive vectors
+
+All seven offers occupy 24 bytes.
+
+```text
+78 16 45 52 47 4f 2d 45 58 01 01 01 02 01 03 01
+04 01 07 01 08 01 09 01
+```
+
+GetAddrV2 with tag 7, followed by two alternative replies. The first is
+empty. The second lists 192.0.2.1, 2001:db8::1, Tor v3, I2P and Reticulum
+in that order. The first three use port 9030.
+
+```text
+01 00 02 04 78 00 00 00 07 52 78 fa c6 08 01 00
+00 00 00 07
+```
+
+```text
+01 00 02 04 78 00 00 00 08 9f c4 e2 58 08 01 01
+00 00 00 07 00
+```
+
+```text
+01 00 02 04 78 00 00 00 80 6a 96 51 46 08 01 01
+00 00 00 07 05 01 04 c0 00 02 01 23 46 02 10 20
+01 0d b8 00 00 00 00 00 00 00 00 00 00 00 01 23
+46 04 20 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 11 23 46 05 20 22 22 22 22 22 22 22 22 22
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+22 22 22 22 22 22 22 00 00 80 10 33 33 33 33 33
+33 33 33 33 33 33 33 33 33 33 33 00 00
+```
+
+Ping and Pong echo the same nonce.
+
+```text
+01 00 02 04 78 00 00 00 0b c1 cf 2b 4e 09 01 00
+01 02 03 04 05 06 07 08
+```
+
+```text
+01 00 02 04 78 00 00 00 0b 0d 17 72 16 09 01 01
+01 02 03 04 05 06 07 08
 ```

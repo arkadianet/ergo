@@ -115,6 +115,12 @@ pub struct NodeConfig {
     pub header_ranges: bool,
     /// Serve bounded UTXO and transaction proofs on negotiated connections.
     pub proofs: bool,
+    /// Exchange addresses for IPv4, IPv6, Tor v3, I2P and Reticulum.
+    pub addr_v2: bool,
+    /// Operator-approved public overlay destinations, separate from TCP seeds.
+    pub addr_v2_announce: Vec<ergo_p2p::extensions::PeerAddress>,
+    /// Use nonce-matched Ping and Pong for RTT and dead socket detection.
+    pub keepalive: bool,
     /// Address to bind our inbound TCP listener on. `None` → outbound
     /// only (no inbound listener spawned). When present, the node
     /// accepts inbound peers up to `peer_limits.max_inbound()`.

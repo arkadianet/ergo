@@ -2,6 +2,7 @@ mod api_key;
 mod block_compression;
 #[path = "../common/mod.rs"]
 mod common;
+mod extensions;
 mod header_ranges;
 mod identity_live_refresh;
 mod indexer_lifecycle;

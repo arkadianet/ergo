@@ -196,6 +196,22 @@ impl NodeConfig {
         // (`application.conf:492`). Governs *learned* addresses only —
         // `known_peers` above are seed-origin and stay dialable either way.
         let allow_local = toml_cfg.peers.allow_local.unwrap_or(false);
+        let mut addr_v2_announce = Vec::new();
+        if toml_cfg.peers.addr_v2_announce.len() > 8 {
+            return Err("[peers] addr_v2_announce accepts at most eight destinations".into());
+        }
+        for endpoint in &toml_cfg.peers.addr_v2_announce {
+            use ergo_p2p::extensions::PeerAddress;
+            let address = endpoint.parse::<PeerAddress>().map_err(|_| {
+                "[peers] addr_v2_announce expects a Tor v3 host:port, I2P host or rns: destination"
+            })?;
+            if matches!(address, PeerAddress::Ip(_)) || addr_v2_announce.contains(&address) {
+                return Err(
+                    "[peers] addr_v2_announce accepts distinct overlay addresses only".into(),
+                );
+            }
+            addr_v2_announce.push(address);
+        }
         if peer_limits.max_connections == 0 {
             return Err("[peers] max_connections must be >= 1".into());
         }
@@ -1349,6 +1365,9 @@ impl NodeConfig {
             history_ranges: toml_cfg.peers.history_ranges.unwrap_or(false),
             header_ranges: toml_cfg.peers.header_ranges.unwrap_or(false),
             proofs: toml_cfg.peers.proofs.unwrap_or(false),
+            addr_v2: toml_cfg.peers.addr_v2.unwrap_or(false),
+            addr_v2_announce,
+            keepalive: toml_cfg.peers.keepalive.unwrap_or(false),
             bind_addr,
             declared_addr,
             agent_name,

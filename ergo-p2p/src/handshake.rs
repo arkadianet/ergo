@@ -703,7 +703,7 @@ mod tests {
     }
 
     #[test]
-    fn header_ranges_and_proofs_each_add_one_independent_pair() {
+    fn each_new_capability_adds_one_independent_pair() {
         use crate::extensions::Extensions;
         let headers = Extensions {
             block_compression: true,
@@ -718,6 +718,19 @@ mod tests {
             ..headers
         };
         assert_extension_offer(proofs, "78124552474f2d45580101010201030104010701");
+        let discovery = Extensions {
+            addr_v2: true,
+            ..proofs
+        };
+        assert_extension_offer(discovery, "78144552474f2d455801010102010301040107010801");
+        let keepalive = Extensions {
+            keepalive: true,
+            ..discovery
+        };
+        assert_extension_offer(
+            keepalive,
+            "78164552474f2d4558010101020103010401070108010901",
+        );
     }
 
     #[test]

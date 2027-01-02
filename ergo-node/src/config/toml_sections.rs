@@ -513,6 +513,9 @@ pub(super) struct TomlPeers {
     pub(super) history_ranges: Option<bool>,
     pub(super) header_ranges: Option<bool>,
     pub(super) proofs: Option<bool>,
+    pub(super) addr_v2: Option<bool>,
+    pub(super) addr_v2_announce: Vec<String>,
+    pub(super) keepalive: Option<bool>,
 }
 
 /// `[sync]` TOML section: tunables for the download pipeline.
