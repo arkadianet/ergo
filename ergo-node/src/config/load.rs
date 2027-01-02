@@ -1309,6 +1309,7 @@ impl NodeConfig {
             known_peers,
             peer_limits,
             allow_local,
+            block_compression: toml_cfg.peers.block_compression.unwrap_or(false),
             bind_addr,
             declared_addr,
             agent_name,

@@ -109,6 +109,8 @@ pub struct NodeConfig {
     /// `known_peers` bypass it (they are seed-origin and always
     /// dialable); this governs only *learned* addresses.
     pub allow_local: bool,
+    /// Offer Zstd v1 for bulk block replies on new connections.
+    pub block_compression: bool,
     /// Address to bind our inbound TCP listener on. `None` → outbound
     /// only (no inbound listener spawned). When present, the node
     /// accepts inbound peers up to `peer_limits.max_inbound()`.

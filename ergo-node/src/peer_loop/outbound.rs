@@ -4,8 +4,10 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ergo_p2p::block_compression;
 use ergo_p2p::connection::MAX_PAYLOAD_SIZE;
 use ergo_p2p::framing::{wire_len, MessageFrame};
+use ergo_p2p::message::{CODE_MODIFIER, CODE_P2P_EXTENSION};
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 
 /// Enough small messages for a header-download burst, independently of bytes.
@@ -30,6 +32,34 @@ pub struct Receiver {
 pub struct QueuedFrame {
     frame: MessageFrame,
     _permit: OwnedSemaphorePermit,
+}
+
+static ENCODERS: Semaphore = Semaphore::const_new(block_compression::WORKERS_PER_DIRECTION);
+
+impl QueuedFrame {
+    /// Keep the original queue charge through the worker and the write.
+    /// If both encoder slots are busy, send plain without queuing more work.
+    pub(super) async fn prepare(mut self, negotiated: bool) -> std::io::Result<Self> {
+        if !negotiated || self.code != CODE_MODIFIER || !block_compression::eligible(&self.payload)
+        {
+            return Ok(self);
+        }
+        let Ok(worker) = ENCODERS.try_acquire() else {
+            return Ok(self);
+        };
+        tokio::task::spawn_blocking(move || {
+            let _worker = worker;
+            if let Some(payload) = block_compression::encode(&self.payload) {
+                self.frame = MessageFrame {
+                    code: CODE_P2P_EXTENSION,
+                    payload,
+                };
+            }
+            self
+        })
+        .await
+        .map_err(std::io::Error::other)
+    }
 }
 
 #[derive(Debug)]
@@ -64,7 +94,11 @@ impl Sender {
 
     pub fn try_send(&self, frame: MessageFrame) -> Result<(), SendError> {
         let result = (|| {
-            if *self.stop.borrow() || frame.payload.len() > MAX_PAYLOAD_SIZE {
+            // Only the socket task may create a negotiated envelope.
+            if *self.stop.borrow()
+                || frame.payload.len() > MAX_PAYLOAD_SIZE
+                || frame.code == CODE_P2P_EXTENSION
+            {
                 return Err(SendError);
             }
             // Charge allocation capacity, not just initialized length.
@@ -126,6 +160,41 @@ mod tests {
             code: 1,
             payload: vec![0; n],
         }
+    }
+
+    #[tokio::test]
+    async fn compression_keeps_the_original_queue_charge_and_never_queues_for_cpu() {
+        let original = MessageFrame {
+            code: CODE_MODIFIER,
+            payload: vec![102; 8192],
+        };
+        let charge = wire_len(original.payload.len());
+        let (tx, mut rx) = with_limits(2, charge);
+        tx.try_send(original.clone()).unwrap();
+        let busy = ENCODERS
+            .try_acquire_many(block_compression::WORKERS_PER_DIRECTION as u32)
+            .unwrap();
+        let plain = rx.try_recv().unwrap().prepare(true).await.unwrap();
+        assert_eq!(plain.code, CODE_MODIFIER);
+        assert_eq!(plain.payload, original.payload);
+        assert_eq!(tx.room(), 0);
+        drop((busy, plain));
+        assert_eq!(tx.room(), charge);
+
+        tx.try_send(original).unwrap();
+        let packed = rx.try_recv().unwrap().prepare(true).await.unwrap();
+        assert_eq!(packed.code, CODE_P2P_EXTENSION);
+        assert!(wire_len(packed.payload.len()) < charge);
+        assert_eq!(tx.room(), 0);
+        drop(packed);
+        assert_eq!(tx.room(), charge);
+        assert!(tx
+            .try_send(MessageFrame {
+                code: CODE_P2P_EXTENSION,
+                payload: vec![1, 1],
+            })
+            .is_err());
+        assert_eq!(tx.room(), charge);
     }
 
     #[test]

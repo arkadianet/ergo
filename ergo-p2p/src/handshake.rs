@@ -72,6 +72,10 @@ pub const FEATURE_LOCAL_ADDRESS: u8 = 2;
 pub const FEATURE_SESSION_ID: u8 = 3;
 pub const FEATURE_REST_API_URL: u8 = 4;
 pub const FEATURE_MODE: u8 = 16;
+/// Provisional ID for a length-delimited list of optional P2P extensions.
+pub use crate::P2P_EXTENSION_ID as FEATURE_P2P_EXTENSIONS;
+const EXTENSION_TAG: &[u8] = b"ERGO-EX\x01";
+const FEATURE_CAP: usize = i8::MAX as usize;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerFeature {
@@ -92,6 +96,9 @@ pub enum PeerFeature {
         nipopow: Option<i32>, // Some(1) = KMZ17 bootstrapped
         blocks_to_keep: i32,  // -1=all, -2=UTXO-bootstrapped, >0=suffix
     },
+    /// Ordered (extension ID, version) pairs. Unknown entries round-trip
+    /// in Peers messages without enabling anything on the local socket.
+    P2pExtensions(Vec<[u8; 2]>),
     Unknown {
         feature_id: u8,
         data: Vec<u8>,
@@ -153,6 +160,11 @@ fn serialize_feature_body(feature: &PeerFeature) -> (u8, Vec<u8>) {
             w.put_i32(*blocks_to_keep);
             (FEATURE_MODE, w.result())
         }
+        PeerFeature::P2pExtensions(offers) => {
+            let mut data = EXTENSION_TAG.to_vec();
+            data.extend_from_slice(offers.as_flattened());
+            (FEATURE_P2P_EXTENSIONS, data)
+        }
         PeerFeature::Unknown { feature_id, data } => (*feature_id, data.clone()),
     }
 }
@@ -205,6 +217,11 @@ fn deserialize_feature(feature_id: u8, data: &[u8]) -> PeerFeature {
     // Parse to a typed feature, or `None` when the body is not decodable
     // (truncation, trailing bytes, out-of-range values).
     let parsed: Option<PeerFeature> = match feature_id {
+        FEATURE_P2P_EXTENSIONS => data.strip_prefix(EXTENSION_TAG).and_then(|body| {
+            let (offers, rest) = body.as_chunks::<2>();
+            (rest.is_empty() && valid_extensions(offers))
+                .then(|| PeerFeature::P2pExtensions(offers.to_vec()))
+        }),
         // Scala: `getBytes(4)` + `getUInt().toIntExact` — the port is
         // bounded by i32::MAX (LocalAddressPeerFeature.scala:31-35,
         // scorex-util `VLQReader.getUIntExact`).
@@ -391,9 +408,8 @@ pub fn serialize_peer_spec_to(spec: &PeerSpec, w: &mut VlqWriter) {
     // wire (Scala parses it with getByte + require(>=0), and our
     // deserializer mirrors that via `as i8`), so counts above 127 are
     // unrepresentable — serialize at most 127 features and drop the rest.
-    let feature_cap = (u8::MAX as usize) / 2; // 127: keep the signed byte non-negative
-    w.put_u8(spec.features.len().min(feature_cap) as u8);
-    for feature in spec.features.iter().take(feature_cap) {
+    w.put_u8(spec.features.len().min(FEATURE_CAP) as u8);
+    for feature in spec.features.iter().take(FEATURE_CAP) {
         let (id, body) = serialize_feature_body(feature);
         w.put_u8(id);
         w.put_u16(body.len() as u16); // VLQ UShort
@@ -474,6 +490,39 @@ pub const MAX_HANDSHAKE_SIZE: usize = 8096;
 pub struct Handshake {
     pub time: u64,
     pub peer_spec: PeerSpec,
+}
+
+// Each ID occurs once, in increasing order. Both fields start at 1.
+// The surrounding feature length delimits the list.
+fn valid_extensions(offers: &[[u8; 2]]) -> bool {
+    (1..=u8::MAX as usize).contains(&offers.len())
+        && offers.iter().all(|[id, version]| *id != 0 && *version != 0)
+        && offers.windows(2).all(|w| w[0][0] < w[1][0])
+}
+
+impl Handshake {
+    /// Only features actually sent count. Duplicate or malformed lists
+    /// disable the extension, including an unknown revision alongside v1.
+    pub(crate) fn offers_extension(&self, extension: [u8; 2]) -> bool {
+        let mut found = false;
+        for feature in self.peer_spec.features.iter().take(FEATURE_CAP) {
+            match feature {
+                PeerFeature::P2pExtensions(offers) if !found => {
+                    if !valid_extensions(offers) || !offers.contains(&extension) {
+                        return false;
+                    }
+                    found = true;
+                }
+                PeerFeature::P2pExtensions(_)
+                | PeerFeature::Unknown {
+                    feature_id: FEATURE_P2P_EXTENSIONS,
+                    ..
+                } => return false,
+                _ => {}
+            }
+        }
+        found
+    }
 }
 
 #[derive(Debug, Error)]
@@ -559,6 +608,58 @@ mod tests {
                 ],
             },
         }
+    }
+
+    #[test]
+    fn p2p_extensions_require_one_canonical_list_on_the_wire() {
+        use crate::block_compression::V1;
+        let mut hs = make_test_handshake();
+        let feature = PeerFeature::P2pExtensions(vec![V1, [9, 3]]);
+        assert_eq!(
+            serialize_feature_body(&feature),
+            (
+                FEATURE_P2P_EXTENSIONS,
+                b"ERGO-EX\x01\x01\x01\x09\x03".to_vec()
+            )
+        );
+        hs.peer_spec.features.push(feature.clone());
+        let wire = serialize_handshake(&hs);
+        let parsed = deserialize_handshake(&wire).unwrap();
+        assert!(parsed.offers_extension(V1));
+        assert!(!parsed.offers_extension([1, 2]));
+        assert_eq!(serialize_handshake(&parsed), wire);
+
+        hs.peer_spec.features.push(feature.clone());
+        assert!(!hs.offers_extension(V1));
+        hs.peer_spec.features.pop();
+        for body in [
+            &b"other"[..],
+            b"ERGO-EX\x02\x01\x01",
+            b"ERGO-EX\x01",
+            b"ERGO-EX\x01\x01\x01\x02",
+            b"ERGO-EX\x01\x01\x01\x01\x02",
+            b"ERGO-EX\x01\x09\x01\x01\x01",
+            b"ERGO-EX\x01\x01\x00",
+        ] {
+            let unknown = deserialize_feature(FEATURE_P2P_EXTENSIONS, body);
+            assert_eq!(
+                unknown,
+                PeerFeature::Unknown {
+                    feature_id: FEATURE_P2P_EXTENSIONS,
+                    data: body.to_vec()
+                }
+            );
+            hs.peer_spec.features.push(unknown);
+            assert!(!hs.offers_extension(V1));
+            hs.peer_spec.features.pop();
+        }
+        // A local capability beyond the signed feature count never went out.
+        hs.peer_spec.features = vec![hs.peer_spec.features[0].clone(); FEATURE_CAP];
+        hs.peer_spec.features.push(feature);
+        assert!(!hs.offers_extension(V1));
+        assert!(!deserialize_handshake(&serialize_handshake(&hs))
+            .unwrap()
+            .offers_extension(V1));
     }
 
     #[test]

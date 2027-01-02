@@ -99,6 +99,16 @@ cannot tell you whether the index has caught up.
 | `ergo_dl_recently_released` | gauge | Released requests that are remembered for a short time. |
 | `ergo_orphan_headers` | gauge | Headers that wait for their parent. |
 | `ergo_orphan_groups` | gauge | Distinct missing parents of those headers. |
+| `ergo_p2p_block_reply_wire_bytes_total` | counter | Framed bytes of eligible block replies, including plain replies. |
+| `ergo_p2p_block_reply_saved_bytes_total` | counter | Bytes saved against standard framing for the same block replies. |
+| `ergo_p2p_block_reply_compressed_total` | counter | Eligible block replies sent or received compressed. |
+| `ergo_p2p_block_reply_plain_total` | counter | Eligible block replies sent or received uncompressed. |
+
+The block reply counters use `direction="in"` and `direction="out"`. They
+cover complete block transaction and extension replies with 2–400 sections
+and 4,096–2,048,576 payload bytes. Plain fallbacks count too. Counters
+advance at decode or completed write, before block validation. Divide saved
+bytes by the sum of wire and saved bytes for the fraction saved.
 
 ## Mempool
 

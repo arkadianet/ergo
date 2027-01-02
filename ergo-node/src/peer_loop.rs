@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ergo_api::SubmitError;
-use ergo_p2p::connection::{Connection, ConnectionError, ReadBudget, MAX_CHUNK_PAYLOAD_SIZE};
+use ergo_p2p::connection::{
+    AdmittedFrame, Connection, ConnectionError, ReadBudget, MAX_CHUNK_PAYLOAD_SIZE,
+};
 use ergo_p2p::framing::wire_len;
 use ergo_p2p::handshake::{
     deserialize_handshake_with_consumed, serialize_handshake, Handshake, PeerSpec,
@@ -442,7 +444,8 @@ async fn do_handshake(
             match deserialize_handshake_with_consumed(&buf[..total_read]) {
                 Ok((hs, consumed)) => {
                     let leftover = buf[consumed..total_read].to_vec();
-                    let conn = Connection::new_with_buffer(stream, magic, leftover);
+                    let conn =
+                        Connection::after_handshake(stream, magic, leftover, our_handshake, &hs);
                     return Ok((hs.peer_spec, hs.time, conn));
                 }
                 Err(_) if total_read < MAX_HANDSHAKE_BYTES => continue,
@@ -472,36 +475,40 @@ pub fn pause_after_handshake(version: &ergo_p2p::handshake::Version) -> Duration
     }
 }
 
-/// Read one framed message, charging the shared budget for its bytes as
-/// they are read (issue #280).
-///
-/// The header phase returns as soon as the 9-byte framing header is
-/// buffered, so the reader knows the declared size before committing to
-/// receive it. The body phase then charges the budget one socket read at
-/// a time, each chunk paid for BEFORE it is read, so when the budget is
-/// exhausted the reader parks with the body still in the sender's socket
-/// — reads stop, kernel buffers fill, and the TCP window closes on the
-/// sender. This extends the budget from the queue (#279) to the
-/// read-side accumulation the queue budget did not cover, WITHOUT
-/// letting a peer reserve 8 MB by sending 13 bytes.
-///
-/// `settle` then trues the permits up to the payload's own length, which
-/// is what the event channel is budgeted by — restoring #279's invariant
-/// exactly for the queued event.
-///
-/// Abandoning this future (the `select!` branch losing the race) is safe:
-/// the header stays peeked in the connection's read buffer and dropped
-/// permits return their bytes to the budget, so the next call re-reads
-/// the same header. A peer that disconnects mid-body releases the same
-/// way.
-async fn read_metered_frame(
-    conn: &mut Connection,
+/// Finish a consumed frame outside the cancellable read branch. Only a
+/// disconnect can now interrupt a decode or a wait for the event budget.
+async fn finish_frame(
+    frame: AdmittedFrame,
     budget: &EventByteBudget,
 ) -> Result<(u8, MeteredPayload), ConnectionError> {
-    conn.read_frame_header().await?;
-    let (frame, held) = conn.read_frame_body_metered(budget).await?;
+    let wire = frame.wire_len();
+    let (frame, held) = frame.into_message().await?;
     let payload = MeteredPayload::settle(frame.payload, held, budget).await;
+    if frame.code == ergo_p2p::message::CODE_MODIFIER
+        && ergo_p2p::block_compression::eligible(&payload)
+    {
+        crate::metrics_counters::BLOCK_REPLIES_IN.record(wire_len(payload.len()), wire);
+    }
     Ok((frame.code, payload))
+}
+
+async fn write_frame(
+    conn: &mut Connection,
+    frame: outbound::QueuedFrame,
+    bytes_out: &AtomicU64,
+) -> Result<(), ConnectionError> {
+    let original = wire_len(frame.payload.len());
+    let block_reply = frame.code == ergo_p2p::message::CODE_MODIFIER
+        && ergo_p2p::block_compression::eligible(&frame.payload);
+    let frame = frame.prepare(conn.block_compression()).await?;
+    conn.write_message(&frame).await?;
+    // Count complete writes only, including the normal framing overhead.
+    let wire = wire_len(frame.payload.len());
+    bytes_out.fetch_add(wire as u64, Ordering::Relaxed);
+    if block_reply {
+        crate::metrics_counters::BLOCK_REPLIES_OUT.record(original, wire);
+    }
+    Ok(())
 }
 
 /// Per-peer read/write loop. Owns the Connection.
@@ -531,7 +538,15 @@ pub async fn peer_task(
         tokio::select! {
             _ = stopped.changed() => break,
             _ = &mut pause, if !may_send => may_send = true,
-            result = read_metered_frame(&mut conn, &event_byte_budget) => {
+            raw = conn.read_admitted_frame(&event_byte_budget) => {
+                let result = match raw {
+                    Ok(frame) => tokio::select! {
+                        biased;
+                        _ = stopped.changed() => break,
+                        result = finish_frame(frame, &event_byte_budget) => result,
+                    },
+                    Err(e) => Err(e),
+                };
                 match result {
                     Ok((code, payload)) => {
                         may_send = true;
@@ -551,6 +566,10 @@ pub async fn peer_task(
                         // (2 points), not the one for provable
                         // misbehavior. Repetition still bans.
                         let penalty = match e {
+                            ConnectionError::InvalidCompressedModifier => {
+                                debug!(peer = %peer_id, "invalid compressed reply; disconnecting");
+                                Some(Penalty::Misbehavior)
+                            }
                             ConnectionError::FrameStalled { got, want, after } => {
                                 warn!(
                                     peer = %peer_id, got, want, ?after,
@@ -574,18 +593,10 @@ pub async fn peer_task(
                         let result = tokio::select! {
                             biased;
                             _ = stopped.changed() => break,
-                            result = tokio::time::timeout(Duration::from_secs(30), conn.write_message(&frame)) => result,
+                            result = tokio::time::timeout(Duration::from_secs(30), write_frame(&mut conn, frame, &bytes_out)) => result,
                         };
-                        match result {
-                            // Count a frame once it is fully flushed. On a
-                            // write error a prefix may have reached the
-                            // kernel, but we never count partial frames.
-                            Ok(Ok(())) => {
-                                bytes_out.fetch_add(wire_len(frame.payload.len()) as u64, Ordering::Relaxed);
-                            }
-                            _ => {
-                                break;
-                            }
+                        if !matches!(result, Ok(Ok(()))) {
+                            break;
                         }
                     }
                     None => break,
@@ -611,6 +622,13 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     // ----- helpers -----
+
+    async fn read_metered_frame(
+        conn: &mut Connection,
+        budget: &EventByteBudget,
+    ) -> Result<(u8, MeteredPayload), ConnectionError> {
+        finish_frame(conn.read_admitted_frame(budget).await?, budget).await
+    }
 
     /// The production charge in one call: take the permit for
     /// `inner.len()` bytes, then hang the payload off it.

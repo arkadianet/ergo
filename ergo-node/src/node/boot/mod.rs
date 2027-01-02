@@ -876,6 +876,15 @@ async fn run_inner_with_backend(
         },
     };
 
+    if config.block_compression {
+        our_handshake
+            .peer_spec
+            .features
+            .push(PeerFeature::P2pExtensions(vec![
+                ergo_p2p::block_compression::V1,
+            ]));
+    }
+
     // 8. Event channel
     // P2P → Header pipeline uses bounded(4096). Headers are small
     // (~200B) and the action loop
