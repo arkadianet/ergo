@@ -125,18 +125,20 @@ pub(crate) fn build_indexed_tx_responses<'a>(
         }
         let (batch, rest) = remaining.split_at(count);
         remaining = rest;
-        Some(batch)
+        Some((batch, size))
     })
-    .flat_map(move |batch| {
+    .flat_map(move |(batch, size)| {
         let rows = (|| {
-            let numbers = batch
+            let mut numbers = Vec::with_capacity(size);
+            for &n in batch
                 .iter()
                 .flat_map(|tx| tx.input_nums.iter().chain(&tx.output_nums))
-                .map(|&n| {
+            {
+                numbers.push(
                     u64::try_from(n)
-                        .map_err(|_| IndexerReadError::new(format!("negative box index {n}")))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+                        .map_err(|_| IndexerReadError::new(format!("negative box index {n}")))?,
+                );
+            }
             let rows = state.indexer.transaction_boxes(&numbers)?;
             if rows.len() != numbers.len() {
                 return Err(IndexerReadError::new("incomplete transaction box batch"));
@@ -208,30 +210,25 @@ fn render_transaction(
         format!("header {block_id} missing despite indexed tx at height {height_u32}")
     })?;
 
-    let mut boxes = |numbers: &[i64], role: BoxRole| {
-        numbers
-            .iter()
-            .enumerate()
-            .map(|(place, &number)| {
-                match rows
-                    .next()
-                    .ok_or_else(|| "incomplete transaction box batch".to_string())?
-                {
-                    Some(record) => build_indexed_box_response(state.network, &record),
-                    None => chain
-                        .try_full_block_by_id(&block_id)
-                        .map_err(|error| error.to_string())?
-                        .and_then(|block| {
-                            box_of_block(state.network, &block, tx, role, place, number)
-                        })
-                        .ok_or_else(|| {
-                            format!(
-                                "{role:?} box at global index {number} cannot be read by this node"
-                            )
-                        }),
-                }
-            })
-            .collect::<Result<Vec<_>, String>>()
+    let mut boxes = |numbers: &[i64], role: BoxRole| -> Result<_, String> {
+        let mut replies = Vec::with_capacity(numbers.len());
+        for (place, &number) in numbers.iter().enumerate() {
+            let reply = match rows
+                .next()
+                .ok_or_else(|| "incomplete transaction box batch".to_string())?
+            {
+                Some(record) => build_indexed_box_response(state.network, &record),
+                None => chain
+                    .try_full_block_by_id(&block_id)
+                    .map_err(|error| error.to_string())?
+                    .and_then(|block| box_of_block(state.network, &block, tx, role, place, number))
+                    .ok_or_else(|| {
+                        format!("{role:?} box at global index {number} cannot be read by this node")
+                    }),
+            }?;
+            replies.push(reply);
+        }
+        Ok(replies)
     };
     let inputs = boxes(&tx.input_nums, BoxRole::Input)?;
     let outputs = boxes(&tx.output_nums, BoxRole::Output)?;

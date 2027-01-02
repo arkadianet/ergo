@@ -219,6 +219,23 @@ async fn tx_by_index_200_emits_positive_confirmation_count() {
 }
 
 #[tokio::test]
+async fn blockchain_negative_box_in_large_transaction_fails_before_lookup() {
+    // The stub would reject a lookup of the valid prefix. A transaction
+    // larger than the batch limit must still be checked as a whole.
+    let mut tx = fixture_tx(700_000);
+    tx.input_nums = (0..256).collect();
+    tx.output_nums = vec![-1];
+    let id = hex::encode(tx.id.as_bytes());
+    let app = build_app_with_indexer(
+        Arc::new(StubIndexer::with_tx(tx, IndexerStatus::CaughtUp)),
+        Some(stub_chain_at_height(700_000, HEX_64_BB, 1_700_000_000_000)),
+    );
+    let (status, body) = json_get(app, &format!("/blockchain/transaction/byId/{id}")).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(body.get("inputs").is_none());
+}
+
+#[tokio::test]
 async fn one_unavailable_frame_refuses_the_entire_transaction_in_both_apis() {
     let mut tx = fixture_tx(700_000);
     tx.input_nums = vec![17, 19];
