@@ -3,7 +3,8 @@ use thiserror::Error;
 use super::dht;
 use super::schnorr;
 use super::{GROUP_SIZE, SOUNDNESS_BYTES};
-use crate::blake2b256;
+use crate::leaf::{challenge_matches, hash_leaf, Challenge};
+use ergo_primitives::digest::Blake2b256;
 
 use ergo_ser::sigma_value::{is_valid_cthreshold_shape, SigmaChildren};
 
@@ -14,7 +15,7 @@ pub use ergo_ser::sigma_value::SigmaBoolean;
 /// Returned by [`extract_proof_leaves`] for use by multi-sig hint
 /// extractors (e.g., `ergo-wallet::proving::extract::bag_for_multisig`).
 /// Keeping this flat avoids leaking the crate-private `UncheckedTree`
-/// internals (which carry `gf2_192` polynomial state).
+/// internals.
 #[derive(Debug, Clone)]
 pub struct ProofLeaf {
     /// The sigma proposition this leaf proves (e.g., `ProveDlog(pk)`).
@@ -59,161 +60,140 @@ pub fn extract_proof_leaves(
         return Ok(Vec::new());
     }
     let mut offset = 0;
-    let unchecked = parse_and_compute_challenges(proposition, proof_bytes, &mut offset, None)?;
-    let with_commits = compute_commitments(unchecked)?;
-    let mut leaves = Vec::new();
-    collect_leaves(&with_commits, proposition, &[0], &mut leaves);
-    Ok(leaves)
+    let tree = parse_and_compute_challenges(proposition, proof_bytes, &mut offset)?;
+    collect_leaves(&tree)
 }
 
-/// Collect leaves in depth-first order without recursive traversal or copying
-/// every intermediate path. Only a returned leaf owns a position vector.
-fn collect_leaves(
-    tree: &UncheckedTree,
-    proposition: &SigmaBoolean,
-    root_position: &[u32],
-    out: &mut Vec<ProofLeaf>,
-) {
-    enum Walk<'a> {
-        Enter(usize, &'a SigmaBoolean, Option<u32>),
-        Leave(bool),
-    }
-    let mut position = root_position.to_vec();
-    let mut pending = vec![Walk::Enter(0, proposition, None)];
-    while let Some(step) = pending.pop() {
-        let (index, sigma_node, child_index) = match step {
-            Walk::Leave(pushed) => {
-                if pushed {
-                    position.pop();
-                }
-                continue;
-            }
-            Walk::Enter(index, prop, child_index) => (index, prop, child_index),
-        };
-        if let Some(child_index) = child_index {
-            position.push(child_index);
-        }
-        pending.push(Walk::Leave(child_index.is_some()));
-        match (&tree.nodes[index], sigma_node) {
-            (
-                UncheckedNode::Schnorr {
-                    challenge,
-                    z,
-                    commitment,
-                    ..
-                },
-                prop @ SigmaBoolean::ProveDlog(_),
-            )
-            | (
-                UncheckedNode::DhTuple {
-                    challenge,
-                    z,
-                    commitment,
-                    ..
-                },
-                prop @ SigmaBoolean::ProveDHTuple { .. },
-            ) => {
-                let commitment_bytes = commitment
-                    .clone()
-                    .expect("commitment populated by compute_commitments");
-                let mut ch = [0u8; SOUNDNESS_BYTES];
-                let src = &challenge[..challenge.len().min(SOUNDNESS_BYTES)];
-                ch[SOUNDNESS_BYTES - src.len()..].copy_from_slice(src);
-                let mut resp = [0u8; GROUP_SIZE];
-                let src = &z[..z.len().min(GROUP_SIZE)];
-                resp[GROUP_SIZE - src.len()..].copy_from_slice(src);
-                out.push(ProofLeaf {
-                    proposition: prop.clone(),
-                    commitment_bytes,
-                    challenge: ch,
-                    response: resp,
-                    position: position.clone(),
-                });
-            }
-            (UncheckedNode::And { children, .. }, SigmaBoolean::Cand(sigma_children))
-            | (UncheckedNode::Or { children, .. }, SigmaBoolean::Cor(sigma_children))
-            | (
-                UncheckedNode::Threshold { children, .. },
-                SigmaBoolean::Cthreshold {
-                    children: sigma_children,
-                    ..
-                },
-            ) => {
-                for (idx, (&child, prop)) in
-                    children.iter().zip(sigma_children.iter()).enumerate().rev()
-                {
-                    pending.push(Walk::Enter(child, prop, Some(idx as u32)));
+/// The nodes are already in depth-first order. Keep one count of remaining
+/// children per ancestor and copy the position only for a returned leaf.
+fn collect_leaves(tree: &UncheckedTree<'_>) -> Result<Vec<ProofLeaf>, SigmaVerifyError> {
+    let mut out = Vec::new();
+    let mut position = vec![0];
+    let mut remaining = Vec::new();
+    for node in &tree.nodes {
+        match node {
+            UncheckedNode::Leaf(leaf) => out.push(ProofLeaf {
+                proposition: leaf.proposition.clone(),
+                commitment_bytes: leaf.with_commitment(|_, bytes| bytes.to_vec())?,
+                challenge: leaf.challenge,
+                response: leaf.response,
+                position: position.clone(),
+            }),
+            UncheckedNode::And { children, .. }
+            | UncheckedNode::Or { children, .. }
+            | UncheckedNode::Threshold { children, .. } => {
+                if *children > 0 {
+                    remaining.push(*children);
+                    position.push(0);
+                    continue;
                 }
             }
-            _ => {}
         }
+        // Complete this subtree, ascending through any finished parents.
+        while let Some(left) = remaining.last_mut() {
+            *left -= 1;
+            if *left > 0 {
+                *position.last_mut().unwrap() += 1;
+                break;
+            }
+            remaining.pop();
+            position.pop();
+        }
+    }
+    Ok(out)
+}
+
+/// Borrow the public inputs and keep proof fields inline. Computing each
+/// commitment only when it is consumed avoids storing a second proof tree.
+#[derive(Debug)]
+struct UncheckedLeaf<'a> {
+    proposition: &'a SigmaBoolean,
+    challenge: Challenge,
+    response: [u8; GROUP_SIZE],
+}
+
+impl<'a> UncheckedLeaf<'a> {
+    fn read(
+        proposition: &'a SigmaBoolean,
+        challenge: Challenge,
+        proof: &[u8],
+        offset: &mut usize,
+    ) -> Self {
+        // Scala getBytesUnsafe reads min(n, remaining). A short unsigned
+        // response is left-padded, including when no bytes are left.
+        let start = (*offset).min(proof.len());
+        let count = GROUP_SIZE.min(proof.len() - start);
+        *offset = start + count;
+        let mut response = [0; GROUP_SIZE];
+        response[GROUP_SIZE - count..].copy_from_slice(&proof[start..*offset]);
+        Self {
+            proposition,
+            challenge,
+            response,
+        }
+    }
+
+    fn with_commitment<R>(
+        &self,
+        consume: impl FnOnce(&[u8], &[u8]) -> R,
+    ) -> Result<R, SigmaVerifyError> {
+        match self.proposition {
+            SigmaBoolean::ProveDlog(ge) => {
+                let pk = ge.as_bytes();
+                let commitment =
+                    schnorr::compute_dlog_commitment(pk, &self.challenge, &self.response)
+                        .map_err(|_| SigmaVerifyError::InvalidPoint("DLog commitment".into()))?;
+                Ok(consume(&schnorr::dlog_tree_bytes(pk), &commitment))
+            }
+            SigmaBoolean::ProveDHTuple { g, h, u, v } => {
+                let (g, h, u, v) = (g.as_bytes(), h.as_bytes(), u.as_bytes(), v.as_bytes());
+                let commitment =
+                    dht::compute_dht_commitment(g, h, u, v, &self.challenge, &self.response)
+                        .map_err(|_| SigmaVerifyError::InvalidPoint("DHT commitment".into()))?;
+                Ok(consume(&dht::dht_tree_bytes(g, h, u, v), &commitment))
+            }
+            _ => unreachable!("only DLog and DHT propositions are proof leaves"),
+        }
+    }
+
+    fn hash_into(&self, hash: &mut Blake2b256) -> Result<(), SigmaVerifyError> {
+        self.with_commitment(|prop, commitment| hash_leaf(hash, prop, commitment))
     }
 }
 
-/// Proof nodes are stored in depth-first preorder. Child indices keep parsing,
-/// commitment computation, serialization and destruction independent of the
-/// native call stack, including when parsing fails partway through a deep tree.
-#[derive(Debug, Clone)]
-struct UncheckedTree {
-    nodes: Vec<UncheckedNode>,
+/// Storing nodes in depth-first preorder keeps parsing, hashing and destruction
+/// independent of the native call stack. Child counts suffice for traversals.
+#[derive(Debug)]
+struct UncheckedTree<'a> {
+    nodes: Vec<UncheckedNode<'a>>,
 }
 
-#[derive(Debug, Clone)]
-enum UncheckedNode {
-    Schnorr {
-        pk: [u8; 33],
-        challenge: Vec<u8>,
-        z: Vec<u8>,
-        commitment: Option<Vec<u8>>,
-    },
-    DhTuple {
-        g: [u8; 33],
-        h: [u8; 33],
-        u: [u8; 33],
-        v: [u8; 33],
-        challenge: Vec<u8>,
-        z: Vec<u8>,
-        commitment: Option<Vec<u8>>,
-    },
+#[derive(Debug)]
+enum UncheckedNode<'a> {
+    Leaf(UncheckedLeaf<'a>),
     And {
-        challenge: Vec<u8>,
-        children: Vec<usize>,
+        challenge: Challenge,
+        children: usize,
     },
     Or {
-        challenge: Vec<u8>,
-        children: Vec<usize>,
+        challenge: Challenge,
+        children: usize,
     },
     Threshold {
-        challenge: Vec<u8>,
-        children: Vec<usize>,
+        challenge: Challenge,
+        children: usize,
         k: u16,
     },
 }
 
-impl UncheckedNode {
-    fn challenge(&self) -> &[u8] {
+impl UncheckedNode<'_> {
+    fn challenge(&self) -> &Challenge {
         match self {
-            Self::Schnorr { challenge, .. }
-            | Self::DhTuple { challenge, .. }
-            | Self::And { challenge, .. }
+            Self::Leaf(leaf) => &leaf.challenge,
+            Self::And { challenge, .. }
             | Self::Or { challenge, .. }
             | Self::Threshold { challenge, .. } => challenge,
         }
-    }
-
-    fn children_mut(&mut self) -> &mut Vec<usize> {
-        match self {
-            Self::And { children, .. }
-            | Self::Or { children, .. }
-            | Self::Threshold { children, .. } => children,
-            _ => unreachable!("only conjectures own child frames"),
-        }
-    }
-}
-
-impl UncheckedTree {
-    fn challenge(&self) -> &[u8] {
-        self.nodes[0].challenge()
     }
 }
 
@@ -339,7 +319,8 @@ fn validate_cthreshold_tree(proposition: &SigmaBoolean) -> Result<(), SigmaVerif
 /// Verify a sigma proof against a proposition and message.
 ///
 /// This is the top-level entry point that handles AND/OR composition.
-/// For standalone DLog/DHT, delegates to the leaf verifiers.
+/// Single DLog/DHT leaves use the same commitment and framing as composite
+/// proofs without allocating traversal state.
 ///
 /// This unmetered protocol primitive assumes the caller has bounded the
 /// logical proposition size or already charged its crypto cost. Prefer
@@ -357,27 +338,32 @@ pub fn verify_sigma_proof(
         _ => {}
     }
 
+    let is_leaf = matches!(
+        proposition,
+        SigmaBoolean::ProveDlog(_) | SigmaBoolean::ProveDHTuple { .. }
+    );
     if proof_bytes.is_empty() {
-        validate_cthreshold_tree(proposition)?;
+        if !is_leaf {
+            validate_cthreshold_tree(proposition)?;
+        }
         return Ok(false);
     }
 
-    // Step 1-3: Parse proof and compute challenges
     let mut offset = 0;
-    let unchecked = parse_and_compute_challenges(proposition, proof_bytes, &mut offset, None)?;
-
-    // Step 4: Compute commitments
-    let with_commitments = compute_commitments(unchecked)?;
-
-    // Step 5-6: Fiat-Shamir check
-    let fs_bytes = fiat_shamir_tree_to_bytes(&with_commitments);
-    let mut hash_input = Vec::with_capacity(fs_bytes.len() + message.len());
-    hash_input.extend_from_slice(&fs_bytes);
-    hash_input.extend_from_slice(message);
-    let hash = blake2b256(&hash_input);
-    let expected = &hash[..SOUNDNESS_BYTES];
-
-    if with_commitments.challenge() != expected {
+    let mut hash = Blake2b256::default();
+    let challenge = if is_leaf {
+        let challenge = read_challenge(proof_bytes, &mut offset)?;
+        UncheckedLeaf::read(proposition, challenge, proof_bytes, &mut offset)
+            .hash_into(&mut hash)?;
+        challenge
+    } else {
+        // Finish parsing before any point multiplication, including on a
+        // malformed proof that fails near the end of a large composite.
+        let tree = parse_and_compute_challenges(proposition, proof_bytes, &mut offset)?;
+        hash_tree(&tree, &mut hash)?;
+        *tree.nodes[0].challenge()
+    };
+    if !challenge_matches(hash, message, &challenge) {
         return Ok(false);
     }
     accepted(offset, proof_bytes)
@@ -402,15 +388,14 @@ fn accepted(max: usize, proof: &[u8]) -> Result<bool, SigmaVerifyError> {
 
 /// Parse proof bytes in Scala's depth-first order. OR frames retain the XOR
 /// of preceding children; threshold frames retain the reference polynomial.
-fn parse_and_compute_challenges(
-    prop: &SigmaBoolean,
+fn parse_and_compute_challenges<'a>(
+    prop: &'a SigmaBoolean,
     proof: &[u8],
     offset: &mut usize,
-    challenge_opt: Option<&[u8]>,
-) -> Result<UncheckedTree, SigmaVerifyError> {
+) -> Result<UncheckedTree<'a>, SigmaVerifyError> {
     enum ChildChallenges {
         And,
-        Or(Vec<u8>),
+        Or(Challenge),
         Threshold(gf2_192::gf2_192poly::Gf2_192Poly),
     }
     struct Frame<'a> {
@@ -421,7 +406,7 @@ fn parse_and_compute_challenges(
     }
     let mut nodes: Vec<UncheckedNode> = Vec::new();
     let mut frames: Vec<Frame<'_>> = Vec::new();
-    let mut pending = Some((prop, challenge_opt.map(<[u8]>::to_vec)));
+    let mut pending = Some((prop, None));
     while let Some((prop, provided_challenge)) = pending.take() {
         if let SigmaBoolean::Cthreshold { k, children } = prop {
             validate_cthreshold_shape(*k, children)?;
@@ -429,27 +414,15 @@ fn parse_and_compute_challenges(
         let challenge = if let Some(challenge) = provided_challenge {
             challenge
         } else {
-            read_bytes(proof, offset, SOUNDNESS_BYTES)?
+            read_challenge(proof, offset)?
         };
         let index = nodes.len();
         let mut frame = None;
         let node = match prop {
             SigmaBoolean::TrivialProp(_) => return Err(SigmaVerifyError::UnexpectedTrivialChild),
-            SigmaBoolean::ProveDlog(ge) => UncheckedNode::Schnorr {
-                pk: *ge.as_bytes(),
-                challenge,
-                z: read_bytes_padded(proof, offset, GROUP_SIZE),
-                commitment: None,
-            },
-            SigmaBoolean::ProveDHTuple { g, h, u, v } => UncheckedNode::DhTuple {
-                g: *g.as_bytes(),
-                h: *h.as_bytes(),
-                u: *u.as_bytes(),
-                v: *v.as_bytes(),
-                challenge,
-                z: read_bytes_padded(proof, offset, GROUP_SIZE),
-                commitment: None,
-            },
+            SigmaBoolean::ProveDlog(_) | SigmaBoolean::ProveDHTuple { .. } => {
+                UncheckedNode::Leaf(UncheckedLeaf::read(prop, challenge, proof, offset))
+            }
             SigmaBoolean::Cand(children) | SigmaBoolean::Cor(children) => {
                 let is_and = matches!(prop, SigmaBoolean::Cand(_));
                 // Deliberately match the JVM consensus quirk: CAND's empty loop
@@ -469,10 +442,10 @@ fn parse_and_compute_challenges(
                     challenges: if is_and {
                         ChildChallenges::And
                     } else {
-                        ChildChallenges::Or(challenge.clone())
+                        ChildChallenges::Or(challenge)
                     },
                 });
-                let children = Vec::with_capacity(children.len());
+                let children = children.len();
                 if is_and {
                     UncheckedNode::And {
                         challenge,
@@ -510,13 +483,9 @@ fn parse_and_compute_challenges(
                 *offset = start + count;
                 let complete_count = count / SOUNDNESS_BYTES * SOUNDNESS_BYTES;
                 let coeff_bytes = &proof[start..start + complete_count];
-                let coeff0: [u8; SOUNDNESS_BYTES] = challenge
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| SigmaVerifyError::ProofTooShort { offset: *offset })?;
                 let polynomial = gf2_192::gf2_192poly::Gf2_192Poly::try_from(
                     gf2_192::gf2_192poly::CoefficientsByteRepr {
-                        coeff0,
+                        coeff0: challenge,
                         more_coeffs: coeff_bytes,
                     },
                 )
@@ -529,7 +498,7 @@ fn parse_and_compute_challenges(
                 });
                 UncheckedNode::Threshold {
                     challenge,
-                    children: Vec::with_capacity(n),
+                    children: n,
                     k: *k,
                 }
             }
@@ -541,7 +510,6 @@ fn parse_and_compute_challenges(
                     xor_bytes(xor, nodes[index].challenge());
                 }
             }
-            nodes[parent.node].children_mut().push(index);
         }
         if let Some(frame) = frame {
             frames.push(frame);
@@ -553,15 +521,13 @@ fn parse_and_compute_challenges(
             }
             let child_index = frame.next;
             let challenge = match &frame.challenges {
-                ChildChallenges::And => Some(nodes[frame.node].challenge().to_vec()),
-                ChildChallenges::Or(xor) if child_index + 1 == frame.children.len() => {
-                    Some(xor.clone())
-                }
+                ChildChallenges::And => Some(*nodes[frame.node].challenge()),
+                ChildChallenges::Or(xor) if child_index + 1 == frame.children.len() => Some(*xor),
                 ChildChallenges::Or(_) => None,
                 ChildChallenges::Threshold(poly) => {
                     let bytes: [u8; SOUNDNESS_BYTES] =
                         poly.evaluate((child_index + 1) as u8).into();
-                    Some(bytes.to_vec())
+                    Some(bytes)
                 }
             };
             pending = Some((&frame.children[child_index], challenge));
@@ -572,139 +538,50 @@ fn parse_and_compute_challenges(
     Ok(UncheckedTree { nodes })
 }
 
-/// Compute leaf commitments in the same depth-first order as the parser.
-fn compute_commitments(mut tree: UncheckedTree) -> Result<UncheckedTree, SigmaVerifyError> {
-    for node in &mut tree.nodes {
-        match node {
-            UncheckedNode::Schnorr {
-                pk,
-                challenge,
-                z,
-                commitment,
-            } => {
-                *commitment = Some(
-                    schnorr::compute_dlog_commitment(pk, challenge, z)
-                        .map_err(|_| SigmaVerifyError::InvalidPoint("DLog commitment".into()))?,
-                );
-            }
-            UncheckedNode::DhTuple {
-                g,
-                h,
-                u,
-                v,
-                challenge,
-                z,
-                commitment,
-            } => {
-                *commitment = Some(
-                    dht::compute_dht_commitment(g, h, u, v, challenge, z)
-                        .map_err(|_| SigmaVerifyError::InvalidPoint("DHT commitment".into()))?,
-                );
-            }
-            _ => {}
-        }
-    }
-    Ok(tree)
-}
-
-/// Serialize the proof tree for Fiat-Shamir hashing.
-/// Matches Scala `FiatShamirTree.toBytes`.
-fn fiat_shamir_tree_to_bytes(tree: &UncheckedTree) -> Vec<u8> {
+/// Feed Scala FiatShamirTree.toBytes directly into Blake2b in preorder.
+fn hash_tree(tree: &UncheckedTree<'_>, hash: &mut Blake2b256) -> Result<(), SigmaVerifyError> {
     // Deliberately match the JVM consensus quirk: children.length.toShort
     // wraps counts above 32767 in Fiat-Shamir framing, even though the wire
     // proposition's getUShort keeps its unsigned count (e.g. 40000 children).
     // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/interpreter/shared/src/main/scala/sigmastate/UnprovenTree.scala#L267-L289
     const INTERNAL_NODE_PREFIX: u8 = 0;
-    const LEAF_PREFIX: u8 = 1;
     const AND_CONJECTURE: u8 = 0;
     const OR_CONJECTURE: u8 = 1;
 
-    let mut buf = Vec::new();
+    const THRESHOLD_CONJECTURE: u8 = 2;
 
     for node in &tree.nodes {
-        match node {
-            UncheckedNode::Schnorr { pk, commitment, .. } => {
-                let prop_bytes = schnorr::build_prove_dlog_ergo_tree(pk);
-                // Always Some: compute_commitments() ran before this and
-                // populated every leaf's commitment field.
-                let commit = commitment
-                    .as_ref()
-                    .expect("commitment populated by compute_commitments");
-                buf.push(LEAF_PREFIX);
-                buf.extend_from_slice(&(prop_bytes.len() as i16).to_be_bytes());
-                buf.extend_from_slice(&prop_bytes);
-                buf.extend_from_slice(&(commit.len() as i16).to_be_bytes());
-                buf.extend_from_slice(commit);
-            }
-            UncheckedNode::DhTuple {
-                g,
-                h,
-                u,
-                v,
-                commitment,
-                ..
-            } => {
-                let prop_bytes = dht::build_prove_dht_ergo_tree(g, h, u, v);
-                // Always Some: compute_commitments() ran before this and
-                // populated every leaf's commitment field.
-                let commit = commitment
-                    .as_ref()
-                    .expect("commitment populated by compute_commitments");
-                buf.push(LEAF_PREFIX);
-                buf.extend_from_slice(&(prop_bytes.len() as i16).to_be_bytes());
-                buf.extend_from_slice(&prop_bytes);
-                buf.extend_from_slice(&(commit.len() as i16).to_be_bytes());
-                buf.extend_from_slice(commit);
+        let children = match node {
+            UncheckedNode::Leaf(leaf) => {
+                leaf.hash_into(hash)?;
+                continue;
             }
             UncheckedNode::And { children, .. } => {
-                buf.push(INTERNAL_NODE_PREFIX);
-                buf.push(AND_CONJECTURE);
-                buf.extend_from_slice(&(children.len() as i16).to_be_bytes());
+                hash.update(&[INTERNAL_NODE_PREFIX, AND_CONJECTURE]);
+                children
             }
             UncheckedNode::Or { children, .. } => {
-                buf.push(INTERNAL_NODE_PREFIX);
-                buf.push(OR_CONJECTURE);
-                buf.extend_from_slice(&(children.len() as i16).to_be_bytes());
+                hash.update(&[INTERNAL_NODE_PREFIX, OR_CONJECTURE]);
+                children
             }
             UncheckedNode::Threshold { children, k, .. } => {
-                const THRESHOLD_CONJECTURE: u8 = 2;
-                buf.push(INTERNAL_NODE_PREFIX);
-                buf.push(THRESHOLD_CONJECTURE);
-                // Fiat-Shamir tree encodes k as a single byte (Scala UnprovenTree.toBytes:
-                // `w.put(unchecked.k.toByte)`), independent of the u16 wire width elsewhere.
-                buf.push(*k as u8);
-                buf.extend_from_slice(&(children.len() as i16).to_be_bytes());
+                // Scala writes k.toByte here, independent of its u16 wire width.
+                hash.update(&[INTERNAL_NODE_PREFIX, THRESHOLD_CONJECTURE, *k as u8]);
+                children
             }
-        }
+        };
+        hash.update(&(*children as i16).to_be_bytes());
     }
-    buf
+    Ok(())
 }
 
-fn read_bytes(proof: &[u8], offset: &mut usize, n: usize) -> Result<Vec<u8>, SigmaVerifyError> {
-    let end = (*offset)
-        .checked_add(n)
+fn read_challenge(proof: &[u8], offset: &mut usize) -> Result<Challenge, SigmaVerifyError> {
+    let bytes = proof
+        .get(*offset..)
+        .and_then(|remaining| remaining.first_chunk::<SOUNDNESS_BYTES>())
         .ok_or(SigmaVerifyError::ProofTooShort { offset: *offset })?;
-    if end > proof.len() {
-        return Err(SigmaVerifyError::ProofTooShort { offset: *offset });
-    }
-    let bytes = proof[*offset..end].to_vec();
-    *offset = end;
-    Ok(bytes)
-}
-
-/// Read up to `n` bytes, left-padding with zeros if fewer are available.
-/// Matches Scala's `getBytesUnsafe(n)` which reads `min(n, remaining)`.
-/// Used for BigInt response values (z) which may omit leading zero bytes.
-fn read_bytes_padded(proof: &[u8], offset: &mut usize, n: usize) -> Vec<u8> {
-    let remaining = proof.len().saturating_sub(*offset);
-    let to_read = remaining.min(n);
-    let pad = n - to_read;
-    let start = (*offset).min(proof.len());
-    let end = start.checked_add(to_read).unwrap_or(proof.len());
-    let mut result = vec![0u8; pad];
-    result.extend_from_slice(&proof[start..end]);
-    *offset = end;
-    result
+    *offset += SOUNDNESS_BYTES;
+    Ok(*bytes)
 }
 
 fn xor_bytes(buf: &mut [u8], other: &[u8]) {
@@ -716,6 +593,7 @@ fn xor_bytes(buf: &mut [u8], other: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blake2b256;
     use ergo_primitives::group_element::GroupElement;
 
     #[test]
@@ -763,6 +641,21 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn leaf_positions_follow_nested_siblings_and_empty_conjectures() {
+        let leaf = SigmaBoolean::ProveDlog(GroupElement::from_bytes([0; 33]));
+        let empty = SigmaBoolean::Cand(vec![].into());
+        let nested = SigmaBoolean::Cand(vec![empty.clone(), leaf.clone(), leaf.clone()].into());
+        let prop = SigmaBoolean::Cand(vec![leaf.clone(), nested, empty, leaf].into());
+        let proof = [0; SOUNDNESS_BYTES + 4 * GROUP_SIZE];
+        let leaves = extract_proof_leaves(&prop, &proof).unwrap();
+        let paths = leaves
+            .iter()
+            .map(|leaf| leaf.position.as_slice())
+            .collect::<Vec<_>>();
+        assert_eq!(paths, [&[0, 0][..], &[0, 1, 1], &[0, 1, 2], &[0, 3]]);
     }
 
     #[test]
@@ -897,8 +790,7 @@ mod tests {
                 let mut proof = challenge.to_vec();
                 proof.extend_from_slice(&coefficients[..available]);
                 let mut offset = 0;
-                let parsed =
-                    parse_and_compute_challenges(&prop, &proof, &mut offset, None).unwrap();
+                let parsed = parse_and_compute_challenges(&prop, &proof, &mut offset).unwrap();
                 assert_eq!(offset, proof.len(), "k={k}, available={available}");
                 let complete = available / SOUNDNESS_BYTES * SOUNDNESS_BYTES;
                 let polynomial = gf2_192::gf2_192poly::Gf2_192Poly::try_from(
@@ -911,9 +803,11 @@ mod tests {
                 let UncheckedNode::Threshold { children, .. } = &parsed.nodes[0] else {
                     panic!("threshold root expected");
                 };
-                for (i, child) in children.iter().enumerate() {
+                assert_eq!(*children, 3);
+                assert_eq!(parsed.nodes.len(), 4);
+                for (i, child) in parsed.nodes[1..].iter().enumerate() {
                     let expected: [u8; SOUNDNESS_BYTES] = polynomial.evaluate((i + 1) as u8).into();
-                    assert_eq!(parsed.nodes[*child].challenge(), expected);
+                    assert_eq!(child.challenge(), &expected);
                 }
             }
         }
@@ -962,9 +856,9 @@ mod tests {
     }
 
     #[test]
-    fn read_bytes_rejects_offset_overflow() {
+    fn read_challenge_rejects_offset_overflow() {
         let mut offset = usize::MAX;
-        let result = read_bytes(&[0], &mut offset, 1);
+        let result = read_challenge(&[0], &mut offset);
         assert!(matches!(
             result,
             Err(SigmaVerifyError::ProofTooShort { offset: pos })
