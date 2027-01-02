@@ -1,10 +1,11 @@
 use crate::autolykos::{
     read_sigma_solution, read_solution, write_sigma_solution, write_solution, AutolykosSolution,
 };
-use crate::difficulty::{read_nbits, write_nbits};
+use crate::difficulty::read_nbits;
 use crate::error::WriteError;
-use ergo_primitives::digest::{blake2b256, ADDigest, Digest32, ModifierId};
+use ergo_primitives::digest::{blake2b256, ADDigest, Blake2b256, Digest32, ModifierId};
 use ergo_primitives::reader::{ReadError, VlqReader};
+use ergo_primitives::vlq::encode_vlq_to_slice;
 use ergo_primitives::writer::VlqWriter;
 
 /// First Ergo block header version (genesis through `INTERPRETER_60_VERSION - 1`).
@@ -130,21 +131,34 @@ pub fn write_sigma_header(w: &mut VlqWriter, h: &Header) -> Result<(), WriteErro
 /// `HeaderSerializer.serializeWithoutPow` — used to compute the message
 /// the miner hashes (`msgByHeader = Blake2b256(bytesWithoutPow(header))`).
 pub fn write_header_without_pow(w: &mut VlqWriter, h: &Header) -> Result<(), WriteError> {
+    emit_header_without_pow(h, |bytes| w.put_bytes(bytes))
+}
+
+/// Hash the same encoding as [`serialize_header_without_pow`] directly
+/// into the PoW message digest, without materializing the header bytes.
+pub fn hash_header_without_pow(h: &Header) -> Result<Digest32, WriteError> {
+    let mut hash = Blake2b256::default();
+    emit_header_without_pow(h, |bytes| hash.update(bytes))?;
+    Ok(hash.finalize())
+}
+
+fn emit_header_without_pow(h: &Header, mut put: impl FnMut(&[u8])) -> Result<(), WriteError> {
     check_header_bounds(h)?;
-    w.put_u8(h.version);
-    w.put_bytes(h.parent_id.as_bytes());
-    w.put_bytes(h.ad_proofs_root.as_bytes());
-    w.put_bytes(h.transactions_root.as_bytes());
-    w.put_bytes(h.state_root.as_bytes());
-    w.put_u64(h.timestamp);
-    w.put_bytes(h.extension_root.as_bytes());
-    write_nbits(w, h.n_bits);
-    w.put_u32(h.height);
-    w.put_bytes(&h.votes);
+    let mut vlq = [0; 10];
+    put(&[h.version]);
+    put(h.parent_id.as_bytes());
+    put(h.ad_proofs_root.as_bytes());
+    put(h.transactions_root.as_bytes());
+    put(h.state_root.as_bytes());
+    put(encode_vlq_to_slice(h.timestamp, &mut vlq));
+    put(h.extension_root.as_bytes());
+    put(&h.n_bits.to_be_bytes());
+    put(encode_vlq_to_slice(u64::from(h.height), &mut vlq));
+    put(&h.votes);
 
     if version_gt(h.version, INITIAL_VERSION) {
-        w.put_u8(h.unparsed_bytes.len() as u8);
-        w.put_bytes(&h.unparsed_bytes);
+        put(&[h.unparsed_bytes.len() as u8]);
+        put(&h.unparsed_bytes);
     }
     Ok(())
 }
@@ -402,7 +416,7 @@ mod tests {
         w.put_bytes(&[0x04; 33]); // state_root
         w.put_u64(1_000_000); // timestamp
         w.put_bytes(&[0x05; 32]); // extension_root
-        write_nbits(&mut w, 0x1a01_7660); // n_bits
+        crate::difficulty::write_nbits(&mut w, 0x1a01_7660); // n_bits
         w.put_u32(200_000); // height
         w.put_bytes(&[0x00; 3]); // votes
                                  // new-fields size=2; no payload for versions 2-4
@@ -510,9 +524,24 @@ mod tests {
         let h = synthetic_header_with(3, vec![0x42]);
         assert!(serialize_header(&h).is_err());
         assert!(serialize_header_without_pow(&h).is_err());
+        assert!(hash_header_without_pow(&h).is_err());
 
         let h_ok = synthetic_header_with(3, vec![]);
         assert!(serialize_header(&h_ok).is_ok());
         assert!(serialize_header_without_pow(&h_ok).is_ok());
+    }
+
+    #[test]
+    fn pow_digest_matches_header_bytes_across_version_and_vlq_boundaries() {
+        for version in [1, 2, 4, 5, 127, 128, 255] {
+            let extra = if (5..=127).contains(&version) { 255 } else { 0 };
+            let mut h = synthetic_header_with(version, vec![0x3c; extra]);
+            for (height, timestamp) in [(0, 127), (128, 16_384), (u32::MAX, u64::MAX)] {
+                h.height = height;
+                h.timestamp = timestamp;
+                let bytes = serialize_header_without_pow(&h).unwrap();
+                assert_eq!(hash_header_without_pow(&h).unwrap(), blake2b256(&bytes));
+            }
+        }
     }
 }

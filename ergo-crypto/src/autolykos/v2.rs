@@ -91,11 +91,21 @@ pub fn check_pow_v2(
     version: u8,
     target: &BigUint,
 ) -> bool {
-    let n = calc_n(version, height);
-    let hit = hit_bytes(AUTOLYKOS_K, msg, nonce, &height.to_be_bytes(), n);
     // Compare unsigned values of equal width in big-endian order. The
     // public API also accepts targets wider than any possible digest.
-    target.bits() > 256 || hit < biguint_to_32bytes(target)
+    target.bits() > 256
+        || check_pow_v2_bytes(msg, nonce, height, version, biguint_to_32bytes(target))
+}
+
+pub(crate) fn check_pow_v2_bytes(
+    msg: &[u8; 32],
+    nonce: &[u8; 8],
+    height: u32,
+    version: u8,
+    target: [u8; 32],
+) -> bool {
+    let n = calc_n(version, height);
+    hit_bytes(AUTOLYKOS_K, msg, nonce, &height.to_be_bytes(), n) < target
 }
 
 #[cfg(test)]

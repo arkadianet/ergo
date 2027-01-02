@@ -1,9 +1,8 @@
 use ergo_ser::autolykos::AutolykosSolution;
-use ergo_ser::header::{serialize_header_without_pow, Header};
+use ergo_ser::header::{hash_header_without_pow, Header};
 use num_bigint::BigUint;
 use thiserror::Error;
 
-use crate::autolykos::common::blake2b256;
 use crate::autolykos::v1;
 use crate::autolykos::v2;
 use crate::difficulty::{get_target_checked, verify_nbits, DifficultyParams};
@@ -43,23 +42,35 @@ pub enum PowError {
 /// rejecting more here would be the chain-split direction.
 pub fn verify_pow_solution(header: &Header) -> Result<(), PowError> {
     let target = get_target_checked(header.n_bits)?;
-    if target == BigUint::ZERO {
+    if target == k256::U256::ZERO {
         return Err(PowError::InvalidSolution("zero target from nBits".into()));
     }
 
     // msg = Blake2b256(header_bytes_without_pow)
-    let header_bytes =
-        serialize_header_without_pow(header).map_err(|e| PowError::HeaderEncode(e.to_string()))?;
-    let msg = blake2b256(&header_bytes);
+    let msg = hash_header_without_pow(header).map_err(|e| PowError::HeaderEncode(e.to_string()))?;
 
     match &header.solution {
         AutolykosSolution::V1 { pk, w, nonce, d } => {
-            if !v1::check_pow_v1(&msg, nonce, pk.as_bytes(), w.as_bytes(), d, &target) {
+            let target = BigUint::from_bytes_le(&target.to_le_bytes());
+            if !v1::check_pow_v1(
+                msg.as_bytes(),
+                nonce,
+                pk.as_bytes(),
+                w.as_bytes(),
+                d,
+                &target,
+            ) {
                 return Err(PowError::InvalidSolution("v1 PoW equation failed".into()));
             }
         }
         AutolykosSolution::V2 { pk: _, nonce } => {
-            if !v2::check_pow_v2(&msg, nonce, header.height, header.version, &target) {
+            if !v2::check_pow_v2_bytes(
+                msg.as_bytes(),
+                nonce,
+                header.height,
+                header.version,
+                target.to_be_bytes().into(),
+            ) {
                 return Err(PowError::InvalidSolution("v2 PoW hit >= target".into()));
             }
         }
