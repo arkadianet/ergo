@@ -174,20 +174,24 @@ impl Sender {
 
     /// Bounded control traffic is best effort. It shares both limits with
     /// data but cannot force a disconnect when no room remains.
-    pub fn try_send_extension(&self, msg: ExtensionMessage) -> Result<(), SendError> {
+    /// Return the charged payload length after successful queue admission.
+    pub fn try_send_extension(&self, msg: ExtensionMessage) -> Result<usize, SendError> {
         if matches!(
             msg,
             ExtensionMessage::Headers { .. } | ExtensionMessage::CompressedHeaders { .. }
         ) {
             return Err(SendError);
         }
+        let payload = msg.encode().map_err(|_| SendError)?;
+        let size = payload.len();
         self.enqueue(
             MessageFrame {
                 code: CODE_P2P_EXTENSION,
-                payload: msg.encode().map_err(|_| SendError)?,
+                payload,
             },
             None,
-        )
+        )?;
+        Ok(size)
     }
 
     pub fn try_send(&self, frame: MessageFrame) -> Result<(), SendError> {

@@ -14,9 +14,34 @@ const REFRESH: Duration = Duration::from_secs(120);
 const EXPIRE: Duration = Duration::from_secs(180);
 
 #[derive(Default)]
+pub(super) struct WorkWindow {
+    start: Option<Instant>,
+    used: u32,
+}
+
+impl WorkWindow {
+    pub(super) fn reserve(&mut self, now: Instant, units: u32, cap: u32) -> bool {
+        if self
+            .start
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1))
+        {
+            self.start = Some(now);
+            self.used = 0;
+        }
+        if units > cap - self.used {
+            return false;
+        }
+        self.used += units;
+        true
+    }
+}
+
+#[derive(Default)]
 pub(super) struct PeerExtensions {
     pub agreed: Extensions,
     pub last_request: u32,
+    pub last_proof: u32,
+    pub proof_work: WorkWindow,
     pub headers: super::header_ranges::HeaderRanges,
     last_received: Option<Instant>,
     remote: Option<HistoryRanges>,

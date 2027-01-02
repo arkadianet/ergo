@@ -2264,6 +2264,7 @@ mod tests {
             section_declines: true,
             history_ranges: true,
             header_ranges: true,
+            proofs: true,
         };
         let ranges = Extensions {
             history_ranges: true,
@@ -2277,6 +2278,10 @@ mod tests {
             header_ranges: true,
             ..Default::default()
         };
+        let proofs = Extensions {
+            proofs: true,
+            ..Default::default()
+        };
         for (agreement, len, prefix, negotiated) in [
             (Extensions::default(), 78u32, &[][..], false),
             (ranges, 79, &[], true),
@@ -2288,6 +2293,18 @@ mod tests {
             (headers, 11, &[4, 1, 2], true),
             (headers, 41, &[4, 1, 3], true),
             (all, 400_410, &[4, 1, 1], true),
+            (proofs, 131_080, &[], true),
+            (proofs, 71, &[7, 1, 0], true),
+            (proofs, 73, &[7, 1, 2], true),
+            (proofs, 328, &[7, 1, 2], true),
+            (proofs, 7, &[7, 1, 1], true),
+            (proofs, 8, &[7, 1, 3], true),
+            (proofs, 4_241, &[7, 1, 3], true),
+            (proofs, 8, &[7, 1, 4], true),
+            (proofs, 72, &[7, 1, 5], true),
+            (all, 131_080, &[7, 1, 1], true),
+            (headers, 72, &[7, 1], false),
+            (all, 72, &[7, 2], false),
             (headers, 78, &[1, 1], false),
             (declines, 41, &[4, 1], false),
             (all, 2_048_576, &[], true),

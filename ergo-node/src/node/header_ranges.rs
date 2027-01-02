@@ -18,28 +18,7 @@ const PEER_WORK: u32 = 6_000;
 const GLOBAL_WORK: u32 = 12_000;
 const FALLBACK_INTERVAL: Duration = Duration::from_secs(30);
 
-#[derive(Default)]
-pub(super) struct WorkWindow {
-    start: Option<Instant>,
-    used: u32,
-}
-
-impl WorkWindow {
-    fn reserve(&mut self, now: Instant, units: u32, cap: u32) -> bool {
-        if self
-            .start
-            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1))
-        {
-            self.start = Some(now);
-            self.used = 0;
-        }
-        if units > cap - self.used {
-            return false;
-        }
-        self.used += units;
-        true
-    }
-}
+use super::extensions::WorkWindow;
 
 #[derive(Clone, Copy)]
 struct Pending {

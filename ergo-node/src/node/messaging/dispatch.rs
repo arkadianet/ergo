@@ -579,6 +579,10 @@ fn handle_extension(
                 .on_section_decline(peer, tag, &reasons, now, &candidates)
                 .unwrap_or_else(|_| invalid())
         }
+        ExtensionMessage::Proof(request) if ext.agreed.proofs && request.is_request() => {
+            crate::node::proofs::serve(state, peer, request, now);
+            Vec::new()
+        }
         ExtensionMessage::History(ranges) if ext.agreed.history_ranges => {
             crate::node::extensions::receive_history(state, peer, ranges, now);
             Vec::new()

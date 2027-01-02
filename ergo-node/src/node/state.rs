@@ -40,7 +40,8 @@ pub(crate) struct PeerRuntime {
 
 pub(crate) struct PeerRegistry {
     pub(super) peers: HashMap<PeerId, PeerRuntime>,
-    pub(super) header_work: super::header_ranges::WorkWindow,
+    pub(super) header_work: super::extensions::WorkWindow,
+    pub(super) proof_work: super::extensions::WorkWindow,
 }
 
 impl PeerRegistry {
@@ -48,6 +49,7 @@ impl PeerRegistry {
         Self {
             peers: HashMap::new(),
             header_work: Default::default(),
+            proof_work: Default::default(),
         }
     }
 

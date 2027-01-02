@@ -68,6 +68,8 @@ node_name = "my-ergo-node"
 # history_ranges = false
 # Exchange contiguous header pages with optional Zstd. Restart to apply.
 # header_ranges = false
+# Serve bounded UTXO and transaction proofs on negotiated connections.
+# proofs = false
 
 # Current defaults: target 96 outbound peers, 256 inbound budget
 # (independent `max_inbound` key), 384 total-connection ceiling.

@@ -30,6 +30,8 @@ pub mod executor;
 pub mod header_proc;
 pub mod perf;
 pub mod popow_bootstrap;
+pub mod proof_client;
 pub mod snapshot_bootstrap;
+pub mod tx_proof;
 
 pub use apply_phase::ApplyPhaseMetrics;
