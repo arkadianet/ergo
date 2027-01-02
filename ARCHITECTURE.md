@@ -367,6 +367,8 @@ and storage-rent self-claim needs that index. The pruning floor is
 `keep_versions + SAFETY_MARGIN` (250 by default). Digest modes disable the
 mempool. `ergo-state` pins the backend in the data directory. Changing
 profiles neither converts a backend nor restores skipped or pruned blocks.
+The [Fast-to-Archive proposal](docs/design-fast-to-archive.md) describes
+how a future Mode 2 node could verify missing history and become Mode 1.
 
 ## Trait boundaries
 

@@ -86,6 +86,7 @@ For mining from a snapshot, select `fast-sync` and enable mining. The
 normal readiness and fresh-block gates for mining still apply. A profile
 change alone cannot fill missing history. To get a full archive today,
 sync from genesis in a fresh directory or restore a verified archive backup.
+Automatic historical backfill is a [design proposal](design-fast-to-archive.md).
 
 ### Tier 2 — advanced and specialized modes
 
