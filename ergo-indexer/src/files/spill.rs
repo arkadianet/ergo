@@ -50,12 +50,12 @@ impl Spill {
         prefix: &impl Live,
         snapshot: &impl Snapshot,
         genesis: &[Id],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(old) = slot else {
-            return Ok(());
+            return Ok(false);
         };
         match old.db.try_begin_write() {
-            Ok(tx) => return tx.abort().map_err(Error::other),
+            Ok(tx) => return tx.abort().map(|()| false).map_err(Error::other),
             Err(redb::TransactionError::Storage(redb::StorageError::PreviousIo)) => {}
             Err(e) => return Err(Error::other(e)),
         }
@@ -71,7 +71,7 @@ impl Spill {
             }
         }
         *slot = replay.spill;
-        Ok(())
+        Ok(true)
     }
 
     pub fn tip(&self) -> Tip {

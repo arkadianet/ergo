@@ -126,6 +126,7 @@ pub(super) struct SyncSetup {
     pub coordinator: SyncCoordinator,
     pub executor: SyncExecutor,
     pub indexer_handle: Option<Arc<dyn IndexerQuery>>,
+    pub indexer_tip_budget: Option<(ergo_indexer::files::Feed, usize)>,
     pub indexer_task_handle: Option<IndexerWorker>,
     pub indexer_event_observer:
         Option<Arc<crate::realtime_indexer_bridge::RealtimeIndexerObserver>>,
@@ -167,7 +168,6 @@ pub(super) fn setup(
     config: &NodeConfig,
     store: &mut ergo_state::StateBackendKind,
     boot_sentinel: u32,
-    at_tip: bool,
 ) -> Result<SyncSetup, NodeError> {
     // Mode 6 (headers-only) — when `verify_transactions = false`, the
     // sync coordinator never requests block sections and never tracks
@@ -370,11 +370,18 @@ pub(super) fn setup(
     // spawned. `indexer_task_handle` is `Some` only when a task is live.
     let indexer_cancel = Arc::new(AtomicBool::new(false));
     let mut indexer_event_observer = None;
+    let mut indexer_tip_budget = None;
     let legacy = config.data_dir.join(&config.indexer_config.db_filename);
     let index_dir = ergo_indexer::files::directory(&legacy);
     let (indexer_handle, indexer_task_handle) = if config.indexer_config.enabled {
         use ergo_indexer::files::{Anchor, Feed, Service, Wire};
         let feed = Feed::new(32 << 20);
+        // A recent applied block can still leave headers or index replay
+        // outstanding. The sync tick and follower each check for catch-up.
+        let budget = super::file_index_budget(config.redb_cache_budgets.indexer);
+        if budget.syncing > budget.at_tip {
+            indexer_tip_budget = Some((feed.clone(), budget.at_tip));
+        }
         let offered = feed.clone();
         executor.set_index_feed(move |b| {
             offered.offer(
@@ -403,9 +410,7 @@ pub(super) fn setup(
                 .map(|(id, _)| id)
                 .collect(),
             keep: config.keep_versions,
-            // Honor the operator's existing setting for the retained
-            // layer budget, including a smaller at-tip allowance.
-            memory: config.redb_cache_budgets.indexer.bytes(at_tip),
+            memory: budget.syncing,
             idle: Duration::from_millis(config.indexer_config.poll_idle_ms),
             feed,
             observer: indexer_event_observer
@@ -649,6 +654,7 @@ pub(super) fn setup(
         coordinator,
         executor,
         indexer_handle,
+        indexer_tip_budget,
         indexer_task_handle,
         indexer_event_observer,
         indexer_cancel,
@@ -708,6 +714,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn file_index_boot_defers_the_tip_budget_unless_fixed() {
+        use ergo_state::CacheBudget;
+
+        for (budget, expected) in [
+            (CacheBudget::INDEXER, Some(32 << 20)),
+            (CacheBudget::fixed(CacheBudget::INDEXER.syncing), None),
+        ] {
+            let (dir, store, _) = store_with_genesis_header();
+            let mut config = NodeConfig::load(crate::config::Cli::parse_from([
+                "ergo-node",
+                "--data-dir",
+                dir.path().to_str().unwrap(),
+            ]))
+            .unwrap();
+            config.indexer_config.enabled = true;
+            config.redb_cache_budgets.indexer = budget;
+            let mut store = StateBackendKind::Utxo(store);
+            let sync = setup(&config, &mut store, 0).unwrap();
+            let worker = sync.indexer_task_handle.unwrap();
+            tokio::task::spawn_blocking(move || worker.join())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(sync.indexer_tip_budget.map(|(_, bytes)| bytes), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn failed_late_setup_drops_unstarted_shadow_store_readers() {
         let (dir, store, _) = store_with_genesis_header();
         let cli = crate::config::Cli::parse_from([
@@ -721,7 +755,7 @@ mod tests {
         // The reference future remains unpolled; no service is contacted.
         config.shadow_config.reference_url = "http://127.0.0.1:1".into();
         let mut store = StateBackendKind::Utxo(store);
-        let sync = match setup(&config, &mut store, 0, false) {
+        let sync = match setup(&config, &mut store, 0) {
             Ok(sync) => sync,
             Err(error) => panic!("{error}"),
         };
@@ -746,7 +780,7 @@ mod tests {
         config.nipopow_bootstrap = true;
         config.indexer_config.enabled = false;
         let mut store = StateBackendKind::Utxo(store);
-        let sync = setup(&config, &mut store, 0, false).map_err(|e| e.to_string());
+        let sync = setup(&config, &mut store, 0).map_err(|e| e.to_string());
         assert!(sync.expect("boot must continue").popow_bootstrap.is_none());
     }
 
@@ -769,7 +803,7 @@ mod tests {
             config.utxo_bootstrap = utxo_bootstrap;
             config.blocks_to_keep = blocks_to_keep;
             let mut store = StateBackendKind::Utxo(store);
-            let sync = setup(&config, &mut store, 0, false).map_err(|e| e.to_string());
+            let sync = setup(&config, &mut store, 0).map_err(|e| e.to_string());
             assert_eq!(
                 sync.expect("boot must continue").popow_bootstrap.is_some(),
                 uses_proof,
@@ -874,7 +908,7 @@ mod tests {
                     .unwrap(),
                 )
             };
-            let setup = setup(&config, &mut store, 0, false).unwrap();
+            let setup = setup(&config, &mut store, 0).unwrap();
             assert_eq!(setup.coordinator.requires_proofs(), state_type == "digest");
             if let Some(utxo) = store.as_utxo() {
                 assert_eq!(

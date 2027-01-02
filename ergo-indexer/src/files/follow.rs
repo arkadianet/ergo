@@ -11,7 +11,7 @@ use std::{
         Arc, RwLock,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Default)]
@@ -95,6 +95,7 @@ pub struct Follower {
     merge: Option<JoinHandle<Result<Option<Merged>>>>,
     check_space: Arc<dyn Fn(u64) -> Result<()> + Send + Sync>,
     merge_paused: bool,
+    failed_trim: Option<(Anchor, Instant)>,
     stop: Arc<AtomicBool>,
     retry: bool,
     ready: bool,
@@ -123,6 +124,7 @@ impl Follower {
             merge: None,
             check_space: Arc::new(|_| Ok(())),
             merge_paused: false,
+            failed_trim: None,
             stop: Arc::default(),
             retry: false,
             ready: false,
@@ -330,9 +332,14 @@ impl Follower {
         self.start_merge()?;
         let height = self.tip().height;
         report.caught_up = height == target;
+        // The node may have signalled while we were still replaying blocks.
+        // Replace even an idle publication so it releases the old layers.
+        let trimmed =
+            report.caught_up && height != 0 && height == highest && self.trim_window(snapshot)?;
         let was_ready = self.ready;
         self.ready = report.caught_up || (was_ready && target.saturating_sub(height) <= 2);
         if self.ready != was_ready
+            || trimmed
             || report.applied != 0
             || report.rolled_back != 0
             || report.sealed != 0
@@ -348,6 +355,34 @@ impl Follower {
             self.index.collect()?;
         }
         Ok(report)
+    }
+
+    fn trim_window(&mut self, snapshot: &impl Snapshot) -> Result<bool> {
+        let limit = self.feed.memory_limit();
+        // A large private spill is optional. Avoid repeating a failed
+        // write on every idle poll while the same tip is still current.
+        if self.memory() > limit
+            && (self.failed_trim.is_some_and(|(tip, at)| {
+                tip == snapshot.tip() && at.elapsed() < Duration::from_secs(60)
+            }) || (self.check_space)(self.memory() as u64).is_err())
+        {
+            return Ok(false);
+        }
+        match self.index.lower_memory_limit(limit) {
+            Ok(changed) => {
+                self.failed_trim = None;
+                Ok(changed)
+            }
+            Err(error) => {
+                let tip = snapshot.tip();
+                self.failed_trim = Some((tip, Instant::now()));
+                super::service::report_io("index_files_trim", Some(tip.height), &error);
+                tracing::warn!(%error, height = tip.height, "index window trim deferred");
+                // Keep the intact view unless redb latched an I/O error.
+                // In that case republish the recovered private prefix.
+                self.index.recover_spills(snapshot, &self.genesis, None)
+            }
+        }
     }
 
     fn start_merge(&mut self) -> Result<()> {

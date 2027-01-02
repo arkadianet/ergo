@@ -224,6 +224,8 @@ pub(crate) struct NodeState {
     /// (Arc-wrapped), so this duplicate doesn't extend the redb file-lock
     /// lifetime past `shutdown_cleanly()`.
     pub(super) indexer_handle: Option<std::sync::Arc<dyn IndexerQuery>>,
+    /// Consumed once the applied chain catches up. Absent for fixed budgets.
+    pub(super) indexer_tip_budget: Option<(ergo_indexer::files::Feed, usize)>,
     /// Header anchor map (Step B — observation only). Populated by a
     /// background task that polls REST URLs from connected peers and
     /// queries `/blocks/at/{h}`. Heartbeat reads `take_counters()`

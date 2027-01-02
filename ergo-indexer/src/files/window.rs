@@ -130,13 +130,45 @@ impl Window {
         if retained > self.limit - incoming {
             return Ok(false);
         }
+        self.spill_prefix(n, retained)?;
+        Ok(true)
+    }
+
+    fn spill_prefix(&mut self, n: usize, retained: usize) -> Result<()> {
         let batch = self.layers.iter().take(n).map(Arc::as_ref);
         let spill = Spill::append(self.spill.as_deref(), self.dir.as_deref(), self.base, batch)?;
         self.spill = Some(spill);
         self.layers.drain(..n);
         self.bytes = retained;
         self.rebuild_newest();
-        Ok(true)
+        Ok(())
+    }
+
+    /// Keep the newest part of the unfinished group that fits. A failed
+    /// private write must leave both the old limit and the layers intact.
+    /// Return whether the published view needs replacing.
+    pub(super) fn lower_memory_limit(&mut self, limit: usize) -> Result<bool> {
+        if limit >= self.limit {
+            return Ok(false);
+        }
+        let spill = self.bytes > limit;
+        if spill {
+            let tail = (self.tip().anchor.height % GROUP) as usize;
+            let mut n = self.layers.len();
+            let mut retained = 0;
+            for layer in self.layers.iter().rev().take(tail) {
+                let charge = layer.memory();
+                if charge > limit - retained {
+                    break;
+                }
+                n -= 1;
+                retained += charge;
+            }
+            self.spill_prefix(n, retained)?;
+        }
+        self.layers.shrink_to_fit();
+        self.limit = limit;
+        Ok(spill)
     }
 
     /// Even a single block larger than the layer budget can advance.

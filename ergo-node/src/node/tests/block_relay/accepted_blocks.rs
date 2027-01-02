@@ -1,6 +1,30 @@
 // ----- happy path -----
 
 #[test]
+fn indexer_budget_drops_only_after_applying_a_recent_tip() {
+    for (timestamp, recent) in [
+        (wall_clock_ms(), true),
+        (wall_clock_ms() - 2 * 86_400_000, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = make_state(&dir.path().join("state.redb"));
+        state.indexer_tip_budget = Some((ergo_indexer::files::Feed::new(0), 32 << 20));
+        state
+            .coordinator
+            .sync_state_mut()
+            .mark_headers_chain_synced();
+        handle_sync_tick_at(&mut state, Instant::now());
+        assert!(state.indexer_tip_budget.is_some());
+
+        let (id, _) = prepare_block(&mut state, timestamp);
+        let actions = apply(&mut state, id);
+        flush_actions(&mut state, actions);
+        handle_sync_tick_at(&mut state, Instant::now());
+        assert_eq!(state.indexer_tip_budget.is_none(), recent);
+    }
+}
+
+#[test]
 fn locally_mined_block_same_parent_templates_without_recovery_accepts_newest() {
     let dir = tempfile::tempdir().unwrap();
     let (mut state, handle) = devnet_node(dir.path());

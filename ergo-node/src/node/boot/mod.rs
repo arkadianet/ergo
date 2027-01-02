@@ -344,7 +344,7 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
         at_tip,
         state_redb_cache_bytes,
         index_layer_bytes = if config.indexer_config.enabled {
-            config.redb_cache_budgets.indexer.bytes(at_tip)
+            file_index_budget(config.redb_cache_budgets.indexer).syncing
         } else {
             0
         },
@@ -403,7 +403,6 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
             db_path,
             ergo_state::StateBackendKind::Digest(store),
             boot_sentinel,
-            at_tip,
             data_directory_lock,
         )
         .await;
@@ -735,7 +734,6 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
         db_path,
         ergo_state::StateBackendKind::Utxo(store),
         boot_sentinel,
-        at_tip,
         data_directory_lock,
     )
     .await
@@ -786,13 +784,11 @@ fn repair_hint(db: &redb::Database, dir: &std::path::Path) {
 ///
 /// `boot_sentinel` is the Mode-3 prune sentinel the UTXO arm reads at
 /// open; the digest backend never prunes, so it passes the inert floor.
-/// `at_tip`: the last applied block is recent, see [`starts_at_tip`].
 async fn run_inner_with_backend(
     config: NodeConfig,
     db_path: std::path::PathBuf,
     mut store: ergo_state::StateBackendKind,
     boot_sentinel: u32,
-    at_tip: bool,
     data_directory_lock: std::sync::Arc<crate::data_upgrade::DataDirectoryLock>,
 ) -> Result<RunHandle, NodeError> {
     recheck_earlier_rejections(&mut store);
@@ -810,7 +806,7 @@ async fn run_inner_with_backend(
     // shadow validation, hydrate/recover, NiPoPoW resume classification.
     let block_upgrade =
         super::block_upgrade::Worker::start(&store, &db_path, &data_directory_lock)?;
-    let sync = sync_setup::setup(&config, &mut store, boot_sentinel, at_tip)?;
+    let sync = sync_setup::setup(&config, &mut store, boot_sentinel)?;
     let coordinator = sync.coordinator;
     let executor = sync.executor;
 
@@ -1178,6 +1174,7 @@ async fn run_inner_with_backend(
         last_recovery_dial_at: None,
         recovery_dial_rotation: 0,
         indexer_handle: sync.indexer_handle.clone(),
+        indexer_tip_budget: sync.indexer_tip_budget,
         anchor_map: anchor_map::AnchorMap::new(),
         rest_peer_urls: std::sync::Arc::new(std::sync::RwLock::new(RestPeers::new())),
         rest_url_reject_warned: Default::default(),
@@ -1343,10 +1340,25 @@ async fn run_inner_with_backend(
 /// syncing for [`sync_cache_hint_due`].
 const SYNC_CACHE_HINT_GAP: u32 = 10_000;
 
+/// At the tip the file index can spill older layers to its private window.
+/// Keep the full sync allowance to batch seals and avoid extra merges.
+/// Explicit [store] overrides are fixed, even at a legacy default value.
+fn file_index_budget(configured: ergo_state::CacheBudget) -> ergo_state::CacheBudget {
+    use ergo_state::CacheBudget;
+    if configured == CacheBudget::INDEXER {
+        CacheBudget {
+            syncing: configured.syncing,
+            at_tip: 32 << 20,
+        }
+    } else {
+        configured
+    }
+}
+
 /// A node starts at the tip if its last block is at most a day old.
 const AT_TIP_MS: u64 = 24 * 3600 * 1000;
 
-fn starts_at_tip(last_block_unix_ms: Option<u64>, now_unix_ms: u64) -> bool {
+pub(super) fn starts_at_tip(last_block_unix_ms: Option<u64>, now_unix_ms: u64) -> bool {
     last_block_unix_ms.is_some_and(|time| now_unix_ms.saturating_sub(time) <= AT_TIP_MS)
 }
 
@@ -1383,6 +1395,18 @@ mod tests {
 
     const AVL: usize = StateStore::DEFAULT_CACHE_BYTES;
     const REDB: usize = DEFAULT_STATE_REDB_CACHE_BYTES;
+
+    #[test]
+    fn file_index_budget_preserves_operator_overrides() {
+        use ergo_state::CacheBudget;
+        let budget = super::file_index_budget(CacheBudget::INDEXER);
+        assert_eq!(budget.bytes(false), CacheBudget::INDEXER.syncing);
+        assert_eq!(budget.bytes(true), 32 << 20);
+        for bytes in [0, 32 << 20, 64 << 20, 256 << 20] {
+            let fixed = CacheBudget::fixed(bytes);
+            assert_eq!(super::file_index_budget(fixed), fixed);
+        }
+    }
 
     // ----- happy path -----
 

@@ -184,6 +184,7 @@ fn make_state_with_backend(
         last_recovery_dial_at: None,
         recovery_dial_rotation: 0,
         indexer_handle: None,
+        indexer_tip_budget: None,
         anchor_map: anchor_map::AnchorMap::new(),
         rest_peer_urls: std::sync::Arc::new(std::sync::RwLock::new(RestPeers::new())),
         rest_url_reject_warned: Default::default(),

@@ -382,10 +382,40 @@ pub(super) fn handle_sync_tick_at(state: &mut NodeState, now: Instant) {
         );
         flush_actions(state, missing_actions);
 
+        let tip = state.store.chain_state_meta();
+        let hol_h = tip.best_full_block_height;
+        state
+            .executor
+            .release_header_memory(hol_h, tip.best_header_height);
+
+        // The headers latch can also open on a stale chain. Require a recent
+        // applied block on the selected branch, independently of durability
+        // mode. The index worker waits for its own catch-up before trimming.
+        if state.indexer_tip_budget.is_some()
+            && hol_h > 0
+            && hol_h == tip.best_header_height
+            && tip.best_full_block_id == tip.best_header_id
+        {
+            let timestamp = state
+                .store
+                .get_header_meta(&tip.best_full_block_id)
+                .ok()
+                .flatten()
+                .map(|m| m.timestamp);
+            if super::boot::starts_at_tip(timestamp, crate::snapshot::unix_now_ms()) {
+                if let Some((feed, bytes)) = state.indexer_tip_budget.take() {
+                    info!(
+                        index_layer_bytes = bytes,
+                        "chain caught up, reducing file index memory"
+                    );
+                    feed.lower_memory_limit(bytes);
+                }
+            }
+        }
+
         // HOL hedge: early-reassign the next sequential block's sections
         // if they've been inflight > 8 s so a slow peer doesn't stall
         // the entire apply pipeline for the full 30 s timeout.
-        let hol_h = state.store.chain_state_meta().best_full_block_height;
         let hol_actions = state.executor.check_hol_hedges(
             hol_h,
             &mut state.coordinator,
