@@ -1943,6 +1943,111 @@ fn s1_bucketed_empty_pending_emits_no_actions() {
     );
 }
 
+/// The rest of the network is making progress while one peer repeatedly
+/// leaves a whole window of best-chain sections unanswered.
+fn quiet_section_rounds(rounds: u32) -> (SyncCoordinator, MockChain, Instant) {
+    let (mut coord, chain) = setup_n_pending_blocks(80);
+    let slow = peer(9030);
+    let mut now = Instant::now();
+    for _ in 0..rounds {
+        coord.request_missing_sections_bucketed(&chain, now, &[slow]);
+        assert!(coord.delivery.inflight_count(&slow) > 1);
+        coord.last_modifier_got_time = Some(now + Duration::from_secs(1));
+        now += ergo_p2p::delivery::DELIVERY_TIMEOUT + Duration::from_millis(1);
+        let actions = coord.check_timeouts(now, &[slow]);
+        assert!(actions.is_empty(), "soft timeouts must stay penalty free");
+        assert_eq!(coord.delivery.inflight_count(&slow), 0);
+    }
+    (coord, chain, now)
+}
+
+#[test]
+fn repeated_silent_windows_pause_fresh_buckets_without_penalizing() {
+    let slow = peer(9030);
+    let fast = peer(9031);
+    let (mut coord, chain, now) = quiet_section_rounds(1);
+    coord.request_missing_sections_bucketed(&chain, now, &[slow, fast]);
+    assert!(
+        coord.delivery.inflight_count(&slow) > 0,
+        "one window is one miss"
+    );
+
+    let (mut coord, chain, now) = quiet_section_rounds(2);
+    coord.request_missing_sections_bucketed(&chain, now, &[slow, fast]);
+    assert!(coord.delivery.inflight_count(&fast) > 0);
+    assert_eq!(coord.delivery.inflight_count(&slow), 0);
+    // A full window on the other peer is temporary. Repeated refill
+    // ticks must not immediately undo the pause.
+    coord.request_missing_sections_bucketed(&chain, now, &[slow, fast]);
+    assert_eq!(coord.delivery.inflight_count(&slow), 0);
+    let later = now + ergo_p2p::delivery::DELIVERY_TIMEOUT;
+    coord.request_missing_sections_bucketed(&chain, later, &[slow, fast]);
+    assert!(coord.delivery.inflight_count(&slow) > 0);
+}
+
+#[test]
+fn quiet_sections_still_use_the_only_source_and_accept_late_answers() {
+    let slow = peer(9030);
+    let (mut coord, chain, now) = quiet_section_rounds(2);
+    assert!(coord.delivery.sections_paused(&slow, now));
+    coord.request_missing_sections_bucketed(&chain, now, &[slow]);
+    assert!(coord.delivery.inflight_count(&slow) > 0);
+    coord.on_peer_disconnected(&slow, now, &[]);
+    assert!(!coord.delivery.sections_paused(&slow, now));
+
+    let (mut coord, chain, now) = quiet_section_rounds(2);
+    let (t, id) = coord.assembly.expected_section_ids(&mk32(1)).unwrap()[0];
+    let actions = coord.on_modifier_received(slow, t, id, vec![1], now);
+    assert!(actions.iter().any(
+        |a| matches!(a, Action::NoteDeliveryOutcome { peer, succeeded: true } if *peer == slow)
+    ));
+    assert!(!coord.delivery.sections_paused(&slow, now));
+    coord.request_missing_sections_bucketed(&chain, now, &[slow, peer(9031)]);
+    assert!(coord.delivery.inflight_count(&slow) > 0);
+}
+
+#[test]
+fn quiet_sections_never_pause_every_source() {
+    let (mut coord, chain) = setup_n_pending_blocks(100);
+    let peers = [peer(9030), peer(9031)];
+    let mut now = Instant::now();
+    for _ in 0..2 {
+        coord.request_missing_sections_bucketed(&chain, now, &peers);
+        assert!(peers.iter().all(|p| coord.delivery.inflight_count(p) > 0));
+        now += ergo_p2p::delivery::DELIVERY_TIMEOUT + Duration::from_millis(1);
+        coord.check_timeouts(now, &peers);
+    }
+    assert!(peers.iter().all(|p| coord.delivery.sections_paused(p, now)));
+    assert_eq!(coord.delivery.total_inflight(), 0);
+    coord.request_missing_sections_bucketed(&chain, now, &peers);
+    assert!(peers.iter().all(|p| coord.delivery.inflight_count(p) > 0));
+}
+
+#[test]
+fn header_tx_and_untracked_section_timeouts_do_not_pause_fresh_buckets() {
+    let (mut coord, chain, mut now) = quiet_section_rounds(1);
+    let slow = peer(9030);
+    for (i, kind) in [
+        ModifierTypeId::Header,
+        ModifierTypeId::Transaction,
+        ModifierTypeId::Extension,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = mk(0xa0 + i as u8);
+        assert_eq!(
+            coord.delivery.request(slow, kind.as_byte(), &[id], now),
+            [id]
+        );
+        now += ergo_p2p::delivery::DELIVERY_TIMEOUT + Duration::from_millis(1);
+        coord.check_timeouts(now, &[]);
+        assert!(!coord.delivery.sections_paused(&slow, now));
+    }
+    coord.request_missing_sections_bucketed(&chain, now, &[slow, peer(9031)]);
+    assert!(coord.delivery.inflight_count(&slow) > 0);
+}
+
 #[test]
 fn s1_bucketed_three_peers_exact_shape() {
     // 30 pending blocks → 30 tx + 30 ext = 60 section IDs.

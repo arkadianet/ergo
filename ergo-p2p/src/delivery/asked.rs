@@ -16,7 +16,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
-use super::{ModifierKey, MAX_IN_FLIGHT_PER_PEER};
+use super::{ModifierKey, DELIVERY_TIMEOUT, MAX_IN_FLIGHT_PER_PEER};
 use crate::peer::PeerId;
 use crate::types::ModifierTypeId;
 
@@ -74,6 +74,13 @@ struct Open {
     given_up: bool,
 }
 
+/// A whole batch can time out together or across several adjacent ticks.
+/// Count at most one miss per delivery interval, regardless of batch size.
+struct QuietTimeout {
+    at: Instant,
+    repeated: bool,
+}
+
 struct PeerAsked {
     open: HashMap<ModifierKey, Open>,
     /// Every open request by number, oldest first.
@@ -84,6 +91,7 @@ struct PeerAsked {
     last_shrunk: Option<Instant>,
     /// When section data last arrived from the peer.
     progress: Option<Instant>,
+    quiet_timeout: Option<QuietTimeout>,
     /// Number of the newest section request it has answered.
     answered: u64,
 }
@@ -97,12 +105,18 @@ impl Default for PeerAsked {
             window: START_WINDOW,
             last_shrunk: None,
             progress: None,
+            quiet_timeout: None,
             answered: 0,
         }
     }
 }
 
 impl PeerAsked {
+    fn made_progress(&mut self, now: Instant) {
+        self.progress = Some(now);
+        self.quiet_timeout = None;
+    }
+
     fn stop_waiting(&mut self, key: &ModifierKey) {
         if let Some(open) = self.open.get_mut(key).filter(|open| !open.given_up) {
             open.given_up = true;
@@ -242,7 +256,7 @@ impl Asked {
         if section_index(key.0).is_none() {
             return true;
         }
-        asked.progress = Some(now);
+        asked.made_progress(now);
         if is_large(key.0) {
             let waited = arrived.saturating_duration_since(asked_at);
             if waited <= FAST_ANSWER {
@@ -292,7 +306,7 @@ impl Asked {
     pub(super) fn note_progress(&mut self, peer: &PeerId, now: Instant) {
         if let Some(asked) = self.peers.get_mut(peer) {
             if asked.waiting != [0; 3] {
-                asked.progress = Some(now);
+                asked.made_progress(now);
             }
         }
     }
@@ -300,6 +314,42 @@ impl Asked {
     /// When section data last arrived from `peer`.
     pub(super) fn progress(&self, peer: &PeerId) -> Option<Instant> {
         self.peers.get(peer)?.progress
+    }
+
+    pub(super) fn note_section_timeout(&mut self, peer: &PeerId, now: Instant) {
+        let Some(asked) = self.peers.get_mut(peer) else {
+            return;
+        };
+        // A skipped id or the total wait limit can expire while its peer
+        // is still sending other sections or part of a large message.
+        if asked
+            .progress
+            .is_some_and(|at| now.saturating_duration_since(at) <= DELIVERY_TIMEOUT)
+        {
+            return;
+        }
+        let age = asked
+            .quiet_timeout
+            .as_ref()
+            .map(|miss| now.saturating_duration_since(miss.at));
+        if age.is_some_and(|age| age < DELIVERY_TIMEOUT) {
+            return;
+        }
+        // Allow time for the previous pause, another request and tick
+        // jitter. Two isolated misses far apart start separate histories.
+        asked.quiet_timeout = Some(QuietTimeout {
+            at: now,
+            repeated: age.is_some_and(|age| age <= DELIVERY_TIMEOUT * 4),
+        });
+    }
+
+    pub(super) fn sections_paused(&self, peer: &PeerId, now: Instant) -> bool {
+        self.peers
+            .get(peer)
+            .and_then(|asked| asked.quiet_timeout.as_ref())
+            .is_some_and(|miss| {
+                miss.repeated && now.saturating_duration_since(miss.at) < DELIVERY_TIMEOUT
+            })
     }
 
     /// Sections of `type_id` that `peer` may still be asked for. A peer that

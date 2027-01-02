@@ -312,6 +312,18 @@ impl DeliveryTracker {
         self.asked.note_progress(peer, now);
     }
 
+    /// A best-chain section timed out. This only informs scheduling and
+    /// leaves the connectivity gate, retry budget and late allowances alone.
+    pub fn note_section_timeout(&mut self, peer: &PeerId, now: Instant) {
+        self.asked.note_section_timeout(peer, now);
+    }
+
+    /// Prefer other peers for fresh batches for one delivery interval
+    /// after repeated quiet timeouts, or until section data arrives.
+    pub fn sections_paused(&self, peer: &PeerId, now: Instant) -> bool {
+        self.asked.sections_paused(peer, now)
+    }
+
     /// Learn the size of a section a peer sent.
     pub fn note_section_size(&mut self, modifier_type: u8, bytes: usize) {
         self.asked.note_size(modifier_type, bytes);
