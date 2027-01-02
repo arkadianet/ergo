@@ -42,6 +42,7 @@ pub(crate) struct PeerRegistry {
     pub(super) peers: HashMap<PeerId, PeerRuntime>,
     pub(super) header_work: super::extensions::WorkWindow,
     pub(super) proof_work: super::extensions::WorkWindow,
+    pub(super) addresses: super::addr_v2::Book,
 }
 
 impl PeerRegistry {
@@ -50,6 +51,7 @@ impl PeerRegistry {
             peers: HashMap::new(),
             header_work: Default::default(),
             proof_work: Default::default(),
+            addresses: Default::default(),
         }
     }
 

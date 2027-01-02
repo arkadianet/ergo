@@ -878,6 +878,8 @@ async fn run_inner_with_backend(
         history_ranges: config.history_ranges,
         header_ranges: config.header_ranges,
         proofs: config.proofs,
+        addr_v2: config.addr_v2,
+        keepalive: config.keepalive,
     }
     .offers();
     if !offers.is_empty() {
@@ -1230,6 +1232,14 @@ async fn run_inner_with_backend(
         reorg_history_projection: None,
         pool_overlays: None,
     };
+
+    if config.addr_v2 {
+        state
+            .registry
+            .addresses
+            .announced
+            .clone_from(&config.addr_v2_announce);
+    }
 
     // Spawn the optional anchor-map builder only when the operator enabled
     // the scheduler that consumes its observations.

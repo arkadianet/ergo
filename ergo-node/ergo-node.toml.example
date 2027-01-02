@@ -70,6 +70,14 @@ node_name = "my-ergo-node"
 # header_ranges = false
 # Serve bounded UTXO and transaction proofs on negotiated connections.
 # proofs = false
+# Exchange addresses for IPv4, IPv6, Tor v3, I2P and Reticulum.
+# addr_v2 = false
+# Optional public overlay endpoints to announce when addr_v2 is enabled.
+# Up to eight strings in the forms <v3>.onion:9030, <hash>.b32.i2p or
+# rns:<32 hex digits>. Peers can associate these with your TCP identity.
+# addr_v2_announce = []
+# Use nonce-matched Ping and Pong for RTT and dead socket detection.
+# keepalive = false
 
 # Current defaults: target 96 outbound peers, 256 inbound budget
 # (independent `max_inbound` key), 384 total-connection ceiling.

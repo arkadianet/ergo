@@ -495,6 +495,8 @@ pub(super) fn send_get_peers(state: &mut NodeState, peer: &PeerId, now: Instant)
     let sent = send_to_peer(state, peer, message::CODE_GET_PEERS, Vec::new());
     if sent {
         state.peer_manager.note_get_peers_sent(peer, now);
+        // An independent tag/allowance keeps standard discovery unchanged.
+        super::addr_v2::request(state, *peer, now);
     }
     sent
 }

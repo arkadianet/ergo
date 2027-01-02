@@ -2265,6 +2265,8 @@ mod tests {
             history_ranges: true,
             header_ranges: true,
             proofs: true,
+            addr_v2: true,
+            keepalive: true,
         };
         let ranges = Extensions {
             history_ranges: true,
@@ -2280,6 +2282,14 @@ mod tests {
         };
         let proofs = Extensions {
             proofs: true,
+            ..Default::default()
+        };
+        let discovery = Extensions {
+            addr_v2: true,
+            ..Default::default()
+        };
+        let keepalive = Extensions {
+            keepalive: true,
             ..Default::default()
         };
         for (agreement, len, prefix, negotiated) in [
@@ -2305,6 +2315,19 @@ mod tests {
             (all, 131_080, &[7, 1, 1], true),
             (headers, 72, &[7, 1], false),
             (all, 72, &[7, 2], false),
+            (discovery, 1_161, &[], true),
+            (discovery, 8, &[8, 1, 0], true),
+            (discovery, 7, &[8, 1, 1], true),
+            (discovery, 12, &[8, 1, 1], true),
+            (discovery, 17, &[8, 1, 1], true),
+            (all, 1_164, &[8, 1, 1], true),
+            (all, 8, &[8, 1, 2], true),
+            (keepalive, 12, &[], true),
+            (keepalive, 10, &[9, 1, 0], true),
+            (keepalive, 11, &[9, 1, 2], true),
+            (all, 12, &[9, 1, 1], true),
+            (discovery, 11, &[9, 1], false),
+            (keepalive, 7, &[8, 1], false),
             (headers, 78, &[1, 1], false),
             (declines, 41, &[4, 1], false),
             (all, 2_048_576, &[], true),

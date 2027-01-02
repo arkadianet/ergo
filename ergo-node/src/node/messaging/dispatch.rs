@@ -583,6 +583,22 @@ fn handle_extension(
             crate::node::proofs::serve(state, peer, request, now);
             Vec::new()
         }
+        ExtensionMessage::GetAddrV2 { tag } if ext.agreed.addr_v2 => {
+            crate::node::addr_v2::serve(state, peer, tag, now);
+            Vec::new()
+        }
+        ExtensionMessage::AddrV2 { tag, addresses } if ext.agreed.addr_v2 => {
+            crate::node::addr_v2::receive(state, peer, tag, addresses, now);
+            Vec::new()
+        }
+        ExtensionMessage::Ping { nonce } if ext.agreed.keepalive => {
+            crate::node::keepalive::ping(state, peer, nonce, now);
+            Vec::new()
+        }
+        ExtensionMessage::Pong { nonce } if ext.agreed.keepalive => {
+            crate::node::keepalive::pong(state, peer, nonce, now);
+            Vec::new()
+        }
         ExtensionMessage::History(ranges) if ext.agreed.history_ranges => {
             crate::node::extensions::receive_history(state, peer, ranges, now);
             Vec::new()
@@ -1256,7 +1272,7 @@ fn transactions_section_version_check(state: &NodeState, bytes: &[u8]) -> Sectio
     }
 }
 
-/// Handle a parsed `Peers` gossip response (message code 61): each
+/// Handle a parsed `Peers` gossip response (message code 2): each
 /// advertised spec is fed to the peer manager's known-address table,
 /// tallying outcomes for a single summary log (suppressed entirely when
 /// every entry was a duplicate of what we already know).

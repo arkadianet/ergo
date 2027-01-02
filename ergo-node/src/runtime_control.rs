@@ -113,6 +113,9 @@ impl RuntimeControl {
                 "history_ranges": config.history_ranges,
                 "header_ranges": config.header_ranges,
                 "proofs": config.proofs,
+                "addr_v2": config.addr_v2,
+                "addr_v2_announce_count": config.addr_v2_announce.len(),
+                "keepalive": config.keepalive,
             },
             "sync": {
                 "download_window": config.download_window,

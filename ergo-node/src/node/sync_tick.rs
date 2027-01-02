@@ -171,6 +171,7 @@ pub(super) fn handle_sync_tick_at(state: &mut NodeState, now: Instant) {
     maybe_emit_gauges(state, now);
     super::extensions::tick(state, now);
     super::header_ranges::expire(state, now);
+    super::keepalive::tick(state, now);
     match state.store.repair_block_files(now) {
         Ok(sections) if !sections.is_empty() => {
             let requests = state.executor.request_block_repair(

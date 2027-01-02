@@ -11,6 +11,8 @@ use crate::handshake::Handshake;
 use crate::message::MAX_INV_OBJECTS;
 use crate::types::ModifierTypeId;
 
+mod addr_v2;
+pub use addr_v2::{InvalidPeerAddress, PeerAddress, ADDR_V2, MAX_ADDR_V2, MAX_ADDR_V2_PAYLOAD};
 mod header_ranges;
 pub use header_ranges::{compress_header_page, HEADER_RANGES, MAX_HEADER_BYTES, MAX_HEADER_COUNT};
 mod proofs;
@@ -21,6 +23,8 @@ pub use proofs::{
 
 pub const SECTION_DECLINES: [u8; 2] = [2, 1];
 pub const HISTORY_RANGES: [u8; 2] = [3, 1];
+pub const KEEPALIVE: [u8; 2] = [9, 1];
+const KEEPALIVE_SIZE: usize = 2 + 1 + 8;
 const GET: u8 = 0;
 const DECLINE: u8 = 1;
 const TAGGED_PREFIX: usize = 2 + 1 + 4;
@@ -38,6 +42,8 @@ pub struct Extensions {
     pub history_ranges: bool,
     pub header_ranges: bool,
     pub proofs: bool,
+    pub addr_v2: bool,
+    pub keepalive: bool,
 }
 
 impl Extensions {
@@ -49,6 +55,8 @@ impl Extensions {
             HISTORY_RANGES,
             HEADER_RANGES,
             PROOFS,
+            ADDR_V2,
+            KEEPALIVE,
         ]
         .into_iter()
         .filter(|pair| self.supports(*pair))
@@ -62,6 +70,8 @@ impl Extensions {
             HISTORY_RANGES => self.history_ranges,
             HEADER_RANGES => self.header_ranges,
             PROOFS => self.proofs,
+            ADDR_V2 => self.addr_v2,
+            KEEPALIVE => self.keepalive,
             _ => false,
         }
     }
@@ -74,23 +84,25 @@ impl Extensions {
             history_ranges: agreed(HISTORY_RANGES),
             header_ranges: agreed(HEADER_RANGES),
             proofs: agreed(PROOFS),
+            addr_v2: agreed(ADDR_V2),
+            keepalive: agreed(KEEPALIVE),
         }
     }
 
     pub(crate) fn max_payload(self) -> usize {
-        if self.block_compression {
-            block_compression::MAX_ENCODED
-        } else if self.header_ranges {
-            header_ranges::MAX_PAYLOAD
-        } else if self.proofs {
-            proofs::MAX_PAYLOAD
-        } else if self.section_declines {
-            MAX_REQUEST
-        } else if self.history_ranges {
-            HISTORY_SIZE
-        } else {
-            0
-        }
+        [
+            (self.block_compression, block_compression::MAX_ENCODED),
+            (self.section_declines, MAX_REQUEST),
+            (self.history_ranges, HISTORY_SIZE),
+            (self.header_ranges, header_ranges::MAX_PAYLOAD),
+            (self.proofs, proofs::MAX_PAYLOAD),
+            (self.addr_v2, MAX_ADDR_V2_PAYLOAD),
+            (self.keepalive, KEEPALIVE_SIZE),
+        ]
+        .into_iter()
+        .filter_map(|(enabled, size)| enabled.then_some(size))
+        .max()
+        .unwrap_or(0)
     }
 }
 
@@ -106,6 +118,8 @@ pub(crate) fn valid_length(pair: [u8; 2], operation: u8, len: usize) -> bool {
         HISTORY_RANGES => len == HISTORY_SIZE,
         HEADER_RANGES => header_ranges::valid_length(operation, len),
         PROOFS => proofs::valid_length(operation, len),
+        ADDR_V2 => addr_v2::valid_length(operation, len),
+        KEEPALIVE => matches!(operation, 0 | 1) && len == KEEPALIVE_SIZE,
         _ => false,
     }
 }
@@ -189,6 +203,19 @@ pub enum ExtensionMessage {
     },
     History(HistoryRanges),
     Proof(ProofMessage),
+    GetAddrV2 {
+        tag: u32,
+    },
+    AddrV2 {
+        tag: u32,
+        addresses: Vec<PeerAddress>,
+    },
+    Ping {
+        nonce: u64,
+    },
+    Pong {
+        nonce: u64,
+    },
     GetHeaders {
         tag: u32,
         after: [u8; 32],
@@ -223,6 +250,10 @@ pub enum ExtensionError {
     InvalidHeaders,
     #[error("invalid proof request or reply")]
     InvalidProof,
+    #[error("invalid AddrV2 address list")]
+    InvalidAddresses,
+    #[error("zero keepalive nonce")]
+    InvalidNonce,
 }
 
 fn check_request(modifier_type: u8, ids: &[[u8; 32]]) -> Result<(), ExtensionError> {
@@ -330,6 +361,18 @@ impl ExtensionMessage {
                 Ok(out)
             }
             Self::Proof(message) => message.encode(),
+            Self::GetAddrV2 { tag } => tagged(ADDR_V2, GET, *tag, 0),
+            Self::AddrV2 { tag, addresses } => addr_v2::reply(*tag, addresses),
+            Self::Ping { nonce } | Self::Pong { nonce } => {
+                if *nonce == 0 {
+                    return Err(ExtensionError::InvalidNonce);
+                }
+                let mut out = Vec::with_capacity(KEEPALIVE_SIZE);
+                out.extend_from_slice(&KEEPALIVE);
+                out.push(u8::from(matches!(self, Self::Pong { .. })));
+                out.extend_from_slice(&nonce.to_be_bytes());
+                Ok(out)
+            }
             Self::GetHeaders { tag, after, limit } => header_ranges::get(*tag, after, *limit),
             Self::Headers { tag, headers } => header_ranges::plain(*tag, headers),
             Self::CompressedHeaders {
@@ -406,6 +449,18 @@ impl ExtensionMessage {
             }
             HEADER_RANGES => header_ranges::decode(payload),
             PROOFS => proofs::decode(payload).map(Self::Proof),
+            ADDR_V2 => addr_v2::decode(payload),
+            KEEPALIVE => {
+                let nonce = u64::from_be_bytes(payload[3..].try_into().unwrap());
+                if nonce == 0 {
+                    return Err(ExtensionError::InvalidNonce);
+                }
+                Ok(if op == 0 {
+                    Self::Ping { nonce }
+                } else {
+                    Self::Pong { nonce }
+                })
+            }
             HISTORY_RANGES => {
                 let anchor_height = u32::from_be_bytes(payload[2..6].try_into().unwrap());
                 check_anchor(anchor_height)?;
@@ -434,6 +489,43 @@ mod tests {
     use crate::message::CODE_P2P_EXTENSION;
     use DeclineReason::{Busy, NotFound, Pruned};
     use HistoryRange::{Empty, Inclusive, Unknown};
+
+    #[test]
+    fn keepalive_frames_use_a_nonzero_big_endian_nonce_and_exact_length() {
+        let nonce = 0x0102_0304_0506_0708;
+        for (msg, expected) in [
+            (
+                ExtensionMessage::Ping { nonce },
+                "01000204780000000bc1cf2b4e0901000102030405060708",
+            ),
+            (
+                ExtensionMessage::Pong { nonce },
+                "01000204780000000b0d1772160901010102030405060708",
+            ),
+        ] {
+            let mut frame = MessageFrame {
+                code: CODE_P2P_EXTENSION,
+                payload: msg.encode().unwrap(),
+            };
+            assert_eq!(
+                hex::encode(serialize_frame(&MAINNET_MAGIC, &frame)),
+                expected
+            );
+            assert_eq!(ExtensionMessage::decode(&frame.payload), Ok(msg));
+            assert!(ExtensionMessage::decode(&frame.payload[..10]).is_err());
+            frame.payload[3..].fill(0);
+            assert_eq!(
+                ExtensionMessage::decode(&frame.payload),
+                Err(ExtensionError::InvalidNonce)
+            );
+        }
+        for msg in [
+            ExtensionMessage::Ping { nonce: 0 },
+            ExtensionMessage::Pong { nonce: 0 },
+        ] {
+            assert_eq!(msg.encode(), Err(ExtensionError::InvalidNonce));
+        }
+    }
 
     fn request(n: usize) -> ExtensionMessage {
         ExtensionMessage::GetSections {

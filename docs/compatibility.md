@@ -89,7 +89,7 @@ continues to use standard messages. A compression-only peer keeps
 standard requests and its existing choice of reply encoding.
 
 The Scala 6.0.9 serializers at `cf631e4c` parsed Rust handshakes for
-all 32 combinations of these settings including `proofs`. They preserved the standard
+all 128 combinations through `keepalive`. They preserved the standard
 features on both sides of the [extension offer](eip-draft-p2p-extensions.md#legacy-handshake).
 Standard 22 and 33 payloads for types 102, 104 and 108 round-tripped
 byte for byte. Scala's header serializer also reproduced the draft's
@@ -106,6 +106,17 @@ Clients can use `ergo_sync::proof_client::verify_response` with their own
 validated header. The node never issues unsolicited wallet queries.
 Scala's `BatchAVLVerifier` accepted the draft's proof of one present box
 and one absent key with the same root after both operations.
+
+### Optional extended discovery and keepalive
+
+Set `addr_v2 = true` or `keepalive = true` independently under `[peers]`.
+All seven offers cost 24 bytes. The Scala 6.0.9 Peers serializer accepted
+the standard IPv4 and IPv6 entries with every combination of offers.
+Extended discovery shares IP addresses and bounded, short-lived Tor v3,
+I2P and Reticulum hints. The TCP dialer uses IP addresses only.
+Publishing `addr_v2_announce` can link a public overlay destination to
+your TCP address. Keepalive records matched RTT at debug level and
+disconnects an unresponsive peer after 60 seconds without a ban.
 
 ### Optional contiguous header sync
 

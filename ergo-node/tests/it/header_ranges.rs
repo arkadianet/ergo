@@ -25,6 +25,8 @@ const FULL: Extensions = Extensions {
     section_declines: true,
     header_ranges: true,
     proofs: false,
+    addr_v2: false,
+    keepalive: false,
 };
 
 fn seed(dir: &Path, headers: &[Vec<u8>]) {

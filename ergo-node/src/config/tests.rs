@@ -2313,6 +2313,8 @@ fn p2p_extensions_require_independent_opt_in() {
             cfg.history_ranges,
             cfg.header_ranges,
             cfg.proofs,
+            cfg.addr_v2,
+            cfg.keepalive,
         ]
     };
     assert!(flags(&defaults).iter().all(|&on| !on));
@@ -2322,6 +2324,8 @@ fn p2p_extensions_require_independent_opt_in() {
         "history_ranges",
         "header_ranges",
         "proofs",
+        "addr_v2",
+        "keepalive",
     ];
     for mask in 0..(1 << names.len()) {
         let mut config = String::from("[peers]\nknown = [\"127.0.0.1:9030\"]\n");
@@ -2331,6 +2335,29 @@ fn p2p_extensions_require_independent_opt_in() {
         let path = write_toml(&config);
         let cfg = NodeConfig::load(minimal_cli(Some(&path))).unwrap();
         assert_eq!(flags(&cfg), std::array::from_fn(|i| mask & (1 << i) != 0));
+    }
+}
+
+#[test]
+fn overlay_announcements_are_explicit_bounded_and_separate_from_tcp_seeds() {
+    let parse = |addresses: &[&str]| {
+        let path = write_toml(&format!(
+            "[peers]\nknown = [\"127.0.0.1:9030\"]\naddr_v2_announce = {addresses:?}\n"
+        ));
+        NodeConfig::load(minimal_cli(Some(&path)))
+    };
+    let dest = "rns:33333333333333333333333333333333";
+    let cfg = parse(&[dest]).unwrap();
+    assert!(!cfg.addr_v2);
+    assert_eq!(cfg.addr_v2_announce[0].to_string(), dest);
+    assert_eq!(cfg.known_peers, parse(&[]).unwrap().known_peers);
+    for bad in [
+        vec![dest, dest],
+        vec!["127.0.0.1:9030"],
+        vec!["abc.onion:9030"],
+        vec![dest; 9],
+    ] {
+        assert!(parse(&bad).is_err());
     }
 }
 
