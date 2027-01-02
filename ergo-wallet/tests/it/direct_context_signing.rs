@@ -186,6 +186,75 @@ fn direct_explicit_context_signs_all_sdk_contract_fixtures_and_preserves_legacy_
 }
 
 #[test]
+fn synthetic_signing_preserves_input_extensions_and_the_bound_message() {
+    use ergo_ser::sigma_type::SigmaType;
+    use ergo_wallet::proving::{
+        commitments::generate_bound_commitments_for_tx, extract::bag_for_transaction,
+        randomness::OsRngBackend,
+    };
+
+    let fixture = fixture();
+    let row = fixture["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "dlog")
+        .unwrap();
+    let frozen = reduced(row);
+    let expected = &frozen.reduced_inputs[0].sigma;
+    let mut tx = frozen.unsigned_transaction;
+    let mut inputs = boxes(row, "input_boxes");
+    let mut second = inputs[0].clone();
+    second.index += 1;
+    second.candidate.creation_height += 1;
+    inputs.push(second);
+    tx.inputs.push(tx.inputs[0].clone());
+    for (i, (input, b)) in tx.inputs.iter_mut().zip(&inputs).enumerate() {
+        input.box_id = b.box_id().unwrap();
+        input
+            .extension
+            .values
+            .insert(7, (SigmaType::SInt, SigmaValue::Int(i as i32)));
+    }
+
+    let state = state();
+    let signer = prover(1_000_000);
+    let propositions = std::slice::from_ref(expected);
+    let commitments = generate_bound_commitments_for_tx(
+        &tx,
+        &inputs,
+        &[],
+        &state,
+        propositions,
+        &mut OsRngBackend,
+    )
+    .unwrap();
+    let signed = signer
+        .sign_bound(&tx, &inputs, &[], &state, commitments)
+        .unwrap();
+    let message = bytes_to_sign(&signed).unwrap();
+    let regular = signer
+        .sign(&tx, &inputs, &[], &state, &TransactionHintsBag::empty())
+        .unwrap();
+    assert_eq!(message, bytes_to_sign(&regular).unwrap());
+    let extracted = bag_for_transaction(&signed, &inputs, &[], &state, propositions, &[]).unwrap();
+    for (i, input) in signed.inputs.iter().enumerate() {
+        assert_eq!(input.spending_proof.extension(), &tx.inputs[i].extension);
+        assert_eq!(
+            input.spending_proof.extension_bytes(),
+            regular.inputs[i].spending_proof.extension_bytes()
+        );
+        assert!(ergo_sigma::verify::verify_sigma_proof(
+            expected,
+            &input.spending_proof.proof,
+            &message
+        )
+        .unwrap());
+        assert_eq!(extracted.all_for_input(i as u32).hints.len(), 2);
+    }
+}
+
+#[test]
 fn direct_signing_uses_actual_height_and_output_creation_context() {
     let fixture = fixture();
     let row = fixture["cases"]

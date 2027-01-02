@@ -6,11 +6,12 @@
 //! Mirrors Scala `ErgoLikeContext` / `BlockchainStateContext`.
 
 use crate::WalletError;
-use ergo_primitives::digest::ADDigest;
+use ergo_primitives::digest::{ADDigest, Digest32};
 use ergo_ser::ergo_box::{ErgoBox, ErgoBoxCandidate};
 use ergo_ser::input::ContextExtension;
 use ergo_ser::pre_header::CandidatePreHeader;
 use ergo_ser::sigma_value::AvlTreeData;
+use ergo_ser::transaction::UnsignedTransaction;
 use ergo_sigma::evaluator::SigmaValidationSettings;
 use ergo_sigma::evaluator::{EvalBox, EvalHeader, ReductionContext};
 use indexmap::IndexMap;
@@ -60,6 +61,14 @@ impl BlockchainParameters {
     }
 }
 
+type ExtensionValues = IndexMap<
+    u8,
+    (
+        ergo_ser::sigma_type::SigmaType,
+        ergo_ser::sigma_value::SigmaValue,
+    ),
+>;
+
 /// Owned counterpart to `ergo_sigma::evaluator::ReductionContext<'a>`.
 ///
 /// Holds all per-input evaluation data in owned form so the caller can
@@ -78,22 +87,8 @@ pub struct ReductionContextOwned {
     pub pre_header_parent_id: [u8; 32],
     pub pre_header_n_bits: u64,
     pub pre_header_votes: ergo_ser::pre_header::PreHeaderVotes,
-    pub extension: IndexMap<
-        u8,
-        (
-            ergo_ser::sigma_type::SigmaType,
-            ergo_ser::sigma_value::SigmaValue,
-        ),
-    >,
-    pub input_extensions: Vec<
-        IndexMap<
-            u8,
-            (
-                ergo_ser::sigma_type::SigmaType,
-                ergo_ser::sigma_value::SigmaValue,
-            ),
-        >,
-    >,
+    pub extension: ExtensionValues,
+    pub input_extensions: Vec<ExtensionValues>,
     pub last_headers: Vec<EvalHeader>,
     pub last_block_utxo_root: Option<AvlTreeData>,
     pub activated_script_version: u8,
@@ -104,11 +99,27 @@ impl ReductionContextOwned {
     /// Produce the borrowed `ReductionContext<'_>` that `reduce_expr_with_cost`
     /// and `verify_spending_proof_with_context_and_cost` require.
     pub fn as_borrowed(&self) -> ReductionContext<'_> {
+        self.borrow_for(&self.self_box, self.self_creation_height, &self.extension)
+    }
+
+    /// Explicit reduction has already verified the input ids and their order.
+    /// Borrow SELF directly, preserving the transaction's shared lazy values.
+    pub(crate) fn for_input(&self, index: usize) -> ReductionContext<'_> {
+        let input = &self.inputs[index];
+        self.borrow_for(input, input.creation_height, &self.input_extensions[index])
+    }
+
+    fn borrow_for<'a>(
+        &'a self,
+        self_box: &'a EvalBox,
+        self_creation_height: u32,
+        extension: &ExtensionValues,
+    ) -> ReductionContext<'a> {
         ReductionContext {
             validation_settings: self.validation_settings.clone(),
             height: self.height,
-            self_box: Some(&self.self_box),
-            self_creation_height: self.self_creation_height,
+            self_box: Some(self_box),
+            self_creation_height,
             outputs: &self.outputs,
             inputs: &self.inputs,
             data_inputs: &self.data_inputs,
@@ -118,7 +129,7 @@ impl ReductionContextOwned {
             pre_header_parent_id: self.pre_header_parent_id,
             pre_header_n_bits: self.pre_header_n_bits,
             pre_header_votes: self.pre_header_votes,
-            extension: self.extension.clone(),
+            extension: extension.clone(),
             input_extensions: &self.input_extensions,
             last_headers: &self.last_headers,
             last_block_utxo_root: self.last_block_utxo_root.clone(),
@@ -126,7 +137,7 @@ impl ReductionContextOwned {
             // ErgoTree HEADER version of the box being spent (low 3 bits of the
             // tree's first byte), distinct from activatedScriptVersion. Drives
             // the v6 SHeader data-serialization gate (isV3OrLaterErgoTreeVersion).
-            ergo_tree_version: self.self_box.script_bytes.first().map_or(0, |b| b & 0x07),
+            ergo_tree_version: self_box.script_bytes.first().map_or(0, |b| b & 0x07),
         }
     }
 }
@@ -149,6 +160,25 @@ impl BlockchainStateContext {
         data_inputs: &[ErgoBox],
         outputs: &[ErgoBoxCandidate],
         all_input_extensions: &[ContextExtension],
+    ) -> ReductionContextOwned {
+        self.build_reduction_with_extensions(
+            self_box_ergo,
+            extension,
+            all_inputs,
+            data_inputs,
+            outputs,
+            all_input_extensions.iter(),
+        )
+    }
+
+    pub(crate) fn build_reduction_with_extensions<'a>(
+        &self,
+        self_box_ergo: &ErgoBox,
+        extension: &ContextExtension,
+        all_inputs: &[ErgoBox],
+        data_inputs: &[ErgoBox],
+        outputs: &[ErgoBoxCandidate],
+        all_input_extensions: impl Iterator<Item = &'a ContextExtension>,
     ) -> ReductionContextOwned {
         // Convert headers — compute header_id via serialize_header.
         let last_headers: Vec<EvalHeader> = self
@@ -200,18 +230,7 @@ impl BlockchainStateContext {
             .unwrap_or_else(|| ergo_box_to_eval_box_simple(self_box_ergo, 0));
 
         // Build per-input extension map slice (for SContext.getVarFromInput).
-        let input_extensions: Vec<
-            IndexMap<
-                u8,
-                (
-                    ergo_ser::sigma_type::SigmaType,
-                    ergo_ser::sigma_value::SigmaValue,
-                ),
-            >,
-        > = all_input_extensions
-            .iter()
-            .map(|ext| ext.values.clone())
-            .collect();
+        let input_extensions = all_input_extensions.map(|ext| ext.values.clone()).collect();
 
         let ph = &self.sigma_pre_header;
         ReductionContextOwned {
@@ -395,16 +414,64 @@ fn build_last_block_utxo_root(digest: ADDigest) -> AvlTreeData {
     }
 }
 
+/// Bind the bounded message check to the transaction it checked. The prover
+/// runs this before allocating any participant tables. Direct context callers
+/// run it after checking the supplied headers and box identities.
+pub(crate) struct ReductionTransaction<'a> {
+    tx: &'a UnsignedTransaction,
+    checked_id: Option<Digest32>,
+}
+
+impl<'a> ReductionTransaction<'a> {
+    pub(crate) fn new(tx: &'a UnsignedTransaction) -> Self {
+        Self {
+            tx,
+            checked_id: None,
+        }
+    }
+
+    pub(crate) fn checked_id(&mut self) -> Result<Digest32, WalletError> {
+        if let Some(id) = self.checked_id {
+            return Ok(id);
+        }
+        let message = crate::reduced_message::bytes_to_sign_bounded(
+            self.tx,
+            crate::reduced::MAX_REDUCED_TRANSACTION_BYTES,
+        )?;
+        let id = ergo_primitives::digest::blake2b256(&message);
+        self.checked_id = Some(id);
+        Ok(id)
+    }
+}
+
 impl SigningContext<'_> {
     /// Build one input's context without fallback ids or discarded serialization errors.
     pub fn build_reduction_owned_for_tx(
         &self,
-        tx: &ergo_ser::transaction::UnsignedTransaction,
+        tx: &UnsignedTransaction,
         input_index: usize,
         inputs: &[ErgoBox],
         data_inputs: &[ErgoBox],
         activated_script_version: u8,
     ) -> Result<ReductionContextOwned, WalletError> {
+        self.build_reduction(
+            ReductionTransaction::new(tx),
+            input_index,
+            inputs,
+            data_inputs,
+            activated_script_version,
+        )
+    }
+
+    pub(crate) fn build_reduction(
+        &self,
+        mut transaction: ReductionTransaction<'_>,
+        input_index: usize,
+        inputs: &[ErgoBox],
+        data_inputs: &[ErgoBox],
+        activated_script_version: u8,
+    ) -> Result<ReductionContextOwned, WalletError> {
+        let tx = transaction.tx;
         if tx.inputs.len() != inputs.len()
             || tx.data_inputs.len() != data_inputs.len()
             || input_index >= inputs.len()
@@ -467,28 +534,30 @@ impl SigningContext<'_> {
                 ));
             }
         }
-        let message = crate::reduced_message::bytes_to_sign_bounded(
-            tx,
-            crate::reduced::MAX_REDUCED_TRANSACTION_BYTES,
-        )?;
-        let tx_id = ergo_primitives::digest::blake2b256(&message);
+        let tx_id = transaction.checked_id()?;
         let mut all_outputs = Vec::with_capacity(tx.output_candidates.len());
         for (i, candidate) in tx.output_candidates.iter().enumerate() {
             // A new output is sealed in Scala's default VersionContext(1,1),
             // even when its candidate was parsed under a newer script version.
-            all_outputs.push(strict_eval_box(&ErgoBox::new(
-                candidate.clone(),
-                ergo_primitives::digest::ModifierId::from_bytes(*tx_id.as_bytes()),
-                i as u16,
-            ))?);
+            all_outputs.push(strict_eval_box(
+                &ErgoBox::new(
+                    candidate.clone(),
+                    ergo_primitives::digest::ModifierId::from_bytes(*tx_id.as_bytes()),
+                    i as u16,
+                ),
+                None,
+            )?);
         }
+        // Both lists were checked against box_id() in order above.
         let eval_inputs = inputs
             .iter()
-            .map(strict_eval_box)
+            .zip(&tx.inputs)
+            .map(|(b, input)| strict_eval_box(b, Some(input.box_id)))
             .collect::<Result<Vec<_>, _>>()?;
         let eval_data = data_inputs
             .iter()
-            .map(strict_eval_box)
+            .zip(&tx.data_inputs)
+            .map(|(b, input)| strict_eval_box(b, Some(input.box_id)))
             .collect::<Result<Vec<_>, _>>()?;
         let last_headers = self
             .state_context
@@ -526,7 +595,7 @@ impl SigningContext<'_> {
     }
 }
 
-fn strict_eval_box(b: &ErgoBox) -> Result<EvalBox, WalletError> {
+fn strict_eval_box(b: &ErgoBox, verified_id: Option<Digest32>) -> Result<EvalBox, WalletError> {
     if b.candidate.value > i64::MAX as u64
         || b.candidate
             .tokens
@@ -535,9 +604,12 @@ fn strict_eval_box(b: &ErgoBox) -> Result<EvalBox, WalletError> {
     {
         return Err(WalletError::TxBuild("box value exceeds signed Long".into()));
     }
-    let id = b
-        .box_id()
-        .map_err(|e| WalletError::TxBuild(e.to_string()))?;
+    let id = match verified_id {
+        Some(id) => id,
+        None => b
+            .box_id()
+            .map_err(|e| WalletError::TxBuild(e.to_string()))?,
+    };
     // Confirmed boxes retain their received whole-box bytes. A structured
     // reserialization may normalize accepted encodings and change ExtractBytes.
     let raw_bytes = b.bytes().map_err(|e| WalletError::TxBuild(e.to_string()))?;
