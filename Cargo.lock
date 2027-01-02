@@ -850,7 +850,7 @@ dependencies = [
  "k256",
  "proptest",
  "rand 0.10.2",
- "redb 4.5.0",
+ "redb 5.0.1",
  "reqwest",
  "serde",
  "serde_json",
@@ -961,7 +961,7 @@ dependencies = [
  "ergo-state",
  "ergo-storage",
  "hex",
- "redb 4.5.0",
+ "redb 5.0.1",
  "serde",
  "serde_json",
  "tempfile",
@@ -1061,7 +1061,7 @@ dependencies = [
  "rand 0.10.2",
  "rayon",
  "redb 2.6.3",
- "redb 4.5.0",
+ "redb 5.0.1",
  "reqwest",
  "rustix",
  "serde",
@@ -1090,7 +1090,7 @@ dependencies = [
  "ergo-ser",
  "hex",
  "proptest",
- "redb 4.5.0",
+ "redb 5.0.1",
  "tempfile",
  "thiserror 2.0.32",
  "tokio",
@@ -1191,7 +1191,7 @@ dependencies = [
  "proptest",
  "rand 0.10.2",
  "redb 2.6.3",
- "redb 4.5.0",
+ "redb 5.0.1",
  "scoped-tls-hkt",
  "serde",
  "serde_json",
@@ -1230,7 +1230,7 @@ dependencies = [
  "hex",
  "num-bigint",
  "rayon",
- "redb 4.5.0",
+ "redb 5.0.1",
  "serde",
  "serde_json",
  "tempfile",
@@ -1332,7 +1332,7 @@ dependencies = [
  "parking_lot",
  "rand 0.10.2",
  "redb 2.6.3",
- "redb 4.5.0",
+ "redb 5.0.1",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -1372,7 +1372,7 @@ dependencies = [
  "hyper-util",
  "parking_lot",
  "rand 0.10.2",
- "redb 4.5.0",
+ "redb 5.0.1",
  "reqwest",
  "rustix",
  "serde",
@@ -2635,9 +2635,9 @@ dependencies = [
 
 [[package]]
 name = "redb"
-version = "4.5.0"
+version = "5.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b317ef681e18f6091efbfab532eaf924a135c492d9d0299d0fbfae07e92a39b"
+checksum = "ef6032b210f6fbd634cb44e40f960d25b7b48f93f7e6a7d4b4e30692f5c7717c"
 dependencies = [
  "libc",
  "log",
