@@ -96,6 +96,42 @@ fn one_snapshot_resolves_ranges_across_frames_by_height_and_by_id() -> Result<()
                     Some(big[65_529..131_087].to_vec())
                 ]
             );
+            // The middle range alone needs the last frame. A neighbouring
+            // bad range or conflicting expected height must still fail.
+            assert_eq!(
+                sections.transactions(&[range(2..4), range(200_120..200_123), range(2..4)])?,
+                [
+                    Some(big[2..4].to_vec()),
+                    Some(big[200_120..].to_vec()),
+                    Some(big[2..4].to_vec()),
+                ]
+            );
+            // A later whole-section request needs every frame, including
+            // ones outside both of its neighbours' ranges.
+            assert_eq!(
+                sections.transactions(&[
+                    range(2..4),
+                    TransactionRead {
+                        id: body.id,
+                        height: 2,
+                        range: None
+                    },
+                    range(3..3),
+                ])?,
+                [Some(big[2..4].to_vec()), Some(big.clone()), Some(vec![])]
+            );
+            assert!(sections
+                .transactions(&[range(1..2), range(200_123..200_124)])
+                .is_err());
+            assert!(sections
+                .transactions(&[
+                    range(1..2),
+                    TransactionRead {
+                        height: 3,
+                        ..range(2..3)
+                    }
+                ])
+                .is_err());
             assert!(sections.transactions(&[range(200_123..200_124)]).is_err());
             assert!(sections.transactions(&[range(200_124..200_124)]).is_err());
             assert!(sections
@@ -158,6 +194,56 @@ fn one_snapshot_resolves_ranges_across_frames_by_height_and_by_id() -> Result<()
         sections::read_with(&current, Some(&files), &[5; 32])?.unwrap(),
         b"alternative"
     );
+    Ok(())
+}
+
+#[test]
+fn catalog_handles_are_lazy_and_last_only_for_one_read() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let (db, files) = attach(&dir.path().join("state.redb"));
+    let a = section(1, 102, 1, b"applied");
+    let b = section(2, 102, 2, b"displaced");
+    apply(&db, &files, &[a, b])?;
+    let tx = crate::begin_write_qr(&db)?;
+    files.rollback(&tx, 1)?;
+
+    // redb forbids opening a table twice on a writer. Only the
+    // applied section needs the height table. Its open error must
+    // propagate, and release any handles acquired before the error.
+    let held = tx.open_table(SECTION_HEIGHT_INDEX)?;
+    assert!(matches!(files.read(&tx, &b.id)?, Lookup::Stored(..)));
+    assert!(files.read(&tx, &a.id).is_err());
+    drop(held);
+    // The by-ID path and a request carrying a checked section kind
+    // do not consult the modifier table. An untyped height lookup does.
+    let mut held = sections::tag_reader(&tx);
+    held(&a.id)?;
+    assert!(matches!(files.read(&tx, &b.id)?, Lookup::Stored(..)));
+    let typed = Request {
+        expected: Some((a.height, a.kind)),
+        ..Request::whole(a.id)
+    };
+    assert!(matches!(
+        files.read_many(&tx, &[typed], false)?.as_slice(),
+        [Lookup::Stored(..)]
+    ));
+    assert!(files.read(&tx, &a.id).is_err());
+    drop(held);
+    let ids = [a.id, b.id, a.id, b.id];
+    let reads = files.read_many(&tx, &ids.map(Request::whole), false)?;
+    for (got, expected) in reads.into_iter().zip([a, b, a, b]) {
+        let Lookup::Stored(section, bytes) = got else {
+            panic!("lost section")
+        };
+        assert_eq!(section.id, expected.id);
+        assert_eq!(bytes, expected.bytes);
+    }
+    // No handle is retained after resolution.
+    drop(tx.open_table(catalog::BY_ID)?);
+    drop(tx.open_table(catalog::FRAMES)?);
+    drop(tx.open_table(SECTION_HEIGHT_INDEX)?);
+    sections::tag_of(&tx, &a.id)?;
+    tx.commit()?;
     Ok(())
 }
 

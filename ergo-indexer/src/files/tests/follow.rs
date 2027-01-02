@@ -391,6 +391,14 @@ fn grouped_box_records_check_spending_identity_and_support_full_transaction_fall
         assert_eq!(chain.reads.load(Relaxed), 5);
         assert!(records.iter().any(|b| b.is_spent()));
         assert!(records.iter().any(|b| !b.is_spent()));
+        // Mixed, out-of-order and repeated requests must keep both the
+        // output candidate and its optional proof in the original slot.
+        let slots = [0, records.len() - 1, 1, 0, records.len() - 1];
+        let page = slots.map(|i| numbers[i]);
+        assert_eq!(
+            view.boxes(&chain, &page)?,
+            slots.map(|i| records[i].clone())
+        );
         for (n, row) in numbers.into_iter().zip(records) {
             let id = row.box_data.box_id().unwrap();
             assert_eq!(row.global_index, n as i64);
@@ -404,6 +412,73 @@ fn grouped_box_records_check_spending_identity_and_support_full_transaction_fall
 }
 
 #[test]
+fn variable_length_payouts_and_proofs_agree_with_point_reads_in_both_directions() -> Result<()> {
+    use ergo_ser::{
+        input::{ContextExtension, SpendingProof},
+        token::Token,
+    };
+    let k = token_id();
+    let payout = Transaction {
+        inputs: vec![input(k)],
+        data_inputs: vec![],
+        output_candidates: (0..9)
+            .map(|i| {
+                let tokens = if i % 2 == 0 {
+                    vec![Token {
+                        token_id: k,
+                        amount: 1 << i,
+                    }]
+                } else {
+                    vec![]
+                };
+                candidate(TREE_A, tokens)
+            })
+            .collect(),
+    };
+    let spend = Transaction {
+        inputs: (0..9)
+            .map(|i| {
+                let mut s = input(box_id(&payout, i));
+                s.spending_proof = SpendingProof::new(
+                    vec![i as u8; usize::from(i) * 33],
+                    ContextExtension::empty(),
+                )
+                .unwrap();
+                s
+            })
+            .collect(),
+        data_inputs: vec![],
+        output_candidates: vec![candidate(TREE_B, vec![]), candidate(TREE_A, vec![])],
+    };
+    let mut chain = Branch::default();
+    let block = make_block(Tip::default(), vec![payout, spend], 1);
+    let at = Anchor {
+        height: 1,
+        head: hash(&block.header),
+    };
+    chain.blocks.insert(at.head, block);
+    chain.anchors.push((at, k));
+    chain.durable = 1;
+    let dir = tempfile::tempdir()?;
+    let mut task = chain.follower(dir.path(), &Feed::new(0))?;
+    task.step(&chain, 1)?;
+    let view = task.publication().pin(&chain, 0)?.unwrap();
+    assert_eq!(view.tip().next_box, 11);
+    assert!(view.lookup().output(8)?.unwrap().direct.is_some());
+    assert!(view.lookup().spending_input(8)?.unwrap().direct.is_some());
+    let mut order: Vec<_> = (0..11).collect();
+    order.extend((0..11).rev());
+    order.extend([0, 7, 7, 8, 7, 3, 4, 6]);
+    let expected = order
+        .iter()
+        .map(|n| Ok(view.boxes(&chain, &[*n])?.pop().unwrap()))
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(view.boxes(&chain, &order)?, expected);
+    assert!(view.boxes(&chain, &[9, 10, 11]).is_err());
+    Ok(())
+}
+
+#[test]
 fn the_directory_cannot_bind_a_proof_from_a_different_box() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut chain = Branch::default();
@@ -411,10 +486,14 @@ fn the_directory_cannot_bind_a_proof_from_a_different_box() -> Result<()> {
     let mut task = chain.follower(dir.path(), &Feed::new(0))?;
     task.step(&chain, 3)?;
     let view = task.publication().pin(&chain, 0)?.unwrap();
+    let expected = view.boxes(&chain, &[0])?.pop().unwrap();
+    let id = expected.box_data.box_id().unwrap();
+    assert_eq!(view.box_by_id(&chain, id.as_bytes())?, Some(expected));
     let input = view.lookup().spending_input(0)?.unwrap();
     let at = input.direct.unwrap().start as usize;
     chain.blocks.get_mut(&input.body.head).unwrap().transactions[at] ^= 1;
     assert!(view.boxes(&chain, &[0]).is_err());
+    assert!(view.box_by_id(&chain, id.as_bytes()).is_err());
     Ok(())
 }
 
@@ -455,6 +534,65 @@ fn offline_revalidation_replays_only_the_requested_tail_without_writing() -> Res
         chain.at(GROUP)
     );
     assert_ne!(std::fs::read(&copy)?, b"torn");
+    Ok(())
+}
+
+#[test]
+fn transaction_page_keeps_mixed_layouts_in_order_and_checks_the_full_read() -> Result<()> {
+    let mut previous = token_id();
+    let mut txs = Vec::new();
+    for i in 0..3 {
+        let tx = Transaction {
+            inputs: vec![input(previous)],
+            data_inputs: if i == 1 {
+                vec![]
+            } else {
+                vec![ergo_ser::input::DataInput {
+                    box_id: Digest32::from_bytes([i + 1; 32]),
+                }]
+            },
+            output_candidates: vec![candidate(TREE_A, vec![])],
+        };
+        previous = box_id(&tx, 0);
+        txs.push(tx);
+    }
+    let mut block = make_block(Tip::default(), txs, 1);
+    // A non-minimal input count in just the first transaction.
+    assert_eq!(block.transactions[33], 1);
+    block.transactions[33] |= 128;
+    block.transactions.insert(34, 0);
+    let mut chain = Branch::default();
+    let head = hash(&block.header);
+    chain.anchors.push((Anchor { height: 1, head }, previous));
+    chain.blocks.insert(head, block);
+    chain.durable = 1;
+    let dir = tempfile::tempdir()?;
+    let mut task = chain.follower(dir.path(), &Feed::new(0))?;
+    task.step(&chain, 1)?;
+    let view = task.publication().pin(&chain, 0)?.unwrap();
+    let numbers = [2, 0, 1, 2, 1, 0];
+    chain.reads.store(0, Relaxed);
+    let rows = view.transactions(&chain, &numbers)?;
+    assert_eq!(chain.reads.load(Relaxed), 1);
+    for (&n, row) in numbers.iter().zip(&rows) {
+        assert_eq!(row.global_index, n as i64);
+        assert_eq!(row.output_nums, [n as i64]);
+        if n == 1 {
+            assert!(row.data_inputs.is_empty());
+        } else {
+            assert_eq!(row.data_inputs, [Digest32::from_bytes([n as u8 + 1; 32])]);
+        }
+        assert_eq!(
+            view.transaction_by_id(&chain, row.id.as_bytes())?.as_ref(),
+            Some(row)
+        );
+    }
+    // A changed input ID must fail the independent whole-transaction check.
+    chain.blocks.get_mut(&head).unwrap().transactions[35] ^= 1;
+    assert!(view.transactions(&chain, &numbers).is_err());
+    assert!(view
+        .transaction_by_id(&chain, rows[1].id.as_bytes())
+        .is_err());
     Ok(())
 }
 

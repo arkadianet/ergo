@@ -254,9 +254,10 @@ struct FrameAdmission {
 pub struct Connection {
     stream: TcpStream,
     magic: [u8; 4],
-    /// Bytes read and not yet consumed. Has no allocation while the peer is
-    /// quiet between frames.
+    /// The unread suffix starts at read_pos. Release the whole allocation
+    /// when the peer goes quiet between frames.
     read_buf: Vec<u8>,
+    read_pos: usize,
     body_idle_timeout: Duration,
     first_body_timeout: Duration,
     /// Absolute deadline for the frame being received, kept ACROSS reads.
@@ -314,6 +315,18 @@ pub enum ConnectionError {
     BudgetClosed,
 }
 
+// Grow geometrically only when the next admitted read no longer fits.
+// In particular, a one-byte read must not resize an already roomy buffer.
+fn reserve_body(buf: &mut Vec<u8>, chunk: usize, want: usize) {
+    let needed = buf.len().saturating_add(chunk);
+    if needed > buf.capacity() {
+        // Keep the existing wire and admission bounds, even for a peer
+        // that sends a large frame's header and nothing else.
+        let target = want.min(needed.saturating_mul(2));
+        buf.reserve_exact(target - buf.len());
+    }
+}
+
 impl Connection {
     /// Wrap a TcpStream for P2P communication.
     pub fn new(stream: TcpStream, magic: [u8; 4]) -> Self {
@@ -333,6 +346,7 @@ impl Connection {
             stream,
             magic,
             read_buf,
+            read_pos: 0,
             body_idle_timeout: BODY_IDLE_TIMEOUT,
             first_body_timeout: FIRST_BODY_TIMEOUT,
             frame_deadline: None,
@@ -345,7 +359,7 @@ impl Connection {
     /// Count the bytes read from the socket in `counter`, starting with those
     /// already buffered.
     pub fn count_received(&mut self, counter: Arc<AtomicU64>) {
-        counter.fetch_add(self.read_buf.len() as u64, Ordering::Relaxed);
+        counter.fetch_add(self.buffered_bytes() as u64, Ordering::Relaxed);
         self.received = Some(counter);
     }
 
@@ -399,7 +413,7 @@ impl Connection {
     /// otherwise accept in one go.
     pub async fn read_frame_header(&mut self) -> Result<FrameHeader, ConnectionError> {
         loop {
-            match framing::parse_frame_header(&self.magic, &self.read_buf) {
+            match framing::parse_frame_header(&self.magic, &self.read_buf[self.read_pos..]) {
                 Ok(Some(header)) => {
                     // Reject an oversized declaration before the body is
                     // admitted, allocated, or read.
@@ -411,12 +425,13 @@ impl Connection {
                         MAX_PAYLOAD_SIZE
                     };
                     if header.payload_len > max {
-                        self.read_buf.clear();
+                        self.discard_frame();
                         return Err(ConnectionError::PayloadTooLarge(header.payload_len));
                     }
                     return Ok(header);
                 }
                 Ok(None) => {
+                    self.compact();
                     let got = self.read_buf.len();
                     if got == 0 {
                         // Between frames. A quiet peer is not a stalled
@@ -560,12 +575,16 @@ impl Connection {
         }
 
         loop {
-            match framing::deserialize_frame(&self.magic, &self.read_buf) {
+            match framing::deserialize_frame(&self.magic, &self.read_buf[self.read_pos..]) {
                 Ok(Some((frame, consumed))) => {
-                    self.read_buf.drain(..consumed);
-                    if self.read_buf.is_empty() {
+                    self.read_pos += consumed;
+                    if self.buffered_bytes() == 0 {
                         self.read_buf = Vec::new();
-                    } else if self.read_buf.len() <= READ_BUF_SIZE {
+                        self.read_pos = 0;
+                    } else if self.read_buf.capacity() > READ_BUF_SIZE
+                        && self.buffered_bytes() <= READ_BUF_SIZE
+                    {
+                        self.compact();
                         self.read_buf.shrink_to(READ_BUF_SIZE);
                     }
                     // This frame is done; the next one arms its own.
@@ -575,6 +594,7 @@ impl Connection {
                     return Ok((frame, held));
                 }
                 Ok(None) => {
+                    self.compact();
                     let got = self.read_buf.len();
                     // The frame is known incomplete here, so `want`
                     // exceeds what is buffered; the clamp only keeps a
@@ -616,13 +636,7 @@ impl Connection {
                         }
                     }
 
-                    // Grow toward the frame, never past it and never more
-                    // than about twice what has been admitted: 13 wire
-                    // bytes must not be able to reserve 8 MB.
-                    let target = want.min(got.saturating_add(chunk).saturating_mul(2));
-                    if target > self.read_buf.capacity() {
-                        self.read_buf.reserve_exact(target - got);
-                    }
+                    reserve_body(&mut self.read_buf, chunk, want);
 
                     // Per-progress: the deadline restarts on every byte a
                     // slow-but-honest peer delivers. Until the first body
@@ -651,8 +665,18 @@ impl Connection {
         }
     }
 
+    // One TCP read can contain many complete frames. Only move its suffix
+    // when we need to append bytes or shrink a larger buffer.
+    fn compact(&mut self) {
+        if self.read_pos != 0 {
+            self.read_buf.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+    }
+
     fn discard_frame(&mut self) {
         self.read_buf = Vec::new();
+        self.read_pos = 0;
         self.frame_deadline = None;
         self.admission = FrameAdmission::default();
     }
@@ -754,13 +778,29 @@ impl Connection {
     /// Bytes accepted from the socket but not yet consumed as a frame —
     /// this connection's share of read-side accumulation.
     pub fn buffered_bytes(&self) -> usize {
-        self.read_buf.len()
+        self.read_buf.len() - self.read_pos
     }
 
     /// Write a message frame to the connection.
     pub async fn write_message(&mut self, frame: &MessageFrame) -> Result<(), ConnectionError> {
-        let bytes = framing::serialize_frame(&self.magic, frame);
-        self.stream.write_all(&bytes).await?;
+        // A contiguous send costs less than a vectored write on small
+        // messages. Avoid a second payload-sized allocation for bulk data.
+        const BULK: usize = 16 * 1024;
+        if (1..BULK).contains(&frame.payload.len()) {
+            let bytes = framing::serialize_frame(&self.magic, frame);
+            self.stream.write_all(&bytes).await?;
+            return Ok(());
+        }
+        let mut buf = [0; HEADER_LENGTH + framing::CHECKSUM_LENGTH];
+        let (header, payload) = framing::wire_parts(&self.magic, frame, &mut buf);
+        if payload.is_empty() {
+            self.stream.write_all(header).await?;
+        } else {
+            // Tokio advances the chain across short vectored writes,
+            // including a write that only sent part of the header.
+            let mut wire = bytes::Buf::chain(header, payload);
+            self.stream.write_all_buf(&mut wire).await?;
+        }
         Ok(())
     }
 
@@ -879,6 +919,48 @@ mod tests {
     // ----- happy path -----
 
     #[tokio::test]
+    async fn pipelined_frames_count_only_the_unread_suffix_and_resume_partial_reads() {
+        let first = MessageFrame {
+            code: 1,
+            payload: vec![],
+        };
+        let last = MessageFrame {
+            code: 55,
+            payload: vec![23; 2048],
+        };
+        let prefix = serialize_frame(&MAINNET_MAGIC, &first);
+        let wire = serialize_frame(&MAINNET_MAGIC, &last);
+        for split in [4, HEADER_LENGTH, HEADER_LENGTH + 8] {
+            let (mut client, server) = connected_pair().await;
+            let mut initial = prefix.repeat(120);
+            initial.extend_from_slice(&wire[..split]);
+            let mut server =
+                Connection::new_with_buffer(server.into_stream(), MAINNET_MAGIC, initial);
+            for left in (0..120).rev() {
+                let actual = server.read_message().await.unwrap();
+                assert_eq!(actual.code, first.code);
+                assert_eq!(actual.payload, first.payload);
+                assert_eq!(server.buffered_bytes(), left * prefix.len() + split);
+            }
+            let counter = Arc::new(AtomicU64::new(0));
+            server.count_received(counter.clone());
+            assert_eq!(counter.load(Ordering::Relaxed), split as u64);
+            client.stream.write_all(&wire[split..]).await.unwrap();
+            let budget = ReadBudget::new(PER_READER_MAX);
+            let (actual, held) = server.read_frame_body_metered(&budget).await.unwrap();
+            assert_eq!(actual.code, last.code);
+            assert_eq!(actual.payload, last.payload);
+            if split >= HEADER_LENGTH {
+                assert_eq!(held.unwrap().num_permits(), wire.len());
+                assert_eq!(budget.bytes().available_permits(), budget.capacity());
+            }
+            assert_eq!(counter.load(Ordering::Relaxed), wire.len() as u64);
+            assert_eq!(server.buffered_bytes(), 0);
+            assert_eq!(server.read_buf.capacity(), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn roundtrip_empty_payload() {
         let (mut client, mut server) = connected_pair().await;
 
@@ -897,6 +979,36 @@ mod tests {
         let msg = server.read_message().await.unwrap();
         assert_eq!(msg.code, 55);
         assert_eq!(msg.payload, payload);
+    }
+
+    #[tokio::test]
+    async fn mixed_frame_writes_match_the_wire_bytes_on_a_slow_reader() {
+        let (mut client, mut server) = connected_pair().await;
+        let frames =
+            [0, 1, 322, 16383, 16384, READ_BUF_SIZE + 1, 4 << 20, 0].map(|size| MessageFrame {
+                code: 55,
+                payload: (0..size).map(|n| n as u8).collect(),
+            });
+        let send = async {
+            for frame in &frames {
+                client.write_message(frame).await.unwrap();
+            }
+            client.stream.shutdown().await.unwrap();
+        };
+        let receive = async {
+            let mut buf = [0; 4093];
+            for frame in &frames {
+                let expected = serialize_frame(&MAINNET_MAGIC, frame);
+                for part in expected.chunks(buf.len()) {
+                    let got = &mut buf[..part.len()];
+                    server.stream.read_exact(got).await.unwrap();
+                    assert_eq!(got, part);
+                    tokio::task::yield_now().await;
+                }
+            }
+            assert_eq!(server.stream.read(&mut buf).await.unwrap(), 0);
+        };
+        tokio::join!(send, receive);
     }
 
     #[tokio::test]
@@ -960,6 +1072,28 @@ mod tests {
         let frame = server.read_frame_body().await.unwrap();
         assert_eq!(frame.code, 33);
         assert_eq!(frame.payload, payload);
+    }
+
+    #[test]
+    fn short_reads_use_existing_capacity_before_growing_the_frame() {
+        let want = framing::wire_len(MAX_PAYLOAD_SIZE);
+        let mut buf = vec![0; HEADER_LENGTH];
+        let mut grows = 0;
+        while buf.len() < want {
+            let chunk = (want - buf.len()).min(READ_BUF_SIZE);
+            let before = buf.capacity();
+            reserve_body(&mut buf, chunk, want);
+            assert!(buf.capacity() >= buf.len() + chunk);
+            if before >= buf.len() + chunk {
+                assert_eq!(buf.capacity(), before);
+            } else {
+                grows += 1;
+            }
+            // Fragment the first chunk, then deliver the remaining chunks.
+            let n = if buf.len() < READ_BUF_SIZE { 1 } else { chunk };
+            buf.resize(buf.len() + n, 0);
+        }
+        assert!(grows <= 8, "{grows} reservations for a single frame");
     }
 
     /// The body phase reserves for exactly the frame it is completing and

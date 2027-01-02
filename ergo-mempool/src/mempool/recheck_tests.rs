@@ -1935,3 +1935,54 @@ fn rebroadcast_goes_on_after_a_transaction_that_could_not_be_announced() {
     });
     assert_eq!(round, Some(3));
 }
+
+#[test]
+fn recheck_ids_removes_shared_outputs_before_the_next_suspect() {
+    // Both lookup paths must expose the same pooled box, then remove
+    // it as soon as its producer fails, even for a data input.
+    for (producer_bytes, indexed) in [(tx_bytes(1), false), (vec![1; 128], true)] {
+        let mut mp = mempool_with(MempoolConfig::default());
+        let producer = Entry::new(
+            d(1),
+            Arc::from(producer_bytes.clone()),
+            vec![d(0x10)],
+            vec![d(0xA0), d(0xA1)],
+            vec![],
+            1_000_000,
+            100,
+            producer_bytes.len() as u32,
+            50_000,
+            TxSource::Api,
+        )
+        .with_output_boxes(vec![dummy_box(0xA0), dummy_box(0xA1)]);
+        mp.pool_mut().insert(producer).unwrap();
+        seed(&mut mp, 2, 0x20, 0x21, 100, vec![]);
+        let ids = [d(1), d(2)];
+        let index = RecheckOutputs::for_suspects(mp.pool(), &ids);
+        assert_eq!(index.is_some(), indexed);
+        if let Some(index) = &index {
+            let tx = mp.pool().get(&ids[0]).unwrap();
+            assert!(std::ptr::eq(
+                index.pool_output(&d(0xA1)).unwrap(),
+                &tx.output_boxes[1]
+            ));
+            assert!(index.pool_output(&d(0x21)).is_none());
+        }
+        drop(index);
+        let tip = TestTip::new();
+        let utxo = FakeUtxo::empty();
+        let probe = ViewRecordingProbe::new(tx_bytes(2), d(0xA1), None);
+        let ok = mp.recheck_ids(Instant::now(), &tip.view(&utxo), &probe, &ids);
+        assert!(ok.is_empty());
+        assert_eq!(probe.saw_input.get(), Some(true));
+        assert_eq!(probe.saw_data.get(), Some(true));
+
+        let failing = ViewRecordingProbe::new(tx_bytes(2), d(0xA1), Some(producer_bytes));
+        let actions = mp.recheck_ids(Instant::now(), &tip.view(&utxo), &failing, &ids);
+        assert_eq!(evicted_ids(&actions), vec![d(1)]);
+        assert_eq!(failing.saw_input.get(), Some(false));
+        assert_eq!(failing.saw_data.get(), Some(false));
+        assert!(mp.contains(&d(2)));
+        mp.pool().check_invariants();
+    }
+}

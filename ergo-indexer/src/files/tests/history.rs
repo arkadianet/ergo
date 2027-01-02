@@ -130,6 +130,24 @@ fn deep_pages_and_live_removals_agree_across_a_merge_and_a_rollback() -> Result<
         assert_eq!(index.seal(durable, 200, false, applied)?, GROUP);
     }
     let two = index.view();
+    #[cfg(unix)]
+    {
+        // The second run is needed to resolve the last box in the first
+        // run. An earlier spend and a box created in the tail must not
+        // touch it. A failed seek must never look like an unspent box.
+        let generation = two.prefix().generation().unwrap();
+        let run = generation.manifest().runs()[1];
+        let file = std::fs::File::open(dir.path().join(run.name()))?;
+        let root = u64::from(generation.header(run)?.root) * ergo_storage::PAGE as u64;
+        ergo_storage::power::unreadable::during(&file, &[root], || {
+            assert_eq!(two.spent(0)?, Some((1, 0)));
+            assert!(two.spent(u64::from(GROUP - 1)).is_err());
+            assert_eq!(two.spent(u64::from(end - 1))?, None);
+            check_spend_page(&two, &[0, 1, 0, u64::from(end - 1), u64::from(end - 1)])?;
+            assert!(two.visit_spends(&[510, 511], |_, _, _| Ok(())).is_err());
+            Ok(())
+        })?;
+    }
     let merge = index.next_merge()?.unwrap();
     index.publish_merge(merge.build()?, durable, 200, applied)?;
     let merged = index.view();
@@ -137,8 +155,32 @@ fn deep_pages_and_live_removals_agree_across_a_merge_and_a_rollback() -> Result<
     index.collect()?;
     for view in [&ram, &two, &merged] {
         check_lists(view, end)?;
+        let mut page: Vec<_> = (370..=580).rev().collect();
+        page.extend([0, 1, 0, 1, 511, 512, 512, 511, 1023, 1024]);
+        page.extend(1025..u64::from(end));
+        check_spend_page(view, &page)?;
+        // One adjacent group straddles the last sealed spend, visits
+        // newer spends twice, and includes the still-live output.
+        let mut end_group: Vec<u64> = (1020..u64::from(end)).collect();
+        end_group.extend((1020..u64::from(end)).rev());
+        end_group.extend([1020, 1021, 1021, 1020, 1021, 1022, 1023, 1024]);
+        check_spend_page(view, &end_group)?;
         let mut lookup = view.lookup();
-        for number in [0, 510, 511, 512, 1023, 1024, u64::from(end) - 1] {
+        // Keep the same lookup while crossing directory and tail
+        // boundaries in both directions and changing number spaces.
+        for number in [
+            0,
+            510,
+            511,
+            512,
+            1023,
+            1024,
+            u64::from(end) - 1,
+            1023,
+            512,
+            511,
+            0,
+        ] {
             let tx = lookup.transaction(number)?.unwrap();
             let output = lookup.output(number)?.unwrap();
             assert_eq!(tx.first_box, number);
@@ -158,8 +200,27 @@ fn deep_pages_and_live_removals_agree_across_a_merge_and_a_rollback() -> Result<
         }
         assert!(lookup.output(u64::from(end))?.is_none());
         assert!(lookup.transaction(u64::MAX)?.is_none());
+        assert_eq!(lookup.output(512)?, view.lookup().output(512)?);
+        assert_eq!(lookup.transaction(511)?, view.lookup().transaction(511)?);
     }
     check_lists(&index.view(), end - 1)?;
+    check_spend_page(&index.view(), &[u64::from(end - 3), u64::from(end - 2)])?;
+    Ok(())
+}
+
+fn check_spend_page(view: &View, numbers: &[u64]) -> Result<()> {
+    let mut got = vec![];
+    view.visit_spends(numbers, |slot, tx, ordinal| {
+        got.push((slot, tx, ordinal));
+        Ok(())
+    })?;
+    let mut expected = vec![];
+    for (slot, &number) in numbers.iter().enumerate() {
+        if let Some((tx, ordinal)) = view.spent(number)? {
+            expected.push((slot, tx, ordinal));
+        }
+    }
+    assert_eq!(got, expected);
     Ok(())
 }
 

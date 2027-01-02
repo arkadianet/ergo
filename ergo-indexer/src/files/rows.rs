@@ -1,7 +1,7 @@
 //! Tag and value codecs shared by projection and queries. Keys sort in
 //! byte order. A present empty value is different from a removal.
 use super::{invalid, Id};
-use ergo_storage::wire::{put_blob, put_var, Cursor};
+use ergo_storage::wire::{put_blob, put_var, var_len, Cursor};
 use std::io::Result;
 
 pub const BOX_ID: u8 = 0x01;
@@ -21,26 +21,31 @@ pub const BALANCE: u8 = 0x26;
 pub const METADATA: u8 = 0x27;
 
 pub fn key(tag: u8, id: &[u8]) -> Vec<u8> {
-    let mut key = Vec::with_capacity(id.len() + 1);
+    key_with_suffix(tag, id, 0)
+}
+
+fn key_with_suffix(tag: u8, id: &[u8], suffix: usize) -> Vec<u8> {
+    let mut key = Vec::with_capacity(1 + id.len() + suffix);
     key.push(tag);
     key.extend_from_slice(id);
     key
 }
 
 pub fn list(tag: u8, id: &[u8], n: u64) -> Vec<u8> {
-    let mut out = key(tag, id);
+    // Token history has an extra ordinal after the box number.
+    let mut out = key_with_suffix(tag, id, 8 + usize::from(tag == TOKEN));
     out.extend_from_slice(&n.to_be_bytes());
     out
 }
 
 pub fn by_id(tag: u8, id: &Id, number: u64) -> Vec<u8> {
-    let mut out = key(tag, &id[..8]);
+    let mut out = key_with_suffix(tag, &id[..8], var_len(number));
     put_var(&mut out, number);
     out
 }
 
 pub fn balance(address: &Id, token: &Id) -> Vec<u8> {
-    let mut out = key(BALANCE, address);
+    let mut out = key_with_suffix(BALANCE, address, token.len());
     out.extend_from_slice(token);
     out
 }
@@ -82,7 +87,22 @@ pub struct LiveBox {
 
 impl LiveBox {
     pub fn encode(&self) -> Vec<u8> {
-        let mut bytes = amount(self.number);
+        let size = var_len(self.number)
+            + var_len(self.value)
+            + var_len(self.inclusion.into())
+            + var_len(self.creation.into())
+            + var_len(self.length.into())
+            + self.address.len()
+            + 1
+            + self.template.as_ref().map_or(0, |id| id.len())
+            + var_len(self.tokens.len() as u64)
+            + self
+                .tokens
+                .iter()
+                .map(|(k, n)| k.len() + var_len(*n))
+                .sum::<usize>();
+        let mut bytes = Vec::with_capacity(size);
+        put_var(&mut bytes, self.number);
         put_var(&mut bytes, self.value);
         put_var(&mut bytes, self.inclusion.into());
         put_var(&mut bytes, self.creation.into());
@@ -135,7 +155,9 @@ impl LiveBox {
     }
 
     pub fn rent_value(&self, id: &Id) -> Vec<u8> {
-        let mut bytes = id.to_vec();
+        let mut bytes =
+            Vec::with_capacity(id.len() + var_len(self.value) + var_len(self.length.into()));
+        bytes.extend_from_slice(id);
         put_var(&mut bytes, self.value);
         put_var(&mut bytes, self.length.into());
         bytes
@@ -151,7 +173,8 @@ pub struct Balance {
 
 impl Balance {
     pub fn encode(self) -> Vec<u8> {
-        let mut bytes = amount(self.amount);
+        let mut bytes = Vec::with_capacity(var_len(self.amount) + 12);
+        put_var(&mut bytes, self.amount);
         bytes.extend_from_slice(&self.first_box.to_be_bytes());
         bytes.extend_from_slice(&self.ordinal.to_be_bytes());
         bytes

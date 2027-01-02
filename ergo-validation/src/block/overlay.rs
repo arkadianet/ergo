@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use ergo_primitives::digest::Digest32;
+use ergo_primitives::writer::VlqWriter;
 use ergo_ser::ergo_box::ErgoBox;
 use ergo_ser::transaction::Transaction;
 
@@ -29,14 +30,27 @@ impl<'a> BlockUtxoOverlay<'a> {
     /// ids cannot be derived contribute no outputs; block validation rejects
     /// such a transaction before its outputs could matter.
     pub(super) fn new(base: &'a dyn UtxoView, transactions: &[Transaction]) -> Self {
+        // Both ID routines reset the writer. Reuse small encodings, but
+        // release large buffers before growing the output map. This is a
+        // retention threshold only, never a limit on the bytes accepted.
+        const REUSE: usize = 1024;
+        let mut scratch = VlqWriter::new();
         let mut block_outputs = HashMap::new();
         let mut outputs_by_tx = Vec::with_capacity(transactions.len());
         for tx in transactions {
             let mut ids = Vec::with_capacity(tx.output_candidates.len());
-            if let Ok(tx_id) = ergo_ser::transaction::transaction_id(tx) {
+            let tx_id = ergo_ser::transaction::transaction_id_with(&mut scratch, tx);
+            if tx_id.is_err() || scratch.len() > REUSE {
+                scratch = VlqWriter::new();
+            }
+            if let Ok(tx_id) = tx_id {
                 for (idx, output) in tx.output_candidates.iter().enumerate() {
                     let ergo_box = ErgoBox::new(output.clone(), tx_id, idx as u16);
-                    if let Ok(box_id) = ergo_box.box_id() {
+                    let box_id = ergo_ser::ergo_box::box_id_with(&mut scratch, &ergo_box);
+                    if box_id.is_err() || scratch.len() > REUSE {
+                        scratch = VlqWriter::new();
+                    }
+                    if let Ok(box_id) = box_id {
                         ids.push(box_id);
                         block_outputs.insert(box_id, ergo_box);
                     }
@@ -51,6 +65,16 @@ impl<'a> BlockUtxoOverlay<'a> {
             applied_outputs: HashSet::new(),
             spent_in_block: HashSet::new(),
         }
+    }
+
+    pub(super) fn output_count(&self) -> usize {
+        self.block_outputs.len()
+    }
+
+    /// IDs derived while creating the overlay, in output order. An
+    /// output that failed to serialize contributes no ID.
+    pub(super) fn output_ids(&self, index: usize) -> &[Digest32] {
+        &self.outputs_by_tx[index]
     }
 
     /// The values the transactions of the block share, for the same

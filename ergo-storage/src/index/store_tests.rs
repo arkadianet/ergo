@@ -167,6 +167,43 @@ fn size_reads_only_published_files_and_never_changes_damaged_copies() -> Result<
     Ok(())
 }
 
+fn verify_numbers(g: &Generation) -> Result<()> {
+    let dirs = g.manifest().directories();
+    for boxes in [false, true] {
+        for n in 0..1024 {
+            let d = g.by_number(n, boxes)?;
+            assert_eq!(d, dirs[(n / 512) as usize]);
+            assert_eq!(g.header(d)?.span, span(d.first));
+        }
+        for bad in [1024, u64::MAX] {
+            assert!(g.by_number(bad, boxes).is_err());
+        }
+    }
+    for &d in &g.manifest().files {
+        let h = g.header(d)?;
+        assert_eq!(
+            (h.kind, h.span.first, h.span.last),
+            (d.kind, d.first, d.last)
+        );
+        // Keeping the same family and starting height is insufficient.
+        let other = if d.kind == Kind::Directory {
+            g.manifest().runs()[0]
+        } else {
+            dirs[0]
+        };
+        assert!(g
+            .header(Descriptor {
+                seal: other.seal,
+                ..d
+            })
+            .is_err());
+        for first in [0, 2, u32::MAX] {
+            assert!(g.header(Descriptor { first, ..d }).is_err());
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn readers_pin_their_generation_and_the_store_lock_until_the_last_drop() -> Result<()> {
     let tmp = tempdir()?;
@@ -174,12 +211,8 @@ fn readers_pin_their_generation_and_the_store_lock_until_the_last_drop() -> Resu
     let mut s = Store::open(dir, anchor(1400), applied)?;
     s.publish(empty(), anchor(1400), 200, applied)?;
     let m = two_groups(&mut s)?;
-    let d2 = m.files[1];
     let r2 = m.files[3];
     let old = s.publish(m.clone(), anchor(1400), 200, applied)?;
-    assert_eq!(old.by_number(512, true)?, d2);
-    assert_eq!(old.by_number(511, false)?, m.files[0]);
-    assert!(old.by_number(1024, true).is_err());
     let m = merge_pair(&mut s, m)?;
     let combined = m.files[2];
     let new = s.publish(m, anchor(1400), 200, applied)?;
@@ -187,6 +220,8 @@ fn readers_pin_their_generation_and_the_store_lock_until_the_last_drop() -> Resu
     s.collect()?;
     assert!(s.temporary(77).exists());
     verify(&old)?;
+    verify_numbers(&old)?;
+    verify_numbers(&new)?;
     assert!(old.read(combined).is_err());
     assert!(new.read(r2).is_err());
     drop(old);
@@ -199,6 +234,7 @@ fn readers_pin_their_generation_and_the_store_lock_until_the_last_drop() -> Resu
     let reopened = Store::open(dir, anchor(1400), applied)?;
     assert!(!reopened.temporary(77).exists());
     verify(&reopened.current().unwrap())?;
+    verify_numbers(&reopened.current().unwrap())?;
     Ok(())
 }
 

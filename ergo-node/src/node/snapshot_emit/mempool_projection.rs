@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use ergo_api::types::{
-    ApiMempoolTransaction, ApiMempoolTransactions, ApiTxSource, ApiWeightFunction,
+    hex32, ApiMempoolTransaction, ApiMempoolTransactions, ApiTxSource, ApiWeightFunction,
 };
 use ergo_mempool::types::TxSource;
 use ergo_mempool::Mempool;
@@ -34,7 +34,7 @@ pub(super) fn project_mempool_transactions(
                 TxSource::DemotedFromBlock => ApiTxSource::DemotedFromBlock,
             };
             ApiMempoolTransaction {
-                tx_id: hex::encode(entry.tx_id.as_bytes()),
+                tx_id: hex32(entry.tx_id.as_bytes()),
                 fee_nano_erg: entry.fee,
                 fee_per_byte_nano_erg: if entry.size_bytes > 0 {
                     entry.fee / entry.size_bytes as u64

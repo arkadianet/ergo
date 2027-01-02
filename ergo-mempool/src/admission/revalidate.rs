@@ -14,7 +14,7 @@ use ergo_ser::ergo_box::ErgoBox;
 use ergo_validation::{TxValidationCtx, TxValidationRules};
 
 use crate::invalidation::{InvalidationCache, InvalidationReason};
-use crate::overlay::PoolUtxoOverlay;
+use crate::overlay::{PoolOutputs, PoolUtxoOverlay};
 use crate::types::TxId;
 
 use super::context::{TipContext, ValidationErr, Validator};
@@ -26,12 +26,22 @@ use super::context::{TipContext, ValidationErr, Validator};
 /// machinery (the tx is already in the pool). Returns the cost the validator
 /// actually consumed (available on BOTH the `Ok` and `Err` paths so the caller
 /// charges it to its per-pass budget regardless of verdict) together with the
-/// pass/fail verdict. `pool_outputs` is built ONCE per pass by the caller —
-/// `OrderedPool::output_map` is O(pool), so it must not be rebuilt per tx.
+/// pass/fail verdict. Callers with a snapshot can supply the output map
+/// directly. The live recheck passes borrow the pool instead.
 pub fn revalidate_pooled<V: Validator>(
     tx_bytes: &[u8],
     tip_ctx: &TipContext<'_>,
     pool_outputs: &HashMap<Digest32, ErgoBox>,
+    max_tx_cost: u64,
+    validator: &V,
+) -> (u64, Result<(), ValidationErr>) {
+    revalidate_with_outputs(tx_bytes, tip_ctx, pool_outputs, max_tx_cost, validator)
+}
+
+pub(crate) fn revalidate_with_outputs<V: Validator>(
+    tx_bytes: &[u8],
+    tip_ctx: &TipContext<'_>,
+    pool_outputs: &dyn PoolOutputs,
     max_tx_cost: u64,
     validator: &V,
 ) -> (u64, Result<(), ValidationErr>) {

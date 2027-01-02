@@ -419,14 +419,15 @@ pub(crate) struct NodeState {
         (u64, usize),
         std::sync::Arc<ergo_api::types::ApiReorgHistory>,
     )>,
-    /// The pool's outputs and spent inputs as last published, with the pool
-    /// revision they were copied at.
+    /// Revision-dependent parts of the last published pool snapshot.
     pub(super) pool_overlays: Option<(u64, PoolOverlays)>,
 }
 
-/// What a snapshot shows of the pool's boxes.
+/// The snapshot and the next unchanged tick share the same allocations.
 #[derive(Clone)]
 pub(super) struct PoolOverlays {
+    pub(super) full_txs:
+        std::sync::Arc<Vec<(ergo_primitives::digest::Digest32, std::sync::Arc<[u8]>)>>,
     pub(super) outputs: std::sync::Arc<
         std::collections::HashMap<ergo_primitives::digest::Digest32, ergo_ser::ergo_box::ErgoBox>,
     >,

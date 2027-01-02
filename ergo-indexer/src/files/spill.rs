@@ -174,11 +174,15 @@ impl Spill {
         base: Tip,
         layers: impl Iterator<Item = &'a Layer> + Clone,
     ) -> Result<Arc<Self>> {
-        let (db, mut tips) = if let Some(spill) = old {
-            (spill.db.clone(), spill.tips.clone())
+        let (db, prior) = if let Some(spill) = old {
+            (spill.db.clone(), spill.tips.as_slice())
         } else {
-            (Self::temporary(dir)?, Vec::new())
+            (Self::temporary(dir)?, &[][..])
         };
+        // Every append extends the pinned prefix. Leave space for the
+        // incoming batch when copying the old tips, even for one block.
+        let mut tips = Vec::with_capacity(prior.len() + layers.size_hint().0);
+        tips.extend_from_slice(prior);
         let txn = Self::begin_write(&db, old)?;
         {
             let mut rows = txn.open_table(ROWS).map_err(Error::other)?;

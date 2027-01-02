@@ -43,7 +43,4 @@ pub use peers::*;
 pub use status::*;
 pub use voting::*;
 
-/// Hex-encode a 32-byte id without the `0x` prefix.
-pub fn hex32(bytes: &[u8; 32]) -> String {
-    hex::encode(bytes)
-}
+pub use ergo_rest_json::encode::hex32;

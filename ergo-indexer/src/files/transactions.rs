@@ -2,17 +2,12 @@
 //! transaction fields except the data input IDs. Coalesce just those
 //! ranges across a page, keeping the full fallback for older encodings.
 use super::{
-    decode, inspect_transaction, invalid, Anchor, Id, Piece, Snapshot, TransactionLocation, View,
+    decode, inspect_transaction, invalid, lookup::Row, Anchor, Id, Piece, Snapshot,
+    TransactionLocation, View,
 };
 use ergo_indexer_types::{BoxId, IndexedTxDto, TxId};
 use ergo_primitives::reader::VlqReader;
 use std::io::Result;
-
-enum Layout {
-    Empty,
-    Data,
-    Whole,
-}
 
 fn data_inputs(bytes: &[u8]) -> Result<Vec<BoxId>> {
     let mut r = VlqReader::new(bytes);
@@ -34,106 +29,160 @@ fn small(n: u32) -> Result<i32> {
         .map_err(|_| invalid("transaction field out of range"))
 }
 
-impl View {
-    fn transaction_rows(
-        &self,
-        snapshot: &impl Snapshot,
-        rows: Vec<TransactionLocation>,
-    ) -> Result<Vec<IndexedTxDto>> {
-        let mut pieces = Vec::new();
-        let mut layouts = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let (layout, bytes) = match row.transaction.positions(row.bytes.start)? {
-                Some(p) if p.data_inputs.len() == 1 => {
-                    layouts.push(Layout::Empty);
-                    continue;
-                }
-                Some(p) => (Layout::Data, p.data_inputs),
-                None => (Layout::Whole, row.bytes.clone()),
-            };
-            layouts.push(layout);
-            pieces.push(Piece {
-                block: Anchor {
-                    height: row.body.height,
-                    head: row.body.head,
-                },
-                bytes,
-            });
+// Direct rows borrow their directory entries during projection. Keep
+// an owned copy only if reading the original transaction is necessary.
+enum Layout {
+    Ready(IndexedTxDto),
+    Data(IndexedTxDto),
+    Whole(TransactionLocation),
+}
+
+fn output_numbers(first: u64, count: usize, next: u64) -> Result<Vec<i64>> {
+    let end = first
+        .checked_add(count as u64)
+        .filter(|&n| n <= next)
+        .ok_or_else(|| invalid("transaction outputs outside index"))?;
+    // The last number bounds every output, even at i64::MAX.
+    if first < end {
+        number(end - 1)?;
+    }
+    Ok((first..end).map(|n| n as i64).collect())
+}
+
+fn project(row: Row<'_>, next_box: u64, data_inputs: Vec<BoxId>) -> Result<IndexedTxDto> {
+    let tx = row.transaction;
+    // The first block has no indexed predecessor. Subsequent
+    // protocol-genesis spends keep their zero placeholder.
+    let genesis = row.body.height == 1;
+    let mut input_nums = Vec::with_capacity(if genesis { 0 } else { tx.inputs.len() });
+    for input in &tx.inputs {
+        if input.number != 0 && input.number >= row.first_box {
+            return Err(invalid("transaction input refers to a later output"));
         }
-        let mut values = snapshot.pieces(&pieces)?.into_iter();
-        if values.len() != pieces.len() {
+        if !genesis {
+            input_nums.push(number(input.number)?);
+        }
+    }
+    Ok(IndexedTxDto {
+        id: TxId::from_bytes(tx.id),
+        index_in_block: small(row.ordinal)?,
+        height: small(row.body.height)?,
+        size: small(tx.api_len)?,
+        global_index: number(row.number)?,
+        input_nums,
+        output_nums: output_numbers(row.first_box, tx.outputs.len(), next_box)?,
+        data_inputs,
+    })
+}
+
+struct Page {
+    next_box: u64,
+    rows: Vec<Layout>,
+    pieces: Vec<Piece>,
+}
+
+impl Page {
+    fn new(next_box: u64, count: usize) -> Self {
+        Self {
+            next_box,
+            rows: Vec::with_capacity(count),
+            pieces: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, row: Row<'_>) -> Result<()> {
+        let block = Anchor {
+            height: row.body.height,
+            head: row.body.head,
+        };
+        let layout = match row.transaction.positions(row.bytes.start)? {
+            Some(p) if p.data_inputs.len() == 1 => {
+                Layout::Ready(project(row, self.next_box, Vec::new())?)
+            }
+            Some(p) => {
+                self.pieces.push(Piece {
+                    block,
+                    bytes: p.data_inputs,
+                });
+                Layout::Data(project(row, self.next_box, Vec::new())?)
+            }
+            None => {
+                self.pieces.push(Piece {
+                    block,
+                    bytes: row.bytes.clone(),
+                });
+                Layout::Whole(row.into_location())
+            }
+        };
+        self.rows.push(layout);
+        Ok(())
+    }
+
+    fn finish(self, snapshot: &impl Snapshot) -> Result<Vec<IndexedTxDto>> {
+        let mut values = snapshot.pieces(&self.pieces)?.into_iter();
+        if values.len() != self.pieces.len() {
             return Err(invalid("missing transaction pieces"));
         }
+        drop(self.pieces);
         let mut next = || {
             values
                 .next()
                 .ok_or_else(|| invalid("missing transaction range"))
         };
-        rows.into_iter()
-            .zip(layouts)
-            .map(|(row, layout)| {
-                let tx = row.transaction;
-                let data_inputs = match layout {
-                    Layout::Empty => Vec::new(),
-                    Layout::Data => data_inputs(&next()?)?,
-                    Layout::Whole => {
-                        inspect_transaction(&next()?, row.body.version, &row.body.head, &tx)?
-                            .data_inputs
-                            .into_iter()
-                            .map(|di| di.box_id)
-                            .collect()
-                    }
-                };
-                let end = row
-                    .first_box
-                    .checked_add(tx.outputs.len() as u64)
-                    .filter(|&n| n <= self.tip().next_box)
-                    .ok_or_else(|| invalid("transaction outputs outside index"))?;
-                if tx
-                    .inputs
-                    .iter()
-                    .any(|i| i.number != 0 && i.number >= row.first_box)
-                {
-                    return Err(invalid("transaction input refers to a later output"));
+        self.rows
+            .into_iter()
+            .map(|layout| match layout {
+                Layout::Ready(tx) => Ok(tx),
+                Layout::Data(mut tx) => {
+                    tx.data_inputs = data_inputs(&next()?)?;
+                    Ok(tx)
                 }
-                Ok(IndexedTxDto {
-                    id: TxId::from_bytes(tx.id),
-                    index_in_block: small(row.ordinal)?,
-                    height: small(row.body.height)?,
-                    size: small(tx.api_len)?,
-                    global_index: number(row.number)?,
-                    // The first block has no indexed predecessor. Subsequent
-                    // protocol-genesis spends keep their zero placeholder.
-                    input_nums: if row.body.height == 1 {
-                        Vec::new()
-                    } else {
-                        tx.inputs
-                            .iter()
-                            .map(|i| number(i.number))
-                            .collect::<Result<_>>()?
-                    },
-                    output_nums: (row.first_box..end).map(number).collect::<Result<_>>()?,
-                    data_inputs,
-                })
+                Layout::Whole(row) => {
+                    let data = inspect_transaction(
+                        &next()?,
+                        row.body.version,
+                        &row.body.head,
+                        &row.transaction,
+                    )?
+                    .data_inputs
+                    .into_iter()
+                    .map(|di| di.box_id)
+                    .collect();
+                    project(
+                        Row {
+                            body: row.body,
+                            number: row.number,
+                            ordinal: row.ordinal,
+                            first_box: row.first_box,
+                            bytes: row.bytes,
+                            transaction: &row.transaction,
+                        },
+                        self.next_box,
+                        data,
+                    )
+                }
             })
             .collect()
     }
+}
 
+impl View {
     pub fn transactions(
         &self,
         snapshot: &impl Snapshot,
         numbers: &[u64],
     ) -> Result<Vec<IndexedTxDto>> {
         let mut lookup = self.lookup();
-        let rows = numbers
-            .iter()
-            .map(|&n| {
+        let mut page = Page::new(self.tip().next_box, numbers.len());
+        for &n in numbers {
+            page.push(
                 lookup
-                    .transaction(n)?
-                    .ok_or_else(|| invalid("unknown transaction number"))
-            })
-            .collect::<Result<_>>()?;
-        self.transaction_rows(snapshot, rows)
+                    .row(n)?
+                    .ok_or_else(|| invalid("unknown transaction number"))?,
+            )?;
+        }
+        drop(lookup);
+        page.finish(snapshot)
     }
 
     pub fn transaction_by_id(
@@ -141,16 +190,35 @@ impl View {
         snapshot: &impl Snapshot,
         id: &Id,
     ) -> Result<Option<IndexedTxDto>> {
-        let Some(row) = self.lookup().transaction_by_id(id)? else {
+        let Some(page) = self.lookup().match_transaction(id, |row| {
+            let mut page = Page::new(self.tip().next_box, 1);
+            page.push(row)?;
+            Ok(page)
+        })?
+        else {
             return Ok(None);
         };
-        Ok(self.transaction_rows(snapshot, vec![row])?.pop())
+        Ok(page.finish(snapshot)?.pop())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn output_ranges_check_both_the_view_and_the_last_representable_number() -> Result<()> {
+        let max = i64::MAX as u64;
+        assert_eq!(
+            output_numbers(max - 1, 2, max + 1)?,
+            [i64::MAX - 1, i64::MAX]
+        );
+        assert!(output_numbers(max, 2, max + 2).is_err());
+        assert!(output_numbers(max, 1, max).is_err());
+        assert!(output_numbers(u64::MAX, 1, u64::MAX).is_err());
+        assert!(output_numbers(u64::MAX, 0, u64::MAX)?.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn data_input_count_must_match_the_entire_range() {
         let mut field = vec![2];

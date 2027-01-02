@@ -63,39 +63,54 @@ fn read_tip_n_bits(state: &NodeState, id: &[u8; 32], height: u32, which: &str) -
 /// cause rather than silently reported as the same zeroed shape a genuinely
 /// empty chain would produce, which would otherwise mask the fault as
 /// "nothing committed yet".
-fn header_meta_or_default(
+fn read_tip_meta(
     state: &NodeState,
     id: &[u8; 32],
     height: u32,
     which: &str,
-) -> ([u8; 32], u64, Vec<u8>) {
+) -> Option<([u8; 32], u64, Vec<u8>)> {
     if height == 0 {
-        return ([0u8; 32], 0, Vec::new());
+        return Some(Default::default());
     }
     match state.store.get_header_meta(id) {
-        Ok(Some(m)) => (m.parent_id, m.timestamp, m.cumulative_score),
+        Ok(Some(m)) => Some((m.parent_id, m.timestamp, m.cumulative_score)),
         Ok(None) => {
             tracing::error!(
                 which,
                 "snapshot: tip header meta absent; reporting zeroed defaults"
             );
-            ([0u8; 32], 0, Vec::new())
+            None
         }
         Err(e) => {
             tracing::error!(error = %e, which, "snapshot: tip header meta read failed; reporting zeroed defaults");
-            ([0u8; 32], 0, Vec::new())
+            None
         }
     }
+}
+
+/// Fetch once when the header and applied block are the same tip. Retry
+/// a failed lookup independently for the full block, as for distinct tips.
+fn read_tip_pair<T: Clone>(
+    header: (&[u8; 32], u32),
+    full: (&[u8; 32], u32),
+    mut read: impl FnMut(&[u8; 32], u32, &str) -> Option<T>,
+) -> (Option<T>, Option<T>) {
+    let header_value = read(header.0, header.1, "best_header");
+    let full_value = match &header_value {
+        Some(value) if header == full => Some(value.clone()),
+        _ => read(full.0, full.1, "best_full_block"),
+    };
+    (header_value, full_value)
 }
 
 /// Build the operator-API snapshot once per sync_tick.
 ///
 /// Bounded work: collects connected peers (capped naturally by socket
 /// count), reads `chain_state()` + `root_digest()` (already on the hot
-/// path for the heartbeat above), one `get_header_meta` lookup each for
-/// the best-header and best-full-block tips, a priority-ordered mempool
-/// walk capped by `MempoolConfig::max_pool_size`, and the recent-blocks
-/// tail. Its cache tracks the full-block tip and AD proof cleanup so
+/// path for the heartbeat above), one metadata and difficulty read per
+/// distinct tip, a priority-ordered mempool walk capped by
+/// `MempoolConfig::max_pool_size`, and the recent-blocks tail. Its
+/// cache tracks the full-block tip and AD proof cleanup so
 /// steady-state ticks need no additional section reads.
 pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
     let now_unix_ms = unix_now_ms();
@@ -106,35 +121,19 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
     let cs_best_header_height = cs.best_header_height;
     let cs_best_full_block_height = cs.best_full_block_height;
 
-    let (best_header_parent, best_header_ts, best_header_score) = header_meta_or_default(
-        state,
-        &cs_best_header_id,
-        cs_best_header_height,
-        "best_header",
-    );
-    let (best_full_parent, best_full_ts, best_full_block_score) = header_meta_or_default(
-        state,
-        &cs_best_full_block_id,
-        cs_best_full_block_height,
-        "best_full_block",
-    );
-    // Difficulty surface: HeaderMeta doesn't carry `n_bits`, so deserialize
-    // each tip header for it. Height 0 = no tip yet (legit 0); for a real
-    // tip a failure is a store/serializer fault, logged with its cause, and
-    // `None` tells the publisher to carry the last-known value forward
-    // (never a synthetic 0).
-    let best_header_n_bits = read_tip_n_bits(
-        state,
-        &cs_best_header_id,
-        cs_best_header_height,
-        "best_header",
-    );
-    let best_full_block_n_bits = read_tip_n_bits(
-        state,
-        &cs_best_full_block_id,
-        cs_best_full_block_height,
-        "best_full_block",
-    );
+    let header = (&cs_best_header_id, cs_best_header_height);
+    let full = (&cs_best_full_block_id, cs_best_full_block_height);
+    let (header_meta, full_meta) = read_tip_pair(header, full, |id, height, name| {
+        read_tip_meta(state, id, height, name)
+    });
+    let (best_header_parent, best_header_ts, best_header_score) = header_meta.unwrap_or_default();
+    let (best_full_parent, best_full_ts, best_full_block_score) = full_meta.unwrap_or_default();
+    // HeaderMeta does not include n_bits. Keep difficulty lookups independent
+    // so the publisher can carry forward a prior value on a read failure.
+    let (best_header_n_bits, best_full_block_n_bits) =
+        read_tip_pair(header, full, |id, height, name| {
+            read_tip_n_bits(state, id, height, name)
+        });
     // Ergo genesis is height 1 in HEADER_CHAIN_INDEX (h=0 is never written —
     // see `rewrite_best_chain_into_index` walk terminating at cur_height == 1).
     // Matches Scala's chain numbering. A NiPoPoW-bootstrapped store does not
@@ -205,8 +204,11 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
     // is layered on here at serve-build time. Returns the same Arc
     // untouched when no block in the window has a recorded deliverer (the
     // steady-state synced case), so the common path stays allocation-free.
-    let recent_blocks =
-        recent_blocks::merge_delivered_by(recent_blocks_committed, &state.first_deliverer_ring);
+    let recent_blocks = recent_blocks::with_deliverers(
+        recent_blocks_committed,
+        &state.first_deliverer_ring,
+        state.recent_blocks_cache.as_mut(),
+    );
     let download_window = state.coordinator.sync_state().download_window() as u32;
     let pending_blocks = state.coordinator.sync_state().pending_count() as u32;
     let headers_chain_synced = state.coordinator.sync_state().headers_chain_synced();
@@ -256,8 +258,8 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
         }
     });
 
-    let peer_count = state.peer_manager.connected_peers().count() as u32;
     let peers_vec: Vec<&ergo_p2p::peer::PeerInfo> = state.peer_manager.connected_peers().collect();
+    let peer_count = peers_vec.len() as u32;
     // Most-recent peer message: convert each peer's `last_seen` Instant to
     // wall-clock by subtracting from `now_unix_ms`. 0 if no peers.
     let last_seen_message_unix_ms = peers_vec
@@ -298,12 +300,23 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
             let overlays = PoolOverlays {
                 outputs: Arc::new(state.mempool.pool_output_overlay()),
                 inputs: Arc::new(state.mempool.pool_input_overlay()),
+                // Admission, removal and priority changes all advance
+                // the revision. The age fields above still refresh on
+                // every tick, even when this ordered list is unchanged.
+                full_txs: Arc::new(
+                    state
+                        .mempool
+                        .iter_transactions()
+                        .map(|entry| (entry.tx_id, entry.bytes.clone()))
+                        .collect(),
+                ),
             };
             state.pool_overlays = Some((pool_revision, overlays.clone()));
             overlays
         }
     };
     let PoolOverlays {
+        full_txs: pool_full_txs,
         outputs: pool_outputs,
         inputs: pool_inputs,
     } = overlays;
@@ -370,18 +383,6 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
     let banned_ips: Arc<Vec<std::net::IpAddr>> =
         Arc::new(state.peer_manager.currently_banned_ips(now));
 
-    // Full-tx bytes in priority order: (tx_id, serialized bytes) per
-    // pool entry. Drives the unconfirmed full-tx endpoints
-    // (`/transactions/unconfirmed?offset=&limit=`, `byTransactionId/{id}`).
-    // `Arc<[u8]>` is shared with the mempool's own Entry, so no copy here.
-    let pool_full_txs: Arc<Vec<(ergo_primitives::digest::Digest32, Arc<[u8]>)>> = Arc::new(
-        state
-            .mempool
-            .iter_transactions()
-            .map(|entry| (entry.tx_id, entry.bytes.clone()))
-            .collect(),
-    );
-
     // Active protocol parameters at the current full-block tip.
     // Read from `StateStore`'s in-memory cache, kept synchronously
     // consistent with `chain_state.best_full_block_height` by the apply
@@ -431,7 +432,10 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
                     .map(|(_, id, ..)| id.clone())
                     .unwrap_or_default(),
                 recent: &recent_tuples,
-                peers: peers_vec.iter().map(|p| p.addr.to_string()).collect(),
+                peers: peers_vec
+                    .iter()
+                    .map(|p| super::event_feed::peer_key(p.addr))
+                    .collect(),
                 indexer_status,
                 sync_wedged: sync_wedged
                     .as_ref()
@@ -440,7 +444,7 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
                     sh.snapshot_active()
                         .map(|d| (d.kind.to_string(), d.height, d.ours, d.theirs))
                 }),
-                reorg_enrichment: state.last_reorg_enrichment.clone(),
+                reorg_enrichment: state.last_reorg_enrichment.as_ref(),
             },
         );
         for r in tick_reorgs {
@@ -616,4 +620,102 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
     if let Some(pub_) = state.snapshot_publisher.as_mut() {
         pub_.publish(parts);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pool_payloads_follow_revision_while_ages_refresh_each_tick() {
+    use crate::snapshot::SnapshotPublisher;
+    use ergo_api::types::{ApiInfo, ApiWeightFunction};
+    use ergo_mempool::{types::TxSource, Entry};
+    use ergo_primitives::digest::Digest32;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = crate::node::tests::make_state(&dir.path().join("state.redb"));
+    let publisher = SnapshotPublisher::new(
+        ApiInfo {
+            agent_name: String::new(),
+            node_name: String::new(),
+            network: "mainnet".into(),
+            version: String::new(),
+            started_at_unix_ms: 0,
+            uptime_seconds: 0,
+            target_block_interval_ms: 120_000,
+        },
+        Instant::now(),
+        ApiWeightFunction::Cost,
+    );
+    let handle = publisher.handle();
+    state.snapshot_publisher = Some(publisher);
+    let id = |n| Digest32::from_bytes([n; 32]);
+    let entry = |n| {
+        Entry::new(
+            id(n),
+            Arc::from([n]),
+            vec![],
+            vec![],
+            vec![],
+            1_000_000,
+            u64::from(n),
+            1,
+            500,
+            TxSource::Api,
+        )
+    };
+    state.mempool.pool_mut().insert(entry(1)).unwrap();
+    state.mempool.pool_mut().insert(entry(2)).unwrap();
+    let now = Instant::now();
+    publish_snapshot(&mut state, now);
+    let first = handle.load_full();
+    publish_snapshot(&mut state, now + Duration::from_secs(1));
+    let next = handle.load_full();
+    assert!(Arc::ptr_eq(&first.pool_full_txs, &next.pool_full_txs));
+    assert_eq!(
+        next.mempool_transactions.transactions[0].first_seen_age_ms,
+        first.mempool_transactions.transactions[0].first_seen_age_ms + 1000
+    );
+
+    // Replace one transaction without changing the pool size.
+    let _ = state
+        .mempool
+        .invalidate(id(1), now + Duration::from_secs(1));
+    state.mempool.pool_mut().insert(entry(3)).unwrap();
+    publish_snapshot(&mut state, now + Duration::from_secs(2));
+    let last = handle.load_full();
+    assert!(!Arc::ptr_eq(&first.pool_full_txs, &last.pool_full_txs));
+    assert_eq!(first.pool_full_txs[1].0, id(1));
+    assert_eq!(last.pool_full_txs.len(), 2);
+    assert_eq!(last.pool_full_txs[0].0, id(3));
+    assert_eq!(last.pool_full_txs[1].0, id(2));
+    for (entry, (id, payload)) in state
+        .mempool
+        .iter_transactions()
+        .zip(last.pool_full_txs.iter())
+    {
+        assert_eq!(entry.tx_id, *id);
+        assert!(Arc::ptr_eq(&entry.bytes, payload));
+    }
+}
+
+#[test]
+fn only_successful_reads_of_identical_tips_are_shared() {
+    let header = (&[1u8; 32], 10);
+    let mut calls = 0;
+    let values = read_tip_pair(header, header, |_, _, _| {
+        calls += 1;
+        Some(calls)
+    });
+    assert_eq!(values, (Some(1), Some(1)));
+    assert_eq!(calls, 1);
+
+    for full in [(&[2u8; 32], 10), (&[1u8; 32], 9)] {
+        let (first, second) = read_tip_pair(header, full, |id, height, _| Some((*id, height)));
+        assert_eq!(first, Some((*header.0, header.1)));
+        assert_eq!(second, Some((*full.0, full.1)));
+    }
+    let retried = read_tip_pair(header, header, |_, _, name| {
+        (name == "best_full_block").then_some(7)
+    });
+    assert_eq!(retried, (None, Some(7)));
 }

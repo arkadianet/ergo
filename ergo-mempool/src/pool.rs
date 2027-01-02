@@ -732,18 +732,25 @@ impl OrderedPool {
         out
     }
 
-    /// Materialize a `BoxId → ErgoBox` map over all pool-created outputs.
-    /// Used by admission to build the `PoolUtxoOverlay` for the
-    /// incoming candidate. Entries whose `output_boxes` is empty
-    /// (e.g. unit tests that seed the pool directly) contribute
-    /// nothing.
+    /// The output index can include ids without a materialized box in
+    /// directly seeded pools. Count only rows that can actually be copied.
+    pub(crate) fn materialized_output_count(&self) -> usize {
+        self.ordered
+            .values()
+            .map(|entry| entry.outputs.len().min(entry.output_boxes.len()))
+            .sum()
+    }
+
+    /// Materialize the boxes for a snapshot or a mutable package overlay.
     pub fn output_map(&self) -> HashMap<Digest32, ErgoBox> {
-        let mut map = HashMap::new();
+        let count = self.materialized_output_count();
+        if count == 0 {
+            return HashMap::new();
+        }
+        let mut map = HashMap::with_capacity(count);
         for entry in self.ordered.values() {
-            for (idx, id) in entry.outputs.iter().enumerate() {
-                if let Some(b) = entry.output_boxes.get(idx) {
-                    map.insert(*id, b.clone());
-                }
+            for (id, b) in entry.outputs.iter().zip(entry.output_boxes.iter()) {
+                map.insert(*id, b.clone());
             }
         }
         map
@@ -753,10 +760,17 @@ impl OrderedPool {
     /// tx that spends it. Used by the API mempool overlay (P5) to
     /// support `excludeMempoolSpent` filtering and to surface a
     /// `spending_tx_id` when a confirmed UTXO has a pending pool spend.
-    /// O(N) clone over pool entries; the publisher calls this once per
-    /// `sync_tick` and stores the result in the snapshot.
+    /// Publish only when the pool revision has changed. For a sparse pool,
+    /// copy occupied entries instead of the input index's reserved capacity.
     pub fn input_map(&self) -> HashMap<Digest32, TxId> {
-        self.by_input.clone()
+        // Rehashing a densely filled table costs more than a bulk copy.
+        // At 1/32 occupancy a clone would copy at least 2 KiB of reserved
+        // key/value space for every 64-byte pair in the snapshot.
+        if self.by_input.len() <= self.by_input.capacity() / 32 {
+            self.by_input.iter().map(|(key, id)| (*key, *id)).collect()
+        } else {
+            self.by_input.clone()
+        }
     }
 
     /// Test-only: assert all index cross-references are consistent.

@@ -37,23 +37,36 @@ pub(super) struct Page {
 
 impl Page {
     fn read(file: &File, index: u32) -> Result<Self> {
-        let mut bytes = [0; PAGE];
-        fs::read_exact_at(file, &mut bytes, u64::from(index) * PAGE as u64)?;
-        let mut c = Cursor::new(&bytes);
+        let mut page = Self {
+            kind: HEADER,
+            bytes: [0; PAGE],
+            n: 0,
+        };
+        page.load(file, index)?;
+        Ok(page)
+    }
+
+    fn load(&mut self, file: &File, index: u32) -> Result<()> {
+        fs::read_exact_at(file, &mut self.bytes, u64::from(index) * PAGE as u64)?;
+        let bytes = &self.bytes;
+        let mut c = Cursor::new(bytes);
         c.expect(b"EIP1")?;
         c.expect(&index.to_le_bytes())?;
         let kind = c.u8()?;
         c.expect(&[0])?;
         let n = usize::from(c.u16()?);
+        const ZEROES: [u8; PAYLOAD] = [0; PAYLOAD];
         if n > PAYLOAD
             || kind > OVERFLOW
             || (index == 0) != (kind == HEADER)
             || crc32fast::hash(&bytes[..CRC_START]).to_le_bytes() != bytes[CRC_START..]
-            || bytes[PREFIX + n..CRC_START].iter().any(|b| *b != 0)
+            || bytes[PREFIX + n..CRC_START] != ZEROES[..PAYLOAD - n]
         {
             return Err(invalid("corrupt index page"));
         }
-        Ok(Self { kind, bytes, n })
+        self.kind = kind;
+        self.n = n;
+        Ok(())
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -188,10 +201,21 @@ impl Reader {
     }
 
     pub(super) fn read(&self, index: u32) -> Result<Page> {
+        self.check_index(index)?;
+        Page::read(&self.file, index)
+    }
+
+    /// Reuse one buffer while descending a run. Discard it on any error.
+    pub(super) fn reload(&self, index: u32, page: &mut Page) -> Result<()> {
+        self.check_index(index)?;
+        page.load(&self.file, index)
+    }
+
+    fn check_index(&self, index: u32) -> Result<()> {
         if index >= self.descriptor.seal.pages() {
             return Err(invalid("index page beyond data"));
         }
-        Page::read(&self.file, index)
+        Ok(())
     }
 }
 
@@ -255,4 +279,28 @@ impl Writer {
             seal,
         })
     }
+}
+
+#[test]
+fn page_padding_is_checked_even_with_a_valid_crc() -> Result<()> {
+    let file = tempfile::NamedTempFile::new()?;
+    let payload = [0x55; PAYLOAD];
+    for n in [0, 1, 31, 256, PAYLOAD - 1, PAYLOAD] {
+        let mut raw = encode(1, LEAF, &payload[..n])?;
+        let read = |raw: &[u8]| {
+            fs::write_all_at(file.as_file(), file.path(), raw, PAGE as u64)?;
+            Page::read(file.as_file(), 1)
+        };
+        assert_eq!(read(&raw)?.bytes(), &payload[..n]);
+        if n < PAYLOAD {
+            for at in [PREFIX + n, CRC_START - 1] {
+                raw[at] = 1;
+                let crc = crc32fast::hash(&raw[..CRC_START]);
+                raw[CRC_START..].copy_from_slice(&crc.to_le_bytes());
+                assert!(read(&raw).is_err());
+                raw[at] = 0;
+            }
+        }
+    }
+    Ok(())
 }

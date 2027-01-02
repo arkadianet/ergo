@@ -1,7 +1,7 @@
 //! Only read the immutable original here. The live writer subsequently
 //! checks the current branch and all intervening overrides.
 use super::{convert::Cursor, receipts::Checked, *};
-use crate::store::{sections::tag_of, HEADERS, SECTION_HEIGHT_INDEX};
+use crate::store::{sections::tag_reader, CHAIN_INDEX, HEADERS, SECTION_HEIGHT_INDEX};
 use ergo_ser::{
     header::read_header,
     modifier_id::{compute_section_id, TYPE_AD_PROOFS, TYPE_BLOCK_TRANSACTIONS, TYPE_EXTENSION},
@@ -50,12 +50,18 @@ pub(super) fn ordered(source: &Source, origin: Origin, next: &mut Cursor) -> Res
     let end = height.saturating_add(HEIGHTS).min(limit);
     let sections = tx.open_table(BLOCK_SECTIONS)?;
     let headers = tx.table(HEADERS)?;
+    // This source is immutable. A sparse database may lack the entire
+    // chain table, in which case the later ID walk covers all sections.
+    let Some(chain) = tx.table(CHAIN_INDEX)? else {
+        next.ordered += end - height;
+        return Ok(Vec::new());
+    };
     let mut rows = Vec::new();
     let mut used = 0;
     while height < end && used < BUDGET {
         height += 1;
         next.ordered += 1;
-        let Some(head) = crate::reader::applied_header_id_in_txn(tx, height)? else {
+        let Some(head) = crate::reader::applied_header_id_in_table(&chain, height)? else {
             continue;
         };
         let table = headers
@@ -110,6 +116,7 @@ pub(super) fn remaining(source: &Source, checked: &Checked, next: &mut Cursor) -
     let end = checked.through.as_ref().unwrap_or(&high);
     let mut iter = table.range::<&[u8]>((start, Included(end.as_slice())))?;
     let heights = tx.table(SECTION_HEIGHT_INDEX)?;
+    let mut tag = tag_reader(tx);
     let mut rows = Vec::new();
     let mut used = 0;
     for _ in 0..SORTED {
@@ -137,7 +144,7 @@ pub(super) fn remaining(source: &Source, checked: &Checked, next: &mut Cursor) -
             Some(t) => t.get(id.as_slice())?.map_or(0, |v| v.value()),
             None => 0,
         };
-        let kind = tag_of(tx, &id)?.unwrap_or_default();
+        let kind = tag(&id)?.unwrap_or_default();
         decode(Stream::for_kind(kind))?;
         let bytes = payload(v.value())?;
         used += bytes.len();

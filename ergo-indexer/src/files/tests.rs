@@ -47,6 +47,43 @@ fn blocks() -> Vec<Fixture> {
 }
 
 #[test]
+fn index_keys_and_live_rows_preserve_integer_widths() -> std::io::Result<()> {
+    let id = [0x71; 32];
+    for number in [0, 127, 128, 16_383, 16_384, u64::MAX] {
+        let key = rows::by_id(rows::BOX_ID, &id, number);
+        assert_eq!(key[0], rows::BOX_ID);
+        assert_eq!(&key[1..9], &id[..8]);
+        assert_eq!(rows::read_amount(&key[9..])?, number);
+        let mut position = rows::list(rows::TOKEN, &id, number);
+        let capacity = position.capacity();
+        position.push(u8::MAX);
+        assert_eq!(position.capacity(), capacity);
+        assert_eq!(&position[33..41], &number.to_be_bytes());
+
+        let balance = rows::Balance {
+            amount: number.max(1),
+            first_box: number,
+            ordinal: u32::MAX,
+        };
+        assert_eq!(rows::Balance::decode(&balance.encode())?, balance);
+        for template in [None, Some(id)] {
+            let b = rows::LiveBox {
+                number,
+                value: u64::MAX,
+                inclusion: 128,
+                creation: 127,
+                length: u32::MAX,
+                address: id,
+                template,
+                tokens: (0..128).map(|i| ([i; 32], number.max(1))).collect(),
+            };
+            assert_eq!(rows::LiveBox::decode(&b.encode())?, b);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn project_the_first_five_blocks_and_rewind() {
     let blocks = blocks();
     let mut window = Window::new(Tip::default(), usize::MAX);
@@ -63,6 +100,49 @@ fn project_the_first_five_blocks_and_rewind() {
     }
     assert_eq!(old, *window.layers());
     assert_eq!(window.memory(), memory);
+}
+
+#[test]
+fn partial_seals_preserve_the_newest_change_and_rollback_budget() -> std::io::Result<()> {
+    // A sentinel distinguishes a miss in the resident window from a deletion.
+    struct Fallback;
+    impl Live for Fallback {
+        fn live(&self, _: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
+            Ok(Some(vec![0xff]))
+        }
+    }
+    let blocks = blocks();
+    for split in 1..blocks.len() {
+        let mut window = Window::new(Tip::default(), usize::MAX);
+        for b in &blocks {
+            window.apply(&Empty, &GENESIS, b.source())?;
+        }
+        let pinned = window.layers().clone();
+        let base = pinned[split - 1].tip;
+        window.sealed(base)?;
+        for end in (split..=blocks.len()).rev() {
+            let tip = pinned[end - 1].tip;
+            if end < blocks.len() {
+                window.rollback(tip.anchor)?;
+            }
+            assert_eq!(window.tip(), tip);
+            assert_eq!(window.base(), base);
+            let tail = pinned.range(split..end);
+            assert_eq!(
+                window.memory(),
+                tail.clone().map(|layer| layer.memory()).sum::<usize>()
+            );
+            for k in pinned.iter().flat_map(|layer| layer.live.keys()) {
+                let expected = tail.clone().rev().find_map(|layer| layer.live.get(k));
+                let expected = match expected {
+                    Some(value) => value.clone(),
+                    None => Fallback.live(k)?,
+                };
+                assert_eq!(window.read(&Fallback, k)?, expected);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -177,6 +257,12 @@ fn the_wrong_branch_root_or_missing_live_rows_never_publish() {
     assert_eq!(*window.layers(), old);
     window.sealed(tip).unwrap();
     assert_eq!(window.memory(), 0);
+    assert!(window.layers().is_empty());
+    // The pinned layer must stay readable, but no key in the window
+    // can still point to it after the complete seal.
+    for key in old[0].live.keys() {
+        assert_eq!(window.read(&Empty, key).unwrap(), None);
+    }
     assert!(window.rollback(Tip::default().anchor).is_err());
     assert_eq!(old[0].block.head, tip.anchor.head);
 }
@@ -285,6 +371,62 @@ fn intra_block_spends_cancel_only_live_entries_and_reset_token_positions() -> st
             ordinal: 0
         }
     );
+    Ok(())
+}
+
+#[test]
+fn a_spent_prefix_row_cannot_reappear_when_a_balance_is_recreated() -> std::io::Result<()> {
+    use crate::test_fixtures::{box_id, candidate, input, token_id, tree_id, TREE_A, TREE_B};
+    use ergo_ser::{token::Token, transaction::Transaction};
+
+    let id = token_id();
+    let genesis = [*id.as_bytes()];
+    let send = |from, to| Transaction {
+        inputs: vec![input(from)],
+        data_inputs: vec![],
+        output_candidates: vec![candidate(
+            to,
+            vec![Token {
+                token_id: id,
+                amount: 37,
+            }],
+        )],
+    };
+    let mint = send(id, TREE_A);
+    let original = box_id(&mint, 0);
+    let first = make_block(Tip::default(), vec![mint], 1);
+    let base = project(&Empty, Tip::default(), &genesis, first.source())?;
+    let transfer = send(original, TREE_B);
+    let intermediate = box_id(&transfer, 0);
+    let back = send(intermediate, TREE_A);
+
+    // A second spend must see the tombstone, even though the prefix still
+    // contains the box. A rejected block leaves the prefix intact.
+    let bad = make_block(base.tip, vec![transfer.clone(), send(original, TREE_A)], 1);
+    let good = make_block(base.tip, vec![transfer, back], 1);
+    let mut window = Window::new(Tip::default(), 1 << 20);
+    window.apply(&Empty, &genesis, first.source())?;
+    assert!(window.apply(&Empty, &genesis, bad.source()).is_err());
+    assert_eq!(window.tip(), base.tip);
+    window.apply(&Empty, &genesis, good.source())?;
+    let layer = window.layers().back().unwrap();
+    assert_eq!(layer.live[&rows::key(rows::BOX, original.as_bytes())], None);
+    assert!(!layer
+        .live
+        .contains_key(&rows::key(rows::BOX, intermediate.as_bytes())));
+    let balance = |owner| rows::balance(tree_id(owner).as_bytes(), id.as_bytes());
+    assert_eq!(layer.live[&balance(TREE_B)], None);
+    let slot = layer.live[&balance(TREE_A)].as_deref().unwrap();
+    assert_eq!(
+        rows::Balance::decode(slot)?,
+        rows::Balance {
+            amount: 37,
+            first_box: 2,
+            ordinal: 0
+        }
+    );
+    window.rollback(base.tip.anchor)?;
+    assert_eq!(window.layers().back().unwrap().live, base.live);
     Ok(())
 }
 

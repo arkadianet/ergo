@@ -12,17 +12,28 @@ use ergo_primitives::{
 use ergo_ser::{block_transactions::stored, token::TokenId};
 use std::{io::Result, ops::Range};
 
-enum Layout {
-    Direct,
+enum Layout<D> {
+    Direct(D),
     Full(Box<TransactionLocation>),
 }
 
-struct Request<T> {
-    source: T,
-    layout: Layout,
+// The transaction's outputs share a single token table. Each page reads
+// and retains only one copy for a run of requests in that transaction.
+enum Table {
+    Empty,
+    Read,
+    Reuse,
 }
 
-type Row = (Request<OutputLocation>, Option<Request<InputLocation>>);
+struct Request<T, D = ()> {
+    source: T,
+    layout: Layout<D>,
+}
+
+type Row = (
+    Request<OutputLocation, Table>,
+    Option<Request<InputLocation>>,
+);
 
 fn need(ranges: &mut Vec<Piece>, body: Body, bytes: Range<u32>) {
     ranges.push(Piece {
@@ -34,7 +45,12 @@ fn need(ranges: &mut Vec<Piece>, body: Body, bytes: Range<u32>) {
     });
 }
 
-fn whole(lookup: &mut Lookup<'_>, ranges: &mut Vec<Piece>, number: u64, id: Id) -> Result<Layout> {
+fn whole(
+    lookup: &mut Lookup<'_>,
+    ranges: &mut Vec<Piece>,
+    number: u64,
+    id: Id,
+) -> Result<Box<TransactionLocation>> {
     let tx = lookup
         .transaction(number)?
         .ok_or_else(|| invalid("unknown transaction"))?;
@@ -42,51 +58,56 @@ fn whole(lookup: &mut Lookup<'_>, ranges: &mut Vec<Piece>, number: u64, id: Id) 
         return Err(invalid("box position disagrees with transaction ID"));
     }
     need(ranges, tx.body, tx.bytes.clone());
-    Ok(Layout::Full(Box::new(tx)))
+    Ok(Box::new(tx))
 }
 
-fn plan(
+fn plan_output(
     lookup: &mut Lookup<'_>,
     ranges: &mut Vec<Piece>,
     out: OutputLocation,
-    spent: bool,
-) -> Result<Row> {
+    previous: Option<&OutputLocation>,
+) -> Result<Request<OutputLocation, Table>> {
     let layout = match &out.direct {
         Some((tokens, bytes)) => {
-            if !tokens.is_empty() {
+            let table = if tokens.is_empty() {
+                Table::Empty
+            } else if previous.is_some_and(|p| {
+                p.transaction == out.transaction
+                    && p.body == out.body
+                    && p.direct.as_ref().is_some_and(|(r, _)| r == tokens)
+            }) {
+                Table::Reuse
+            } else {
                 need(ranges, out.body, tokens.clone());
-            }
+                Table::Read
+            };
             need(ranges, out.body, bytes.clone());
-            Layout::Direct
+            Layout::Direct(table)
         }
-        None => whole(lookup, ranges, out.transaction, out.id)?,
+        None => Layout::Full(whole(lookup, ranges, out.transaction, out.id)?),
     };
-    let output = Request {
+    Ok(Request {
         source: out,
         layout,
-    };
-    let input = if spent {
-        lookup.spending_input(output.source.number)?
-    } else {
-        None
-    };
-    let spend = match input {
-        None => None,
-        Some(input) => {
-            let layout = match &input.direct {
-                Some(bytes) => {
-                    need(ranges, input.body, bytes.clone());
-                    Layout::Direct
-                }
-                None => whole(lookup, ranges, input.transaction, input.id)?,
-            };
-            Some(Request {
-                source: input,
-                layout,
-            })
+    })
+}
+
+fn plan_input(
+    lookup: &mut Lookup<'_>,
+    ranges: &mut Vec<Piece>,
+    input: InputLocation,
+) -> Result<Request<InputLocation>> {
+    let layout = match &input.direct {
+        Some(bytes) => {
+            need(ranges, input.body, bytes.clone());
+            Layout::Direct(())
         }
+        None => Layout::Full(whole(lookup, ranges, input.transaction, input.id)?),
     };
-    Ok((output, spend))
+    Ok(Request {
+        source: input,
+        layout,
+    })
 }
 
 pub(super) fn created(
@@ -113,34 +134,42 @@ pub(super) fn created(
 
 fn resolve(
     row: Row,
+    ids: &mut Vec<TokenId>,
     writer: &mut VlqWriter,
-    mut next: impl FnMut() -> Result<Vec<u8>>,
+    mut next_output: impl FnMut() -> Result<Vec<u8>>,
+    mut next_input: impl FnMut() -> Result<Vec<u8>>,
 ) -> Result<(Id, IndexedErgoBox)> {
     let (output, spend) = row;
     let out = output.source;
     let ordinal = usize::from(out.ordinal);
     let body = out.body;
     let candidate = match output.layout {
-        Layout::Direct => {
-            let mut ids = Vec::new();
-            if out.direct.as_ref().is_some_and(|(r, _)| !r.is_empty()) {
-                let table = next()?;
-                let (tokens, extra) = table.as_chunks::<32>();
-                if !extra.is_empty() {
-                    return Err(invalid("unaligned token table"));
+        Layout::Direct(table) => {
+            match table {
+                Table::Empty => *ids = Vec::new(),
+                Table::Read => {
+                    *ids = Vec::new();
+                    let table = next_output()?;
+                    let (tokens, extra) = table.as_chunks::<32>();
+                    if !extra.is_empty() {
+                        return Err(invalid("unaligned token table"));
+                    }
+                    *ids = tokens.iter().copied().map(TokenId::from_bytes).collect();
                 }
-                ids.extend(tokens.iter().copied().map(TokenId::from_bytes));
+                Table::Reuse => {}
             }
             stored::output(
-                &next()?,
+                &next_output()?,
                 body.version,
                 &ModifierId::from_bytes(body.head),
-                &ids,
+                ids,
             )
             .map_err(decode)?
         }
         Layout::Full(tx) => {
-            let decoded = inspect_transaction(&next()?, body.version, &body.head, &tx.transaction)?;
+            *ids = Vec::new();
+            let decoded =
+                inspect_transaction(&next_output()?, body.version, &body.head, &tx.transaction)?;
             decoded
                 .output_candidates
                 .into_iter()
@@ -153,13 +182,15 @@ fn resolve(
         let s = spend.source;
         let body = s.body;
         let input = match spend.layout {
-            Layout::Direct => {
-                stored::input(&next()?, body.version, &ModifierId::from_bytes(body.head))
-                    .map_err(decode)?
-            }
+            Layout::Direct(()) => stored::input(
+                &next_input()?,
+                body.version,
+                &ModifierId::from_bytes(body.head),
+            )
+            .map_err(decode)?,
             Layout::Full(tx) => {
                 let decoded =
-                    inspect_transaction(&next()?, body.version, &body.head, &tx.transaction)?;
+                    inspect_transaction(&next_input()?, body.version, &body.head, &tx.transaction)?;
                 decoded
                     .inputs
                     .into_iter()
@@ -180,6 +211,29 @@ fn resolve(
     Ok((id, record))
 }
 
+fn fetch(snapshot: &impl Snapshot, ranges: &[Piece]) -> Result<Vec<Vec<u8>>> {
+    let bytes = snapshot.pieces(ranges)?;
+    if bytes.len() != ranges.len()
+        || bytes
+            .iter()
+            .zip(ranges)
+            .any(|(b, p)| b.len() != p.bytes.len())
+    {
+        return Err(invalid("incorrect set of block ranges"));
+    }
+    Ok(bytes)
+}
+
+// Take each piece as it is decoded, freeing the buffers as we go.
+fn pieces(bytes: &mut [Vec<u8>]) -> impl FnMut() -> Result<Vec<u8>> + '_ {
+    let mut iter = bytes.iter_mut();
+    move || {
+        iter.next()
+            .map(std::mem::take)
+            .ok_or_else(|| invalid("missing block range"))
+    }
+}
+
 impl View {
     pub(super) fn outputs(
         &self,
@@ -187,56 +241,152 @@ impl View {
         numbers: &[u64],
         spent: bool,
     ) -> Result<Vec<(Id, IndexedErgoBox)>> {
+        self.read_boxes(snapshot, numbers, spent, std::convert::identity)
+    }
+
+    // Change notifications retain the verified ID. Pages only need the
+    // record, so project it before collecting a potentially large payout.
+    fn read_boxes<T>(
+        &self,
+        snapshot: &impl Snapshot,
+        numbers: &[u64],
+        spent: bool,
+        project: impl Fn((Id, IndexedErgoBox)) -> T,
+    ) -> Result<Vec<T>> {
         let mut lookup = self.lookup();
         let mut ranges = Vec::new();
-        let mut rows = Vec::with_capacity(numbers.len());
+        let mut rows: Vec<Row> = Vec::with_capacity(numbers.len());
         for &n in numbers {
+            let prior = rows.last().map(|(out, _)| &out.source);
             let out = lookup
-                .output(n)?
+                .output_after(n, prior)?
                 .ok_or_else(|| invalid("unknown box number"))?;
-            rows.push(plan(&mut lookup, &mut ranges, out, spent)?);
+            rows.push((plan_output(&mut lookup, &mut ranges, out, prior)?, None));
         }
-        let bytes = snapshot.pieces(&ranges)?;
-        if bytes.len() != ranges.len()
-            || bytes
-                .iter()
-                .zip(&ranges)
-                .any(|(b, p)| b.len() != p.bytes.len())
-        {
-            return Err(invalid("incorrect set of block ranges"));
+        // Each lookup retains just the last directory and block. Plan the
+        // spending inputs in a second pass so adjacent outputs of a payout
+        // (and adjacent inputs of a consolidation) reuse that block.
+        let split = ranges.len();
+        if spent {
+            self.visit_spends(numbers, |slot, tx, ordinal| {
+                let prior = rows[..slot]
+                    .last()
+                    .and_then(|(_, s)| s.as_ref())
+                    .map(|s| &s.source);
+                let input = lookup.input_at(numbers[slot], tx, ordinal, prior)?;
+                rows[slot].1 = Some(plan_input(&mut lookup, &mut ranges, input)?);
+                Ok(())
+            })?;
         }
-        let mut bytes = bytes.into_iter();
+        drop(lookup);
+        let mut bytes = fetch(snapshot, &ranges)?;
+        // The result buffer can be large. Release the validated range
+        // descriptions before reserving it.
+        drop(ranges);
+        let (outputs, inputs) = bytes.split_at_mut(split);
+        let mut next_output = pieces(outputs);
+        let mut next_input = pieces(inputs);
         let mut writer = VlqWriter::new();
-        rows.into_iter()
-            .map(|row| {
-                resolve(row, &mut writer, || {
-                    bytes.next().ok_or_else(|| invalid("missing block range"))
-                })
-            })
-            .collect()
+        let mut ids = Vec::new();
+        let mut result = Vec::with_capacity(rows.len());
+        for row in rows {
+            let record = resolve(
+                row,
+                &mut ids,
+                &mut writer,
+                &mut next_output,
+                &mut next_input,
+            )?;
+            result.push(project(record));
+        }
+        Ok(result)
     }
 
     pub fn boxes(&self, snapshot: &impl Snapshot, numbers: &[u64]) -> Result<Vec<IndexedErgoBox>> {
-        self.outputs(snapshot, numbers, true)
-            .map(|rows| rows.into_iter().map(|(_, v)| v).collect())
+        self.read_boxes(snapshot, numbers, true, |(_, record)| record)
     }
 
     pub fn box_by_id(&self, snapshot: &impl Snapshot, id: &Id) -> Result<Option<IndexedErgoBox>> {
-        let mut matched = None;
-        let found = self.lookup().output_by_id(id, |out| {
-            let (got, record) = self
-                .outputs(snapshot, &[out.number], true)?
-                .pop()
-                .expect("one output");
-            if &got == id {
-                matched = Some(record);
-            }
-            Ok(got)
-        })?;
-        match (found, matched) {
-            (Some(_), Some(record)) => Ok(Some(record)),
-            (None, None) => Ok(None),
-            _ => Err(invalid("box lookup disagrees with its binding")),
+        self.lookup().match_output(
+            id,
+            |lookup, out| {
+                let number = out.number;
+                // At most a token table, one output and one spending input.
+                let mut ranges = Vec::with_capacity(3);
+                let output = plan_output(lookup, &mut ranges, out, None)?;
+                let split = ranges.len();
+                let input = lookup
+                    .spending_input(number)?
+                    .map(|i| plan_input(lookup, &mut ranges, i))
+                    .transpose()?;
+                let mut bytes = fetch(snapshot, &ranges)?;
+                let (outputs, inputs) = bytes.split_at_mut(split);
+                let mut next_output = pieces(outputs);
+                let mut next_input = pieces(inputs);
+                resolve(
+                    (output, input),
+                    &mut Vec::new(),
+                    &mut VlqWriter::new(),
+                    &mut next_output,
+                    &mut next_input,
+                )
+            },
+            |record| Ok(record.is_spent()),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_adjacent_requests_for_the_same_table_share_a_read() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let view =
+            super::super::Index::open(dir.path(), Anchor::default(), 0, |_| Ok(None))?.view();
+        let mut lookup = view.lookup();
+        let mut ranges = Vec::new();
+        let mut previous = None;
+        for (transaction, ordinal, table) in [
+            (0, 3, 64..96),
+            (0, 0, 64..96),
+            (0, 3, 64..96),
+            (1, 0, 128..128),
+            (0, 2, 64..96),
+            (2, 0, 256..320),
+        ] {
+            let start = table.end + 1 + u32::from(ordinal);
+            let out = OutputLocation {
+                body: Body {
+                    height: 1,
+                    head: [2; 32],
+                    version: 1,
+                },
+                number: transaction * 4 + u64::from(ordinal),
+                transaction,
+                ordinal,
+                id: [transaction as u8; 32],
+                direct: Some((table, start..start + 1)),
+            };
+            let row = plan_output(&mut lookup, &mut ranges, out, previous.as_ref())?;
+            previous = Some(row.source);
         }
+        let spans: Vec<_> = ranges.into_iter().map(|p| p.bytes).collect();
+        assert_eq!(
+            spans,
+            [
+                64..96,
+                100..101,
+                97..98,
+                100..101,
+                129..130,
+                64..96,
+                99..100,
+                256..320,
+                321..322
+            ]
+        );
+        Ok(())
     }
 }

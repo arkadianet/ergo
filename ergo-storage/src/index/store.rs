@@ -1,9 +1,9 @@
 //! Crash-safe publication of immutable index files. The lock lives until
 //! the last view drops, including a reader still using an old generation.
 
-use super::{Anchor, Descriptor, Header, Kind, Manifest, Reader, MAX_MANIFEST};
+use super::{Anchor, Descriptor, Header, Kind, Manifest, Reader, GROUP, MAX_MANIFEST};
 use crate::{fs, invalid};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Result};
 use std::path::{Path, PathBuf};
@@ -18,11 +18,41 @@ struct Claim {
     dir: PathBuf,
 }
 
+// The manifest lists all directories, then all runs. Its header check
+// visits each family in that same order, interleaving a run with its
+// directories. Keep the two slices aligned with those descriptors.
+struct Headers {
+    directories: Vec<Header>,
+    runs: Vec<Header>,
+}
+
+impl Headers {
+    fn load(m: &Manifest, mut open: impl FnMut(Descriptor) -> Result<Header>) -> Result<Self> {
+        let dirs = m.directories().len();
+        let mut directories = Vec::new();
+        let mut runs = Vec::new();
+        directories
+            .try_reserve_exact(dirs)
+            .map_err(io::Error::other)?;
+        runs.try_reserve_exact(m.files.len() - dirs)
+            .map_err(io::Error::other)?;
+        m.check_headers(|d| {
+            let h = open(d)?;
+            match d.kind {
+                Kind::Directory => directories.push(h),
+                Kind::Run => runs.push(h),
+            }
+            Ok(h)
+        })?;
+        Ok(Self { directories, runs })
+    }
+}
+
 /// Keep this reference for the whole read, including any later opens by name.
 pub struct Generation {
     claim: Arc<Claim>,
     manifest: Manifest,
-    headers: BTreeMap<(Kind, u32), Header>,
+    headers: Headers,
 }
 
 impl Generation {
@@ -31,17 +61,31 @@ impl Generation {
     }
 
     pub fn header(&self, d: Descriptor) -> Result<Header> {
-        let key = (d.kind, d.first);
-        let index = self
-            .manifest
-            .files
-            .binary_search_by_key(&key, |x| (x.kind, x.first))
-            .map_err(|_| invalid("file absent from pinned generation"))?;
-        if self.manifest.files[index] != d {
+        let (dirs, runs) = self.manifest.files.split_at(self.headers.directories.len());
+        let (files, headers, index) = match d.kind {
+            // A directory always covers one aligned group. A run can
+            // cover several, so locate it by its starting height.
+            Kind::Directory => (
+                dirs,
+                &self.headers.directories,
+                (d.first.saturating_sub(1) / GROUP) as usize,
+            ),
+            Kind::Run => (
+                runs,
+                &self.headers.runs,
+                runs.binary_search_by_key(&d.first, |x| x.first)
+                    .map_err(|_| invalid("file absent from pinned generation"))?,
+            ),
+        };
+        let known = files
+            .get(index)
+            .filter(|known| known.first == d.first)
+            .ok_or_else(|| invalid("file absent from pinned generation"))?;
+        if *known != d {
             return Err(invalid("different file in pinned generation"));
         }
-        self.headers
-            .get(&key)
+        headers
+            .get(index)
             .copied()
             .ok_or_else(|| invalid("missing index header"))
     }
@@ -57,7 +101,6 @@ impl Generation {
 
     /// Find the directory for a zero-based transaction or box number.
     pub fn by_number(&self, number: u64, boxes: bool) -> Result<Descriptor> {
-        let dirs = self.manifest.directories();
         let next = if boxes {
             self.manifest.next_box
         } else {
@@ -66,8 +109,8 @@ impl Generation {
         if number >= next {
             return Err(invalid("number beyond sealed index"));
         }
-        let end = dirs.partition_point(|d| {
-            let span = self.headers[&(Kind::Directory, d.first)].span;
+        let end = self.headers.directories.partition_point(|h| {
+            let span = h.span;
             if boxes {
                 span.first_box <= number
             } else {
@@ -75,7 +118,7 @@ impl Generation {
             }
         });
         end.checked_sub(1)
-            .map(|i| dirs[i])
+            .map(|i| self.manifest.files[i])
             .ok_or_else(|| invalid("number precedes sealed index"))
     }
 }
@@ -269,22 +312,19 @@ impl Store {
             if !self.matches(m, durable, &mut applied)? {
                 continue;
             }
-            let mut headers = BTreeMap::new();
-            match m.check_headers(|d| {
-                let h = if repair {
-                    recover_file(dir, d)?
+            let headers = match Headers::load(m, |d| {
+                if repair {
+                    recover_file(dir, d)
                 } else {
                     let reader = Reader::open(dir, d)?;
                     reader.verify()?;
-                    reader.header()
-                };
-                headers.insert((d.kind, d.first), h);
-                Ok(h)
+                    Ok(reader.header())
+                }
             }) {
-                Ok(()) => {}
+                Ok(headers) => headers,
                 Err(e) if damage(&e) || e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
-            }
+            };
             for (i, copy) in copies.iter().enumerate() {
                 if repair && copy.as_ref() != Some(m) {
                     // Free abandoned builds before trying to write on a
@@ -401,17 +441,14 @@ impl Store {
             return Err(invalid("unexpected index generation"));
         }
         let dir = &self.claim.dir;
-        let mut headers = BTreeMap::new();
-        m.check_headers(|d| {
-            let h = if let Some(h) = self.current.as_ref().and_then(|g| g.header(d).ok()) {
-                h
+        let headers = Headers::load(&m, |d| {
+            if let Some(h) = self.current.as_ref().and_then(|g| g.header(d).ok()) {
+                Ok(h)
             } else if self.installed.contains(&d) {
-                Reader::open(dir, d)?.header()
+                Ok(Reader::open(dir, d)?.header())
             } else {
-                return Err(invalid("unverified index file in new manifest"));
-            };
-            headers.insert((d.kind, d.first), h);
-            Ok(h)
+                Err(invalid("unverified index file in new manifest"))
+            }
         })?;
         fs::sync_dir(dir)?;
         for copy in COPIES {

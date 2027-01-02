@@ -21,7 +21,7 @@ use ergo_storage::{
     },
     wire::put_var,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{btree_map::Entry, BTreeMap, HashSet};
 use std::io::Result;
 
 /// Sorted immutable changes and the exact directory record for one height.
@@ -136,11 +136,25 @@ struct Changes<'a, L> {
 }
 
 impl<L: Live> Changes<'_, L> {
-    fn read(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        match self.live.get(key) {
-            Some(change) => Ok(change.clone()),
-            None => self.base.live(key),
+    // Decode earlier changes in the same block in place. A removal
+    // masks the previous layer just as it does for an external reader.
+    fn read<T>(&self, key: &[u8], decode: impl FnOnce(&[u8]) -> Result<T>) -> Result<Option<T>> {
+        if let Some(change) = self.live.get(key) {
+            return change.as_deref().map(decode).transpose();
         }
+        self.base.live(key)?.as_deref().map(decode).transpose()
+    }
+
+    // Look up a balance or metadata row only once for a read-modify-write.
+    // A local removal masks the prefix, including after a zero balance.
+    fn current(&mut self, key: Vec<u8>) -> Result<&mut Option<Vec<u8>>> {
+        Ok(match self.live.entry(key) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let old = self.base.live(e.key())?;
+                e.insert(old)
+            }
+        })
     }
 
     fn transaction(
@@ -166,14 +180,13 @@ impl<L: Live> Changes<'_, L> {
                 // never delete or mark a spend against global box zero.
                 continue;
             }
-            let bytes = self.read(&key(BOX, id))?.ok_or_else(|| {
+            let old = self.read(&key(BOX, id), LiveBox::decode)?.ok_or_else(|| {
                 invalid(format!(
                     "missing input {} at height {}",
                     hex::encode(id),
                     self.height
                 ))
             })?;
-            let old = LiveBox::decode(&bytes)?;
             if old.number >= *next || old.inclusion > self.height {
                 return Err(invalid("spent box lies beyond the applied prefix"));
             }
@@ -197,11 +210,10 @@ impl<L: Live> Changes<'_, L> {
             let (id, output) = output_record(writer, row.id, ordinal, candidate)?;
             let c = &output.candidate;
             for token in &c.tokens {
-                let k = key(METADATA, token.token_id.as_bytes());
                 if is_mint(&token.token_id, &first, &input_tokens) {
-                    let metadata = match self.read(&k)? {
-                        Some(old) => {
-                            let mut metadata = Metadata::decode(&old)?;
+                    let slot = self.current(key(METADATA, token.token_id.as_bytes()))?;
+                    let metadata = match slot.as_deref().map(Metadata::decode).transpose()? {
+                        Some(mut metadata) => {
                             metadata.emission = change(metadata.emission, token.amount, true)?;
                             metadata
                         }
@@ -216,7 +228,7 @@ impl<L: Live> Changes<'_, L> {
                             }
                         }
                     };
-                    self.live.insert(k, Some(metadata.encode()));
+                    *slot = Some(metadata.encode());
                 } else if !input_tokens.contains(&token.token_id) {
                     return Err(invalid("unaccounted output token"));
                 }
@@ -251,10 +263,16 @@ impl<L: Live> Changes<'_, L> {
     fn entry(&mut self, k: Vec<u8>, credit: bool, data: impl FnOnce() -> Vec<u8>) {
         if credit {
             self.live.insert(k, Some(data()));
-        } else if self.live.get(&k).is_some_and(Option::is_some) {
-            self.live.remove(&k);
         } else {
-            self.live.insert(k, None);
+            match self.live.entry(k) {
+                Entry::Occupied(e) if e.get().is_some() => {
+                    e.remove();
+                }
+                Entry::Occupied(_) => {}
+                Entry::Vacant(e) => {
+                    e.insert(None);
+                }
+            }
         }
     }
 
@@ -273,15 +291,10 @@ impl<L: Live> Changes<'_, L> {
         if let Some(template) = &b.template {
             self.listing(TEMPLATE, LIVE_TEMPLATE, template, b.number, credit);
         }
-        let k = key(ERG, &b.address);
-        let old = self
-            .read(&k)?
-            .as_deref()
-            .map(read_amount)
-            .transpose()?
-            .unwrap_or(0);
+        let erg = self.current(key(ERG, &b.address))?;
+        let old = erg.as_deref().map(read_amount).transpose()?.unwrap_or(0);
         let n = change(old, b.value, credit)?;
-        self.live.insert(k, (n != 0).then(|| amount(n)));
+        *erg = (n != 0).then(|| amount(n));
         for (i, (token, count)) in b.tokens.iter().enumerate() {
             // History counts token entries. The live set has exactly one
             // membership per box, even for an intra-block spend.
@@ -293,9 +306,8 @@ impl<L: Live> Changes<'_, L> {
             if !b.tokens[..i].iter().any(|(earlier, _)| earlier == token) {
                 self.entry(list(LIVE_TOKEN, token, b.number), credit, Vec::new);
             }
-            let k = balance(&b.address, token);
-            let mut value = self
-                .read(&k)?
+            let slot = self.current(balance(&b.address, token))?;
+            let mut value = slot
                 .as_deref()
                 .map(Balance::decode)
                 .transpose()?
@@ -305,8 +317,7 @@ impl<L: Live> Changes<'_, L> {
                     ordinal: i as u32,
                 });
             value.amount = change(value.amount, *count, credit)?;
-            self.live
-                .insert(k, (value.amount != 0).then(|| value.encode()));
+            *slot = (value.amount != 0).then(|| value.encode());
         }
         Ok(())
     }

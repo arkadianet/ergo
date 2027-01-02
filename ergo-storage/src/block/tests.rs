@@ -175,6 +175,32 @@ fn empty_legacy_sections_and_the_maximum_part_count_are_bounded() -> Result<()> 
 }
 
 #[test]
+fn duplicate_ids_at_the_end_of_small_and_large_frames_are_rejected() -> Result<()> {
+    let dict = dictionary();
+    let mut reader = Decoder::new(&dict)?;
+    for n in [2, 8, 9, MAX_PARTS] {
+        let mut encoder = Encoder::new(&dict, Stream::Body, MAX_RAW)?;
+        let mut packed = None;
+        let mut emit = |f| {
+            assert!(packed.replace(f).is_none());
+            Ok(())
+        };
+        for i in 0..n {
+            encoder.push(hash(&i.to_le_bytes()), 108, i as u32, b"a", &mut emit)?;
+        }
+        encoder.flush(&mut emit)?;
+        let mut bytes = packed.unwrap().bytes;
+        let frame = reader.decode(Stream::Body, &bytes)?;
+        assert_eq!(frame.parts().len(), n);
+        let last = 32 + (n - 1) * 52;
+        bytes.copy_within(32..64, last);
+        update_check(&mut bytes);
+        assert!(reader.decode(Stream::Body, &bytes).is_err(), "{n} parts");
+    }
+    Ok(())
+}
+
+#[test]
 fn ranges_require_identity_order_and_complete_coverage() -> Result<()> {
     let dict = dictionary();
     let mut reader = Decoder::new(&dict)?;
@@ -193,6 +219,21 @@ fn ranges_require_identity_order_and_complete_coverage() -> Result<()> {
     let mut tail = Assembly::new(s, 139..374, 374)?;
     tail.add(&second)?;
     assert_eq!(tail.finish()?, second.pieces().next().unwrap().1);
+
+    let mut indexed = Assembly::new(s, 139..374, 374)?;
+    assert!(indexed.add_at(&second, usize::MAX).is_err());
+    assert!(indexed.add_at(&second, 1).is_err());
+    indexed.add_at(&second, 0)?;
+    assert!(indexed.add_at(&second, 0).is_err());
+    assert_eq!(indexed.finish()?, second.pieces().next().unwrap().1);
+    let (part, bytes) = second.pieces().nth(1).unwrap();
+    let mut later = Assembly::new(
+        part.section,
+        part.offset..part.offset + part.length,
+        1 << 20,
+    )?;
+    later.add_at(&second, 1)?;
+    assert_eq!(later.finish()?, bytes);
     let mut wrong = Assembly::whole(Section { id: [77; 32], ..s }, 374)?;
     assert!(!wrong.add(&first)?);
     assert!(wrong.finish().is_err());
@@ -276,7 +317,18 @@ fn one_standard_zstd_frame_only_even_with_a_valid_outer_crc() -> Result<()> {
     let mut bytes = data.to_vec();
     bytes[88..90].copy_from_slice(&[0, 0]);
     update_check(&mut bytes);
-    decoder.decode(Stream::Body, &bytes)?;
+    let decoded = decoder.decode(Stream::Body, &bytes)?;
+    let length = decoded.parts()[0].length;
+    for wrong in [length - 1, length + 1] {
+        // The outer frame and part table agree with each other. Only
+        // decoding the compressed payload reveals the length mismatch.
+        bytes[8..12].copy_from_slice(&wrong.to_le_bytes());
+        bytes[80..84].copy_from_slice(&wrong.to_le_bytes());
+        update_check(&mut bytes);
+        assert!(decoder.decode(Stream::Body, &bytes).is_err());
+    }
+    // A short output or insufficient capacity must leave the reader usable.
+    decoder.decode(Stream::Body, data)?;
     Ok(())
 }
 
