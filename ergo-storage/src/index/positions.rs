@@ -90,7 +90,22 @@ fn small(c: &mut Cursor<'_>) -> Result<u32> {
     u32::try_from(c.var()?).map_err(|_| invalid("directory integer overflows u32"))
 }
 
-fn sum_len(lengths: impl Iterator<Item = u32>) -> Result<u32> {
+fn sum_len(lengths: impl ExactSizeIterator<Item = u32> + Clone) -> Result<u32> {
+    // Sum each length as (length - 1), then restore the count. A zero
+    // becomes u32::MAX before widening and forces the sum out of range.
+    // The u16 count bound keeps the wide sum below 2^48.
+    if lengths.len() >= 8 {
+        let count = lengths.len() as u64;
+        let total = count
+            + lengths
+                .clone()
+                .map(|n| u64::from(n.wrapping_sub(1)))
+                .sum::<u64>();
+        if let Ok(total) = u32::try_from(total) {
+            return Ok(total);
+        }
+    }
+    // Keep small lists cheap and preserve the first error on invalid ones.
     let mut sum = 0;
     for n in lengths {
         if n == 0 {
@@ -296,5 +311,37 @@ impl Block {
         };
         let (_, boxes) = b.sizes()?;
         Ok((b, boxes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_sums_match_checked_addition_and_keep_the_first_error() {
+        for n in [0, 1, 7, 8, 9, 15, 16, 17, 32, 129, u16::MAX as usize] {
+            let total = |v: &[u32]| sum_len(v.iter().copied()).map_err(|e| e.to_string());
+            let mut lengths: Vec<_> = (0..n).map(|i| 1 + (i % 509) as u32).collect();
+            assert_eq!(total(&lengths), Ok(lengths.iter().sum()));
+            lengths.fill(1);
+            if n == 0 {
+                continue;
+            }
+            lengths[n - 1] = u32::MAX - (n - 1) as u32;
+            assert_eq!(total(&lengths), Ok(u32::MAX));
+            lengths[n - 1] = 0;
+            let empty = "empty input or output in directory".to_string();
+            assert_eq!(total(&lengths), Err(empty.clone()));
+            if n >= 3 {
+                lengths[0] = u32::MAX;
+                assert_eq!(
+                    total(&lengths),
+                    Err("directory position overflow".to_string())
+                );
+                lengths[1] = 0;
+                assert_eq!(total(&lengths), Err(empty));
+            }
+        }
     }
 }

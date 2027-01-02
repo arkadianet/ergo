@@ -328,7 +328,9 @@ fn grouped_box_records_check_spending_identity_and_support_full_transaction_fall
     for fallback in [false, true] {
         let mut chain = Branch::default();
         for (i, mut b) in blocks().into_iter().enumerate() {
-            if i == 0 && fallback {
+            // Exercise whole-transaction fallback for a spending input
+            // as well as a creating output.
+            if (i == 0 || i == 2) && fallback {
                 b.transactions[33] |= 128;
                 b.transactions.insert(34, 0);
             }
@@ -399,9 +401,29 @@ fn grouped_box_records_check_spending_identity_and_support_full_transaction_fall
             view.boxes(&chain, &page)?,
             slots.map(|i| records[i].clone())
         );
+        // Repeated and out-of-order hits across more than two windows.
+        // Absent proofs leave a gap between the range and result slots.
+        let spent: Vec<_> = (0..records.len())
+            .filter(|&i| records[i].is_spent())
+            .collect();
+        let live = records.iter().position(|b| !b.is_spent()).unwrap();
+        let slots = [spent[1], spent[0], live, spent[2], spent[1]].repeat(71);
+        let request: Vec<_> = slots.iter().map(|&i| numbers[i]).collect();
+        let expected: Vec<_> = slots.iter().map(|&i| records[i].clone()).collect();
+        assert_eq!(view.boxes(&chain, &request)?, expected);
+        assert!(view.boxes(&chain, &[])?.is_empty());
         for (n, row) in numbers.into_iter().zip(records) {
             let id = row.box_data.box_id().unwrap();
             assert_eq!(row.global_index, n as i64);
+            assert_eq!(view.boxes(&chain, &[n])?, std::slice::from_ref(&row));
+            let mut created = row.clone();
+            created.spending_tx_id = None;
+            created.spending_height = None;
+            created.spending_proof = None;
+            assert_eq!(
+                view.outputs(&chain, &[n], false)?,
+                [(*id.as_bytes(), created)]
+            );
             assert_eq!(view.box_by_id(&chain, id.as_bytes())?, Some(row));
             let mut alias = *id.as_bytes();
             alias[15] ^= 1;
@@ -468,7 +490,13 @@ fn variable_length_payouts_and_proofs_agree_with_point_reads_in_both_directions(
     assert!(view.lookup().spending_input(8)?.unwrap().direct.is_some());
     let mut order: Vec<_> = (0..11).collect();
     order.extend((0..11).rev());
-    order.extend([0, 7, 7, 8, 7, 3, 4, 6]);
+    // Cover every pair of offsets, including gaps in both directions,
+    // repetitions and transitions through outputs without a proof.
+    for from in 0..11 {
+        for to in 0..11 {
+            order.extend([from, to]);
+        }
+    }
     let expected = order
         .iter()
         .map(|n| Ok(view.boxes(&chain, &[*n])?.pop().unwrap()))
@@ -493,6 +521,9 @@ fn the_directory_cannot_bind_a_proof_from_a_different_box() -> Result<()> {
     let at = input.direct.unwrap().start as usize;
     chain.blocks.get_mut(&input.body.head).unwrap().transactions[at] ^= 1;
     assert!(view.boxes(&chain, &[0]).is_err());
+    let mut page = vec![1; 129];
+    page.extend([1, 2, 0, 1]);
+    assert!(view.boxes(&chain, &page).is_err());
     assert!(view.box_by_id(&chain, id.as_bytes()).is_err());
     Ok(())
 }
@@ -587,12 +618,25 @@ fn transaction_page_keeps_mixed_layouts_in_order_and_checks_the_full_read() -> R
             Some(row)
         );
     }
+    let ids = rows.iter().map(|row| row.id).collect::<Vec<_>>();
+    assert_eq!(view.transactions_by_id(&chain, &[])?, Some(Vec::new()));
+    assert_eq!(view.transactions_by_id(&chain, &ids)?.unwrap(), rows);
+    let mut alias = *ids[0].as_bytes();
+    alias[31] ^= 1; // Same index prefix, different full ID.
+    let alias = Digest32::from_bytes(alias);
+    assert!(view
+        .transactions_by_id(&chain, &[ids[0], alias, ids[1]])?
+        .is_none());
+
     // A changed input ID must fail the independent whole-transaction check.
     chain.blocks.get_mut(&head).unwrap().transactions[35] ^= 1;
     assert!(view.transactions(&chain, &numbers).is_err());
     assert!(view
         .transaction_by_id(&chain, rows[1].id.as_bytes())
         .is_err());
+    // A miss before the corrupt row must still stop the search.
+    assert!(view.transactions_by_id(&chain, &[alias, ids[1]])?.is_none());
+    assert!(view.transactions_by_id(&chain, &[ids[1], alias]).is_err());
     Ok(())
 }
 

@@ -147,6 +147,26 @@ fn deep_pages_and_live_removals_agree_across_a_merge_and_a_rollback() -> Result<
             assert!(two.visit_spends(&[510, 511], |_, _, _| Ok(())).is_err());
             Ok(())
         })?;
+
+        // Release the previous record before loading another one. A
+        // failed replacement may leave the cache empty, never stale.
+        let d = generation.manifest().directories()[1];
+        let file = std::fs::File::open(dir.path().join(d.name()))?;
+        let mut lookup = two.lookup();
+        let before = lookup.output(511)?;
+        ergo_storage::power::unreadable::during(&file, &[0], || {
+            assert!(lookup.transaction(512).is_err());
+            assert_eq!(lookup.output(511)?, before);
+            Ok(())
+        })?;
+        let first = lookup.output(512)?;
+        let last_page = u64::from(d.seal.pages() - 1) * ergo_storage::PAGE as u64;
+        ergo_storage::power::unreadable::during(&file, &[last_page], || {
+            assert!(lookup.transaction(1023).is_err());
+            assert_eq!(lookup.output(512)?, first);
+            Ok(())
+        })?;
+        assert_eq!(lookup.transaction(1023)?, two.lookup().transaction(1023)?);
     }
     let merge = index.next_merge()?.unwrap();
     index.publish_merge(merge.build()?, durable, 200, applied)?;

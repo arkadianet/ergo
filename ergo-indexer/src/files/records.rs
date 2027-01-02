@@ -234,6 +234,70 @@ fn pieces(bytes: &mut [Vec<u8>]) -> impl FnMut() -> Result<Vec<u8>> + '_ {
     }
 }
 
+// A single box never shares a token table or a spending lookup with
+// another row. Keep its only request inline.
+struct SingleBox {
+    ranges: Vec<Piece>,
+    split: usize,
+    row: Row,
+}
+
+impl SingleBox {
+    fn plan(lookup: &mut Lookup<'_>, out: OutputLocation, spent: bool) -> Result<Self> {
+        let number = out.number;
+        // At most a token table, one output and one spending input.
+        let mut ranges = Vec::with_capacity(3);
+        let output = plan_output(lookup, &mut ranges, out, None)?;
+        let split = ranges.len();
+        let input = if spent {
+            lookup
+                .spending_input(number)?
+                .map(|i| plan_input(lookup, &mut ranges, i))
+                .transpose()?
+        } else {
+            None
+        };
+        Ok(Self {
+            ranges,
+            split,
+            row: (output, input),
+        })
+    }
+
+    fn read(self, snapshot: &impl Snapshot) -> Result<(Id, IndexedErgoBox)> {
+        let mut bytes = fetch(snapshot, &self.ranges)?;
+        drop(self.ranges);
+        let (outputs, inputs) = bytes.split_at_mut(self.split);
+        let mut next_output = pieces(outputs);
+        let mut next_input = pieces(inputs);
+        resolve(
+            self.row,
+            &mut Vec::new(),
+            &mut VlqWriter::new(),
+            &mut next_output,
+            &mut next_input,
+        )
+    }
+}
+
+// Keep a reordered batch within one spending lookup window, so grouping
+// outputs cannot split spends of the same transaction across windows.
+const SPEND_WINDOW: usize = 128;
+const _: () = assert!(SPEND_WINDOW <= u8::MAX as usize + 1);
+
+// Each item carries its unique destination in the original batch. Both
+// callers use at most SPEND_WINDOW slots. Walk cycles without a second buffer.
+fn restore_order<T, S>(values: &mut [T], slots: &mut [S], original: impl Fn(&S) -> u8) {
+    debug_assert_eq!(values.len(), slots.len());
+    for i in 0..slots.len() {
+        while usize::from(original(&slots[i])) != i {
+            let j = usize::from(original(&slots[i]));
+            values.swap(i, j);
+            slots.swap(i, j);
+        }
+    }
+}
+
 impl View {
     pub(super) fn outputs(
         &self,
@@ -242,6 +306,69 @@ impl View {
         spent: bool,
     ) -> Result<Vec<(Id, IndexedErgoBox)>> {
         self.read_boxes(snapshot, numbers, spent, std::convert::identity)
+    }
+
+    // The index is keyed by original box number, while the input bytes
+    // live in the spending transaction. Group a bounded window of hits
+    // by that transaction to reuse its checked block and directory.
+    fn plan_spends(
+        &self,
+        lookup: &mut Lookup<'_>,
+        numbers: &[u64],
+        rows: &mut [Row],
+        ranges: &mut Vec<Piece>,
+    ) -> Result<()> {
+        #[derive(Clone, Copy, Default)]
+        struct Hit {
+            slot: usize,
+            tx: u64,
+            ordinal: u16,
+            order: u8,
+        }
+
+        let mut prior: Option<usize> = None;
+        let mut plan = |hits: &mut [Hit]| -> Result<()> {
+            let sorted = hits.is_sorted_by_key(|h| h.tx);
+            if !sorted {
+                hits.sort_unstable_by_key(|h| (h.tx, h.ordinal));
+            }
+            let start = ranges.len();
+            for h in hits.iter() {
+                let previous = prior.and_then(|i| rows[i].1.as_ref()).map(|r| &r.source);
+                let input = lookup.input_at(numbers[h.slot], h.tx, h.ordinal, previous)?;
+                rows[h.slot].1 = Some(plan_input(lookup, ranges, input)?);
+                prior = Some(h.slot);
+            }
+            if !sorted {
+                // Each hit adds one range, even on the full-transaction
+                // fallback. Return these to hit order, skipping unspent slots.
+                let added = &mut ranges[start..];
+                restore_order(added, hits, |h| h.order);
+            }
+            Ok(())
+        };
+        // An all-live page has no input positions to plan.
+        let mut pending = None;
+        let mut used = 0;
+        self.visit_spends(numbers, |slot, tx, ordinal| {
+            let hits = pending.get_or_insert_with(|| [Hit::default(); SPEND_WINDOW]);
+            hits[used] = Hit {
+                slot,
+                tx,
+                ordinal,
+                order: used as u8,
+            };
+            used += 1;
+            if used == hits.len() {
+                plan(hits)?;
+                used = 0;
+            }
+            Ok(())
+        })?;
+        if let Some(hits) = &mut pending {
+            plan(&mut hits[..used])?;
+        }
+        Ok(())
     }
 
     // Change notifications retain the verified ID. Pages only need the
@@ -254,6 +381,14 @@ impl View {
         project: impl Fn((Id, IndexedErgoBox)) -> T,
     ) -> Result<Vec<T>> {
         let mut lookup = self.lookup();
+        if let &[n] = numbers {
+            let out = lookup
+                .output(n)?
+                .ok_or_else(|| invalid("unknown box number"))?;
+            let request = SingleBox::plan(&mut lookup, out, spent)?;
+            drop(lookup);
+            return Ok(vec![project(request.read(snapshot)?)]);
+        }
         let mut ranges = Vec::new();
         let mut rows: Vec<Row> = Vec::with_capacity(numbers.len());
         for &n in numbers {
@@ -268,15 +403,7 @@ impl View {
         // (and adjacent inputs of a consolidation) reuse that block.
         let split = ranges.len();
         if spent {
-            self.visit_spends(numbers, |slot, tx, ordinal| {
-                let prior = rows[..slot]
-                    .last()
-                    .and_then(|(_, s)| s.as_ref())
-                    .map(|s| &s.source);
-                let input = lookup.input_at(numbers[slot], tx, ordinal, prior)?;
-                rows[slot].1 = Some(plan_input(&mut lookup, &mut ranges, input)?);
-                Ok(())
-            })?;
+            self.plan_spends(&mut lookup, numbers, &mut rows, &mut ranges)?;
         }
         drop(lookup);
         let mut bytes = fetch(snapshot, &ranges)?;
@@ -302,6 +429,35 @@ impl View {
         Ok(result)
     }
 
+    /// Transaction pages interleave old inputs with consecutive outputs.
+    /// Read by creation order to share directories, then give each result
+    /// back to its original slot, including repeated box numbers.
+    pub(super) fn transaction_boxes(
+        &self,
+        snapshot: &impl Snapshot,
+        numbers: &[u64],
+    ) -> Result<Vec<IndexedErgoBox>> {
+        if !(4..=SPEND_WINDOW).contains(&numbers.len())
+            || numbers.is_sorted()
+            || numbers.is_sorted_by(|a, b| a >= b)
+        {
+            return self.boxes(snapshot, numbers);
+        }
+        let mut slots = [0u8; SPEND_WINDOW];
+        let slots = &mut slots[..numbers.len()];
+        for (i, slot) in slots.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        slots.sort_unstable_by_key(|&slot| numbers[usize::from(slot)]);
+        let mut ordered = [0; SPEND_WINDOW];
+        for (&slot, n) in slots.iter().zip(&mut ordered) {
+            *n = numbers[usize::from(slot)];
+        }
+        let mut rows = self.boxes(snapshot, &ordered[..numbers.len()])?;
+        restore_order(&mut rows, slots, |&i| i);
+        Ok(rows)
+    }
+
     pub fn boxes(&self, snapshot: &impl Snapshot, numbers: &[u64]) -> Result<Vec<IndexedErgoBox>> {
         self.read_boxes(snapshot, numbers, true, |(_, record)| record)
     }
@@ -309,28 +465,7 @@ impl View {
     pub fn box_by_id(&self, snapshot: &impl Snapshot, id: &Id) -> Result<Option<IndexedErgoBox>> {
         self.lookup().match_output(
             id,
-            |lookup, out| {
-                let number = out.number;
-                // At most a token table, one output and one spending input.
-                let mut ranges = Vec::with_capacity(3);
-                let output = plan_output(lookup, &mut ranges, out, None)?;
-                let split = ranges.len();
-                let input = lookup
-                    .spending_input(number)?
-                    .map(|i| plan_input(lookup, &mut ranges, i))
-                    .transpose()?;
-                let mut bytes = fetch(snapshot, &ranges)?;
-                let (outputs, inputs) = bytes.split_at_mut(split);
-                let mut next_output = pieces(outputs);
-                let mut next_input = pieces(inputs);
-                resolve(
-                    (output, input),
-                    &mut Vec::new(),
-                    &mut VlqWriter::new(),
-                    &mut next_output,
-                    &mut next_input,
-                )
-            },
+            |lookup, out| SingleBox::plan(lookup, out, true)?.read(snapshot),
             |record| Ok(record.is_spent()),
         )
     }

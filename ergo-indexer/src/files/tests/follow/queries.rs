@@ -48,6 +48,27 @@ fn a_request_pins_both_sides_of_a_fork_and_never_mixes_answers() -> Result<()> {
             Some(record.clone())
         ]
     );
+    // The request still sees the original fork. A transaction batch may
+    // include the same box as both a created output and a spent input.
+    let expected = (0..4)
+        .map(|n| a.box_by_global_index(n).unwrap())
+        .collect::<Vec<_>>();
+    for len in [0, 1, 3, 4, 127, 128, 129, 255, 256, 257] {
+        let numbers = [3, 0, 3, 1, 2, 0, 1]
+            .into_iter()
+            .cycle()
+            .take(len)
+            .collect::<Vec<_>>();
+        let actual = a.transaction_boxes(&numbers).unwrap();
+        assert_eq!(actual.len(), len);
+        for (record, &n) in actual.iter().zip(&numbers) {
+            assert_eq!(record, &expected[n as usize]);
+        }
+    }
+    assert!(a
+        .transaction_boxes(&[3, 0, 4, 1, 3])
+        .unwrap_err()
+        .is_temporary());
     let missing = a.transaction_boxes(&[3, 4]).unwrap_err();
     assert!(missing.is_temporary());
     assert!(!missing.is_store_unavailable());

@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::SECTION_HEIGHT_INDEX;
-use ergo_storage::block::{Assembly, Decoder, ReadFrame};
+use ergo_storage::block::{Assembly, Decoder, Part, ReadFrame};
 use std::ops::Range;
 
 #[derive(Debug, PartialEq)]
@@ -103,6 +103,15 @@ enum Source {
         last: u32,
         height: u32,
     },
+}
+
+// A frame may have many short sections. Rule out unrelated IDs by
+// the first four bytes and check the full ID on a prefix match.
+fn locate(parts: &[Part], id: &Id) -> Option<usize> {
+    parts.iter().position(|p| {
+        let key = &p.section.id;
+        key[..4] == id[..4] && key == id
+    })
 }
 
 // Open each table at most once per group of requests. Keep a missing
@@ -281,7 +290,7 @@ impl BlockFiles {
                             }
                             // One checked part per section ID. All ranges in
                             // this group ask for that same part, if present.
-                            let part = parts.iter().find(|p| p.section.id == group[0].id);
+                            let part = locate(parts, &group[0].id).map(|i| &parts[i]);
                             group.iter().any(|q| {
                                 // Empty ranges still require proof of existence.
                                 q.range.as_ref().is_none_or(|r| {
@@ -302,7 +311,7 @@ impl BlockFiles {
                 let high = parts.iter().map(|p| p.section.height).max().unwrap();
                 for (slots, source) in targets {
                     let q = &queries[slots.start];
-                    let found = parts.iter().position(|p| p.section.id == q.id);
+                    let found = locate(parts, &q.id);
                     let section = match source {
                         Source::Id(s) => {
                             if found.is_none_or(|slot| parts[slot].section != s) {

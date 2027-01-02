@@ -212,7 +212,7 @@ impl<S: Snapshot + Send + Sync + 'static> IndexerQuery for Queries<S> {
     fn transaction_boxes(&self, numbers: &[u64]) -> Answer<Vec<Option<IndexedBoxDto>>> {
         let p = self.pin()?;
         p.view
-            .boxes(&p.chain, numbers)
+            .transaction_boxes(&p.chain, numbers)
             .map(|rows| rows.into_iter().map(Some).collect())
             .map_err(failed)
     }
@@ -235,6 +235,11 @@ impl<S: Snapshot + Send + Sync + 'static> IndexerQuery for Queries<S> {
         p.view
             .transaction_by_id(&p.chain, id.as_bytes())
             .map_err(failed)
+    }
+
+    fn txs_by_ids(&self, ids: &[TxId]) -> Answer<Option<Vec<IndexedTxDto>>> {
+        let p = self.pin()?;
+        p.view.transactions_by_id(&p.chain, ids).map_err(failed)
     }
 
     fn tx_by_global_index(&self, n: u64) -> Answer<Option<IndexedTxDto>> {

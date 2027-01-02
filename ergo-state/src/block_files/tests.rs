@@ -32,6 +32,65 @@ fn apply(db: &Database, files: &BlockFiles, inputs: &[Input<'_>]) -> Result<()> 
 }
 
 #[test]
+fn range_reads_check_the_full_section_id_across_a_rollback() -> Result<()> {
+    use crate::store::TransactionRead;
+    let dir = tempdir().unwrap();
+    let (db, files) = attach(&dir.path().join("state.redb"));
+    // IDs differ only at the very end. Keep all bodies in one frame.
+    let bytes = (1..=24u8).map(|i| [i; 31]).collect::<Vec<_>>();
+    let inputs = bytes
+        .iter()
+        .map(|b| {
+            let mut s = section(7, 102, u32::from(b[0]), b);
+            s.id[31] = b[0];
+            s
+        })
+        .collect::<Vec<_>>();
+    let mut mixed = inputs.clone();
+    let mut extension = section(7, 108, 4, b"extension");
+    extension.id[31] = 99;
+    mixed.insert(4, extension);
+    apply(&db, &files, &mixed)?;
+    let live = db.begin_read()?;
+    let frames = catalog::at_height(&live, Stream::Body, 1)?;
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].last, 24);
+    let tx = crate::begin_write_qr(&db)?;
+    files.rollback(&tx, 0)?;
+    tx.commit()?;
+    let displaced = db.begin_read()?;
+    let order = [17usize, 18, 19, 3, 2, 1, 0, 23, 12, 13, 23, 0, 0, 2];
+    let requests = order
+        .iter()
+        .enumerate()
+        .map(|(j, &i)| TransactionRead {
+            id: inputs[i].id,
+            height: inputs[i].height,
+            range: (j % 3 != 1).then_some(5..14),
+        })
+        .collect::<Vec<_>>();
+    let expected = order
+        .iter()
+        .enumerate()
+        .map(|(j, &i)| {
+            Some(if j % 3 == 1 {
+                bytes[i].to_vec()
+            } else {
+                bytes[i][5..14].to_vec()
+            })
+        })
+        .collect::<Vec<_>>();
+    for snapshot in [&live, &displaced] {
+        let sections = sections::open_with(snapshot, Some(&files))?;
+        assert_eq!(sections.transactions(&requests)?, expected);
+        let mut wrong_height = requests.clone();
+        wrong_height[2].height -= 1;
+        assert!(sections.transactions(&wrong_height).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn one_snapshot_resolves_ranges_across_frames_by_height_and_by_id() -> Result<()> {
     let dir = tempdir().unwrap();
     let path = dir.path().join("state.redb");
