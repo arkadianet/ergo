@@ -38,8 +38,9 @@ pub(super) fn validate_rent_output_indices(
 /// Scala `Seq[Any].distinct` compares primitive numbers across widths and
 /// Tuple2/Option fields with Scala equality. Tuple nodes and tuple constants
 /// of other arities are Coll[Any], whose elements use Java equality (boxed
-/// numeric widths matter). Typed collections retain their element RType;
-/// GroupGenerator/ConcreteCollection node encodings do not affect equality.
+/// numeric widths matter). A collection constant with non-pair tuple items
+/// uses Coll[Any] as its element type. A collection node keeps the declared
+/// item type, so even empty collections can compare differently.
 /// The numbers beside items stand for a type's written form ([`Shapes`]).
 #[derive(PartialEq, Eq, Hash)]
 enum RuntimeKey {
@@ -63,6 +64,8 @@ struct Shapes {
     /// Number by the address of the shared type part it was written from,
     /// which the transaction keeps alive while the keys are built.
     by_part: HashMap<usize, u32>,
+    /// By the same address: whether a tuple type holds a tuple of no items.
+    empties: HashMap<usize, bool>,
 }
 
 impl Shapes {
@@ -81,6 +84,26 @@ impl Shapes {
         let number = self.number(shape);
         self.by_part.insert(types.address(), number);
         number
+    }
+
+    /// The number of the item type Coll[Any], as `of_item_type` writes it.
+    fn of_coll_any(&mut self) -> u32 {
+        self.number(vec![1, 0x0c, 0x61])
+    }
+
+    /// Whether these are the types of a tuple of no items, or of one that holds
+    /// such a tuple at any depth. Its value equals an empty Coll[Any], which has
+    /// another type, so its items get keys of their own.
+    fn holds_empty_tuple(&mut self, types: &TypeList) -> bool {
+        if let Some(known) = self.empties.get(&types.address()) {
+            return *known;
+        }
+        let holds = types.is_empty()
+            || types
+                .iter()
+                .any(|t| matches!(t, SigmaType::STuple(inner) if self.holds_empty_tuple(inner)));
+        self.empties.insert(types.address(), holds);
+        holds
     }
 
     fn of_item_type(&mut self, tpe: &TypeRef) -> Result<u32, ValidationError> {
@@ -122,7 +145,9 @@ fn tuple_key<'a>(
     let mut left_out = Vec::with_capacity(types.len());
     let mut keys = Vec::new();
     for (tpe, value) in types.iter().zip(items) {
-        let covered = tpe.carries_no_data() && holds_no_data(tpe, value);
+        let covered = tpe.carries_no_data()
+            && holds_no_data(tpe, value)
+            && !matches!(tpe, SigmaType::STuple(inner) if shapes.holds_empty_tuple(inner));
         left_out.push((tpe, covered));
         if !covered {
             keys.push(item_key(tpe, value, java, shapes)?);
@@ -205,7 +230,12 @@ fn runtime_key(
                 ));
             };
             let java = types.len() != 2;
-            let (shape, items) = match items.stored_at(types) {
+            let stored = if shapes.holds_empty_tuple(types) {
+                None
+            } else {
+                items.stored_at(types)
+            };
+            let (shape, items) = match stored {
                 Some(stored) => (
                     shapes.of_tuple(types),
                     stored
@@ -252,7 +282,20 @@ fn runtime_key(
                     )));
                 }
             }
-            let item_type = shapes.of_item_type(inner)?;
+            if matches!(**inner, SigmaType::SAny) {
+                // No value has the type Any, so this is an empty Coll[Any],
+                // which is also the value of a tuple of no items.
+                let (shape, items) = tuple_key(&TypeList::default(), [].iter(), true, shapes)?;
+                return Ok(RuntimeKey::AnyCollection(shape, items));
+            }
+            let item_type = match (value, &**inner) {
+                // A collection constant reads tuples of other than two items as
+                // Coll[Any], whatever their types; a collection node keeps them.
+                (SigmaValue::Coll(_), SigmaType::STuple(types)) if types.len() != 2 => {
+                    shapes.of_coll_any()
+                }
+                _ => shapes.of_item_type(inner)?,
+            };
             let items = match value {
                 SigmaValue::Coll(CollValue::BoolBits(vs)) => vs
                     .iter()
@@ -421,8 +464,9 @@ mod tests {
         assert!(validate_rent_output_indices(&tx, height).is_ok());
     }
 
-    /// Exact ValueSerializer bytes from RentTupleEqualityProbe.scala; parse the
-    /// complete input so ContextExtension retains tuple node/constant identity.
+    /// Cases a–l come from RentTupleEqualityProbe.scala. Cases m–s compare
+    /// deserialized values with Scala 6.0.9 and 6.1.9 using List.distinct.
+    /// Parse the complete input to preserve node and constant encodings.
     #[test]
     fn rent_distinct_tuple_values_match_scala_wire_probe() {
         let cases = [
@@ -488,6 +532,48 @@ mod tests {
                 false,
             ),
             ("l primitive numeric widths", "0302", "0402", true),
+            (
+                "m empty collections of triples, other item types",
+                "0c4803030300",
+                "0c4805050500",
+                true,
+            ),
+            (
+                "n empty collection of triples, constant vs node",
+                "0c4803030300",
+                "830048030303",
+                false,
+            ),
+            (
+                "o empty collection of triples, Coll[Any] node",
+                "0c4803030300",
+                "83000c61",
+                true,
+            ),
+            (
+                "p tuple of no items, empty Coll[Any] node",
+                "8600",
+                "830061",
+                true,
+            ),
+            (
+                "q tuple of no items, empty Coll[Any]",
+                "8600",
+                "0c6100",
+                true,
+            ),
+            (
+                "r tuple of no items inside a pair",
+                "860286000300",
+                "86028300610300",
+                true,
+            ),
+            (
+                "s tuple of no items, Coll[Coll[Any]] node",
+                "8600",
+                "83000c61",
+                false,
+            ),
         ];
         let height = DISTINCT_RENT_OUTPUTS_ACTIVATION_HEIGHT;
         for (name, left, right, duplicate) in cases {

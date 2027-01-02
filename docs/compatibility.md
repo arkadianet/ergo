@@ -244,6 +244,12 @@ exact figure depends on peer and hardware conditions.
 
 ## How parity is checked
 
+Storage rent rule 125 checks for repeated values of context variable 127
+from block 1,885,000. The [collection equality tests](../ergo-validation/src/tx/rent_outputs.rs)
+use Scala 6.0.9 and 6.1.9 as references for empty collections and tuples.
+They check both input orders and cover the blocks immediately before and
+after activation as well as the activation block itself.
+
 Wallet-file encryption and the modern/pre-1627 derivation paths are pinned to
 fresh fixtures from Scala wallet 6.0.6 at commit
 `23aabead88774d27f2c9190ace3c9abbc8f1d5cb`. Every PR regenerates the fixture and
