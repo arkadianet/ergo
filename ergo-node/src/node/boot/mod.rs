@@ -344,7 +344,7 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
         at_tip,
         state_redb_cache_bytes,
         index_layer_bytes = if config.indexer_config.enabled {
-            file_index_budget(config.redb_cache_budgets.indexer).bytes(at_tip)
+            file_index_budget(config.redb_cache_budgets.indexer).syncing
         } else {
             0
         },
@@ -403,7 +403,6 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
             db_path,
             ergo_state::StateBackendKind::Digest(store),
             boot_sentinel,
-            at_tip,
             data_directory_lock,
         )
         .await;
@@ -735,7 +734,6 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
         db_path,
         ergo_state::StateBackendKind::Utxo(store),
         boot_sentinel,
-        at_tip,
         data_directory_lock,
     )
     .await
@@ -786,13 +784,11 @@ fn repair_hint(db: &redb::Database, dir: &std::path::Path) {
 ///
 /// `boot_sentinel` is the Mode-3 prune sentinel the UTXO arm reads at
 /// open; the digest backend never prunes, so it passes the inert floor.
-/// `at_tip`: the last applied block is recent, see [`starts_at_tip`].
 async fn run_inner_with_backend(
     config: NodeConfig,
     db_path: std::path::PathBuf,
     mut store: ergo_state::StateBackendKind,
     boot_sentinel: u32,
-    at_tip: bool,
     data_directory_lock: std::sync::Arc<crate::data_upgrade::DataDirectoryLock>,
 ) -> Result<RunHandle, NodeError> {
     recheck_earlier_rejections(&mut store);
@@ -810,7 +806,7 @@ async fn run_inner_with_backend(
     // shadow validation, hydrate/recover, NiPoPoW resume classification.
     let block_upgrade =
         super::block_upgrade::Worker::start(&store, &db_path, &data_directory_lock)?;
-    let sync = sync_setup::setup(&config, &mut store, boot_sentinel, at_tip)?;
+    let sync = sync_setup::setup(&config, &mut store, boot_sentinel)?;
     let coordinator = sync.coordinator;
     let executor = sync.executor;
 
