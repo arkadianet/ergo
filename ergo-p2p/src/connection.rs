@@ -309,7 +309,7 @@ impl AdmittedFrame {
 
         // One job per peer, two process-wide. A detached blocking job
         // retains the CPU slot and both allocations' permits until it exits.
-        static DECODERS: Semaphore = Semaphore::const_new(2);
+        static DECODERS: Semaphore = Semaphore::const_new(block_compression::WORKERS_PER_DIRECTION);
         let worker = DECODERS.acquire().await.expect("static semaphore");
         tokio::task::spawn_blocking(move || {
             let _worker = worker;

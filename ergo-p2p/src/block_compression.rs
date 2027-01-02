@@ -2,11 +2,13 @@
 //! one independent checksummed Zstd frame of the original code-33 payload.
 //! Framing, including its checksum over the envelope, is unchanged.
 
-use std::io::Cursor;
+use std::io::{self, Cursor};
+use std::sync::Mutex;
 
 use crate::message::{MAX_MODIFIERS, MAX_MODIFIER_MESSAGE_SIZE};
 use crate::types::ModifierTypeId;
 use ergo_primitives::reader::VlqReader;
+use zstd::bulk::{Compressor, Decompressor};
 use zstd::zstd_safe::{self, FrameHeaderStatus, FrameType};
 
 /// The same pair identifies the handshake offer and the message payload.
@@ -18,6 +20,49 @@ pub const MIN_DECODED: usize = 4096;
 pub const MAX_DECODED: usize = MAX_MODIFIER_MESSAGE_SIZE;
 /// A compressed payload, including the prefix, must save at least one byte.
 pub const MAX_ENCODED: usize = MAX_DECODED - 1;
+
+/// Bound both the blocking jobs and the contexts retained between them.
+pub const WORKERS_PER_DIRECTION: usize = 2;
+
+// Tokio may run successive blocking jobs on different OS threads. Keep one
+// reusable context per worker slot, independent of the blocking pool's size.
+// The worker owns its context exclusively during the one-shot bulk call.
+struct ContextPool<T> {
+    idle: Mutex<[Option<T>; WORKERS_PER_DIRECTION]>,
+    create: fn() -> io::Result<T>,
+}
+
+impl<T> ContextPool<T> {
+    const fn new(create: fn() -> io::Result<T>) -> Self {
+        Self {
+            idle: Mutex::new([const { None }; WORKERS_PER_DIRECTION]),
+            create,
+        }
+    }
+
+    fn run<R>(&self, job: impl FnOnce(&mut T) -> io::Result<R>) -> io::Result<R> {
+        let idle = || self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let cached = idle().iter_mut().find_map(Option::take);
+        let mut context = match cached {
+            Some(context) => context,
+            None => (self.create)()?,
+        };
+        // No lock during allocation or codec work. Each bulk operation
+        // starts an independent frame, including after an earlier error.
+        let result = job(&mut context);
+        if let Some(slot) = idle().iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(context);
+        }
+        result
+    }
+}
+
+static COMPRESSORS: ContextPool<Compressor<'static>> = ContextPool::new(|| {
+    let mut compressor = Compressor::new(1)?;
+    compressor.include_checksum(true)?;
+    Ok(compressor)
+});
+static DECOMPRESSORS: ContextPool<Decompressor<'static>> = ContextPool::new(Decompressor::new);
 
 pub(crate) fn encoded_size_ok(len: usize) -> bool {
     (PREFIX + 1..=MAX_ENCODED).contains(&len)
@@ -50,14 +95,14 @@ pub fn encode(payload: &[u8]) -> Option<Vec<u8>> {
     if !eligible(payload) {
         return None;
     }
-    let mut compressor = zstd::bulk::Compressor::new(1).ok()?;
-    compressor.include_checksum(true).ok()?;
     let mut envelope = Vec::with_capacity(payload.len() - 1);
     envelope.extend_from_slice(&V1);
     envelope.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     let mut dest = Cursor::new(envelope);
     dest.set_position(PREFIX as u64);
-    compressor.compress_to_buffer(payload, &mut dest).ok()?;
+    COMPRESSORS
+        .run(|compressor| compressor.compress_to_buffer(payload, &mut dest))
+        .ok()?;
     let envelope = dest.into_inner();
     fits(envelope.len(), payload.len()).then_some(envelope)
 }
@@ -93,9 +138,8 @@ pub(crate) fn decode(payload: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut output = Vec::with_capacity(len);
-    zstd::bulk::Decompressor::new()
-        .ok()?
-        .decompress_to_buffer(compressed, &mut output)
+    DECOMPRESSORS
+        .run(|decoder| decoder.decompress_to_buffer(compressed, &mut output))
         .ok()?;
     (output.len() == len && eligible(&output)).then_some(output)
 }
@@ -122,6 +166,48 @@ mod tests {
         buf.extend_from_slice(&(raw.len() as u32).to_be_bytes());
         buf.extend(c.compress(raw).unwrap());
         buf
+    }
+
+    #[test]
+    fn contexts_follow_worker_slots_across_threads() {
+        let pool = ContextPool::new(|| Ok(0));
+        let use_both = || {
+            pool.run(|first| {
+                assert!(pool.idle.try_lock().is_ok());
+                pool.run(|second| {
+                    *first += 1;
+                    *second += 1;
+                    Ok((*first, *second))
+                })
+            })
+            .unwrap()
+        };
+        assert_eq!(use_both(), (1, 1));
+        let again = std::thread::scope(|s| s.spawn(use_both).join().unwrap());
+        assert_eq!(again, (2, 2));
+    }
+
+    #[test]
+    fn reused_contexts_keep_frames_independent_after_codec_errors() {
+        // Private pools guarantee the very same contexts handle each job,
+        // even while other tests are using the production workers.
+        let encoders = ContextPool::new(COMPRESSORS.create);
+        let decoders = ContextPool::new(DECOMPRESSORS.create);
+        for kind in [102, 108, 102] {
+            let raw = reply(kind);
+            // Incompressible replies can exhaust the bounded destination.
+            assert!(encoders
+                .run(|c| c.compress_to_buffer(&raw, &mut [0u8; 1][..]))
+                .is_err());
+            let frame = encoders.run(|c| c.compress(&raw)).unwrap();
+            assert_eq!(frame, &envelope(&raw, true)[PREFIX..]);
+
+            let mut corrupt = frame.clone();
+            *corrupt.last_mut().unwrap() ^= 1;
+            assert!(decoders.run(|d| d.decompress(&corrupt, raw.len())).is_err());
+            let decoded = decoders.run(|d| d.decompress(&frame, raw.len())).unwrap();
+            assert_eq!(decoded, raw);
+        }
     }
 
     #[test]

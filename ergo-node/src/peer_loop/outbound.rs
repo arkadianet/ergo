@@ -34,7 +34,7 @@ pub struct QueuedFrame {
     _permit: OwnedSemaphorePermit,
 }
 
-static ENCODERS: Semaphore = Semaphore::const_new(2);
+static ENCODERS: Semaphore = Semaphore::const_new(block_compression::WORKERS_PER_DIRECTION);
 
 impl QueuedFrame {
     /// Keep the original queue charge through the worker and the write.
@@ -171,7 +171,9 @@ mod tests {
         let charge = wire_len(original.payload.len());
         let (tx, mut rx) = with_limits(2, charge);
         tx.try_send(original.clone()).unwrap();
-        let busy = ENCODERS.try_acquire_many(2).unwrap();
+        let busy = ENCODERS
+            .try_acquire_many(block_compression::WORKERS_PER_DIRECTION as u32)
+            .unwrap();
         let plain = rx.try_recv().unwrap().prepare(true).await.unwrap();
         assert_eq!(plain.code, CODE_MODIFIER);
         assert_eq!(plain.payload, original.payload);
