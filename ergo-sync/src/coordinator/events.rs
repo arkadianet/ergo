@@ -1037,9 +1037,10 @@ impl SyncCoordinator {
         let mut actions = Vec::new();
         self.tx_sources.release_held_off(now);
         self.tx_sources.resume_deferred();
+        let read_to = self.read_to(now);
         let result = self
             .delivery
-            .check_timeouts_gated(self.read_to(now), self.last_modifier_got_time);
+            .check_timeouts_gated(read_to, self.last_modifier_got_time);
 
         let header_type = ModifierTypeId::Header.as_byte();
         let tx_type = ModifierTypeId::Transaction.as_byte();
@@ -1069,6 +1070,14 @@ impl SyncCoordinator {
             // penalize or re-request — leave the peer untouched.
             if block_ids.is_empty() {
                 continue;
+            }
+            // Other peers' progress makes a timeout soft. A silent peer
+            // can still sit out a fresh batch when alternatives exist.
+            if block_ids.iter().any(|key| {
+                ModifierTypeId::is_block_body_section(key.0) && !self.is_off_chain_section(key)
+            }) {
+                self.delivery
+                    .note_section_timeout(failed_peer, read_to, now);
             }
             // Hard vs soft: penalize only when at least one timed-out
             // block modifier is in the delivery tracker's `penalize` set

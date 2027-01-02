@@ -127,10 +127,34 @@ impl std::fmt::Debug for ModifierId {
 
 /// Compute Blake2b-256 hash of data.
 pub fn blake2b256(data: &[u8]) -> Digest32 {
-    let hash = blake2b_simd::Params::new().hash_length(32).hash(data);
+    digest32(blake2b_simd::Params::new().hash_length(32).hash(data))
+}
+
+fn digest32(hash: blake2b_simd::Hash) -> Digest32 {
     let mut bytes = [0u8; 32];
     bytes.copy_from_slice(hash.as_bytes());
     Digest32(bytes)
+}
+
+/// Incremental [`blake2b256`] for inputs assembled from several byte slices.
+pub struct Blake2b256(blake2b_simd::State);
+
+impl Default for Blake2b256 {
+    fn default() -> Self {
+        Self(blake2b_simd::Params::new().hash_length(32).to_state())
+    }
+}
+
+impl Blake2b256 {
+    /// Append the next bytes, without any length prefix or separator.
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    /// Finish hashing the concatenation of all the slices.
+    pub fn finalize(self) -> Digest32 {
+        digest32(self.0.finalize())
+    }
 }
 
 #[cfg(test)]
@@ -174,6 +198,18 @@ mod tests {
     fn blake2b256_is_deterministic_and_input_sensitive() {
         assert_eq!(blake2b256(b"ergo"), blake2b256(b"ergo"));
         assert_ne!(blake2b256(b"ergo"), blake2b256(b"bitcoin"));
+    }
+
+    #[test]
+    fn incremental_hash_matches_one_shot_across_block_boundaries() {
+        let bytes: Vec<u8> = (0..=255).cycle().take(385).collect();
+        for split in 0..=bytes.len() {
+            let mut hash = Blake2b256::default();
+            hash.update(&bytes[..split]);
+            hash.update(&[]);
+            hash.update(&bytes[split..]);
+            assert_eq!(hash.finalize(), blake2b256(&bytes));
+        }
     }
 
     // ----- invariants (load-bearing) -----

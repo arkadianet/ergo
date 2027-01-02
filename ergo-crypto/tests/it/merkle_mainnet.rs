@@ -227,17 +227,17 @@ fn extension_root_blocks_700000_700010() {
 }
 
 #[test]
-#[ignore = "needs gitignored headers_417785_417800.json — extract via test-vectors/scripts then run with --ignored"]
-fn extension_root_blocks_417785_417800() {
+fn transaction_and_extension_roots_across_v2_activation() {
     let blocks = load_blocks("../test-vectors/mainnet/blocks_417785_417800.json");
-    let headers = load_headers_map("../test-vectors/mainnet/headers_417785_417800.json");
+    let headers = load_headers_map("../test-vectors/mainnet/headers_v1v2_parity_curated.json");
+    assert_eq!(blocks.len(), 16);
     for block in &blocks {
         let header = headers
             .get(&block.height)
             .unwrap_or_else(|| panic!("no header for height {}", block.height));
+        verify_transactions_root(block, header);
         verify_extension_root(block, header);
     }
-    eprintln!("{} v1→v2 blocks extension root verified", blocks.len());
 }
 
 #[test]

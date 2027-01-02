@@ -37,6 +37,7 @@ pub use candidate::{
 pub(crate) use candidate_indexed::write_ergo_box_candidate_indexed_for_wire_check;
 pub use candidate_indexed::{read_ergo_box_candidate_indexed, write_ergo_box_candidate_indexed};
 pub use recover::{read_box_of_accepted_transaction, readings_of_box};
+pub(crate) use script::with_shared_types;
 pub use script::{script_sharing_report, set_script_sharing, ScriptSharing, ScriptSharingReport};
 pub(crate) use whole::{accepted_box_from_parts, ReadBoxParts};
 pub use whole::{

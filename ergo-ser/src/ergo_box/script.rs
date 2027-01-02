@@ -7,13 +7,16 @@
 //! A shared script skips the parse, the acceptance gates and the canonical
 //! re-serialization, and allocates nothing for the tree or its bytes.
 //!
-//! Sharing is exact. A script is kept only when its parse depended on
+//! On an exact miss, eligible scripts may reuse a parsed expression with
+//! freshly read constants of the same types (see [`template`]).
+//!
+//! A script is kept only when its parse depended on
 //! nothing but its own bytes and the reader's settings, so that equal leading
 //! bytes under equal settings give an equal parse:
 //!
 //! - It was read at the top level of its reader (`Settings::of`).
 //! - It was parsed against no earlier variable bindings, so every variable it
-//!   uses is one it binds itself (`read_box_script_in`).
+//!   uses is one it binds itself (`read_script`).
 //! - No tree was kept unparsed during the parse, neither the script nor one
 //!   nested in a box it holds (`Before::finish`): such a tree leaves reader
 //!   levels open and its constants on the reader.
@@ -22,6 +25,11 @@
 //! it recorded and the variable ids it bound) is kept with the script and put
 //! back on the reader each time it is shared.
 
+mod template;
+mod types;
+
+pub(crate) use types::with_shared_types;
+
 use std::collections::HashMap;
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -29,7 +37,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use ergo_primitives::reader::{BindingTypes, ReadError, VlqReader};
 
-use crate::ergo_tree::ErgoTree;
+use crate::ergo_tree::{ErgoTree, DEFAULT_ACTIVATED_SCRIPT_VERSION};
 use crate::error::WriteError;
 use crate::opcode::BoundTypes;
 
@@ -104,17 +112,30 @@ pub fn script_sharing_report() -> ScriptSharingReport {
 /// Read the script of a box at the reader's position: the parse, the
 /// acceptance gates of an untrusted reader, and the canonical bytes.
 pub(super) fn read_box_script(r: &mut VlqReader) -> Result<BoxScript, ReadError> {
-    read_box_script_in(script_sharing(), kept(), r)
+    read_script(script_sharing(), kept(), r, Scope::Box)
 }
 
-fn read_box_script_in(
+/// Only transaction outputs use the indexed token table. A tree version
+/// on this reader can come from the block section's ambient context.
+pub(super) fn read_indexed_box_script(r: &mut VlqReader) -> Result<BoxScript, ReadError> {
+    read_script(script_sharing(), kept(), r, Scope::IndexedOutput)
+}
+
+#[derive(Clone, Copy)]
+enum Scope {
+    Box,
+    IndexedOutput,
+}
+
+fn read_script(
     mode: ScriptSharing,
     kept: &Kept,
     r: &mut VlqReader,
+    scope: Scope,
 ) -> Result<BoxScript, ReadError> {
     let settings = match mode {
         ScriptSharing::Off => None,
-        ScriptSharing::On | ScriptSharing::Verify => Settings::of(r),
+        ScriptSharing::On | ScriptSharing::Verify => Settings::of(r, scope),
     };
     let Some(settings) = settings else {
         return parse_box_script(r).map(|(script, _)| script);
@@ -122,10 +143,27 @@ fn read_box_script_in(
     let start = r.position();
     let rest = r.data_slice(start, start + r.remaining());
     if rest.starts_with(&P2PK_HEAD) {
-        // Never kept (see `is_p2pk`), so not looked up either.
+        // Only the canonical compressed-key encoding has this shortcut.
+        // Identities (including noncanonical ones), invalid leads and
+        // truncated scripts retain the full reader's behavior.
+        if let Some(bytes) = rest.first_chunk::<36>() {
+            if matches!(bytes[3], 2 | 3) {
+                return read_p2pk(r, bytes, settings, mode);
+            }
+        }
         return parse_box_script(r).map(|(script, _)| script);
     }
-    let shared = kept.lookup(&settings, rest);
+    let mut shared = kept.lookup(&settings, rest);
+    let mut pool = None;
+    if shared.is_none() {
+        pool = template::Pool::read(kept, &settings, rest);
+        if let Some(pool) = &mut pool {
+            shared = pool.instantiate(kept, settings, rest);
+            if let (ScriptSharing::On, Some(instance)) = (mode, &shared) {
+                pool.keep_instance(kept, instance);
+            }
+        }
+    }
     if mode == ScriptSharing::On {
         if let Some(shared) = shared {
             shared.put_on(r, start);
@@ -182,7 +220,10 @@ fn read_box_script_in(
     if let Some(shared) = shared {
         compare(&shared, &script, &before, r, start);
     } else if let Some(parsed) = parsed {
-        kept.keep(settings, parsed);
+        let script = kept.keep(settings, parsed);
+        if let Some(pool) = pool {
+            pool.remember(kept, &script);
+        }
     }
     Ok(script)
 }
@@ -233,6 +274,7 @@ fn parse_box_script(r: &mut VlqReader) -> Result<(BoxScript, bool), ReadError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Settings {
     activated_script_version: Option<u8>,
+    ambient_tree_version: Option<u8>,
     embeddable_activated_version: Option<u8>,
     trusted: bool,
     strict_method_resolution: bool,
@@ -259,11 +301,21 @@ impl Settings {
     /// after a script on the same reader was kept unparsed and left reader
     /// levels open, or with too little of the box window left for the
     /// script's header.
-    fn of(r: &VlqReader) -> Option<Self> {
+    fn of(r: &VlqReader, scope: Scope) -> Option<Self> {
+        // For v1-v3 blocks, enter_block_scope sets both versions to 1.
+        // The output's own header scopes its script, then the reader must
+        // still use the ambient version for registers. Keep this context
+        // distinct in the key and never relax the nested-box guard.
+        let ambient = Some(DEFAULT_ACTIVATED_SCRIPT_VERSION);
+        let block_output = matches!(scope, Scope::IndexedOutput)
+            && r.ergo_tree_version() == ambient
+            && r.activated_script_version() == ambient
+            && r.tracks_val_bindings()
+            && r.scala_level() == 0;
         let top_level = r.nesting_depth_base() == 0
             && r.leaked_levels() == 0
             && r.unresolved_method_checkpoint().is_none()
-            && r.ergo_tree_version().is_none()
+            && (r.ergo_tree_version().is_none() || block_output)
             && r.constant_pool_len().is_none()
             // A reader that does not track its bindings cannot read a script
             // against none of them; the types of earlier ones can shape it.
@@ -276,6 +328,7 @@ impl Settings {
         }
         Some(Self {
             activated_script_version: r.activated_script_version(),
+            ambient_tree_version: r.ergo_tree_version(),
             embeddable_activated_version: r.embeddable_activated_version(),
             trusted: r.is_trusted(),
             strict_method_resolution: r.strict_method_resolution(),
@@ -301,6 +354,8 @@ struct Shared {
     binding_writes: usize,
     /// Set by a use; cleared when the script is passed over for removal.
     used: AtomicBool,
+    /// The types of this exact, immutable tree, populated on first evaluation.
+    types: OnceLock<types::Types>,
 }
 
 impl Shared {
@@ -429,6 +484,72 @@ fn is_p2pk(bytes: &[u8]) -> bool {
     bytes.len() == 36 && bytes.starts_with(&P2PK_HEAD)
 }
 
+/// The fixed P2PK template is a v0 tree with one inline SigmaProp, no
+/// methods or bindings, and no normalization for a compressed point. Read
+/// the point through the ordinary codec so deferred validation sees it.
+/// Never retain the address in the script cache.
+fn read_p2pk(
+    r: &mut VlqReader,
+    bytes: &[u8; 36],
+    settings: Settings,
+    mode: ScriptSharing,
+) -> Result<BoxScript, ReadError> {
+    use crate::ergo_tree::HasDeserialize;
+    use crate::opcode::Expr;
+    use crate::sigma_type::SigmaType;
+    use crate::sigma_value::{SigmaBoolean, SigmaValue};
+
+    let mark = (mode == ScriptSharing::Verify).then(|| r.mark());
+    let start = r.position();
+    r.set_position(start + P2PK_HEAD.len());
+    let pk = ergo_primitives::group_element::read_group_element(r)?;
+    let script = BoxScript {
+        bytes: Arc::from(bytes.as_slice()),
+        tree: Arc::new(ErgoTree {
+            version: 0,
+            has_size: false,
+            constant_segregation: false,
+            reserved_header_bits: 0,
+            has_deserialize: HasDeserialize::read(false),
+            read_types: Default::default(),
+            constants: Vec::new(),
+            body: Expr::Const {
+                tpe: SigmaType::SSigmaProp,
+                val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(pk).into()),
+            },
+        }),
+        canonical_bytes: Ok(None),
+    };
+    let Some(mark) = mark else { return Ok(script) };
+
+    // Verify mode returns the ordinary parse, including all reader effects.
+    r.rewind(mark);
+    let before = Before::of(r, true);
+    let expected = Shared {
+        settings,
+        bytes: script.bytes,
+        tree: script.tree,
+        canonical_bytes: script.canonical_bytes,
+        group_elements: Box::new([*pk.as_bytes()]),
+        bound: Box::new([]),
+        bound_types: None,
+        binding_writes: 0,
+        used: AtomicBool::new(false),
+        types: OnceLock::new(),
+    };
+    match parse_box_script(r) {
+        Ok((parsed, _)) => {
+            compare(&expected, &parsed, &before, r, start);
+            Ok(parsed)
+        }
+        Err(error) => {
+            COMPARED.fetch_add(1, Ordering::Relaxed);
+            differs(&expected, "the P2PK parse failed");
+            Err(error)
+        }
+    }
+}
+
 /// Record what a verifying parse found where a shared script exists.
 fn compare(shared: &Shared, script: &BoxScript, before: &Before, r: &VlqReader, start: usize) {
     COMPARED.fetch_add(1, Ordering::Relaxed);
@@ -456,6 +577,10 @@ fn compare(shared: &Shared, script: &BoxScript, before: &Before, r: &VlqReader, 
         "the parsed tree differs"
     } else if script.canonical_bytes != shared.canonical_bytes {
         "the canonical bytes differ"
+    } else if script.tree.has_deserialize.get() != shared.tree.has_deserialize.get()
+        || script.tree.read_types.get() != shared.tree.read_types.get()
+    {
+        "the reader metadata differs"
     } else if group_elements != &shared.group_elements[..] {
         "the recorded group elements differ"
     } else if r.val_bindings() != expected_bound.as_ref() {
@@ -534,10 +659,13 @@ struct Kept {
     /// Keyed per process, so no peer can choose scripts that collide.
     hasher: RandomState,
     parts: [RwLock<Part>; PARTS],
+    templates: template::Templates,
+    types: types::TypeIndex,
 }
 
+static KEPT: OnceLock<Kept> = OnceLock::new();
+
 fn kept() -> &'static Kept {
-    static KEPT: OnceLock<Kept> = OnceLock::new();
     KEPT.get_or_init(Kept::new)
 }
 
@@ -546,6 +674,8 @@ impl Kept {
         Self {
             hasher: RandomState::new(),
             parts: std::array::from_fn(|_| RwLock::new(Part::default())),
+            templates: template::Templates::new(),
+            types: types::TypeIndex::new(),
         }
     }
 
@@ -580,11 +710,29 @@ impl Kept {
     }
 
     /// Keep a parsed script for the boxes that follow.
-    fn keep(&self, settings: Settings, parsed: Parsed) {
-        if parsed.bytes.len() > PART_BYTES {
+    fn keep(&self, settings: Settings, parsed: Parsed) -> Arc<Shared> {
+        let script = Arc::new(Shared {
+            settings,
+            bytes: parsed.bytes,
+            tree: parsed.tree,
+            canonical_bytes: parsed.canonical_bytes,
+            group_elements: parsed.group_elements,
+            bound: parsed.bound,
+            bound_types: parsed.bound_types,
+            binding_writes: parsed.binding_writes,
+            used: AtomicBool::new(false),
+            types: OnceLock::new(),
+        });
+        self.keep_shared(&script);
+        script
+    }
+
+    fn keep_shared(&self, script: &Arc<Shared>) {
+        let settings = script.settings;
+        if !(PREFIX_BYTES..=PART_BYTES).contains(&script.bytes.len()) {
             return;
         }
-        let hash = self.hash(&settings, &parsed.bytes[..PREFIX_BYTES]);
+        let hash = self.hash(&settings, &script.bytes[..PREFIX_BYTES]);
         let mut part = self
             .part(hash)
             .write()
@@ -593,7 +741,7 @@ impl Kept {
         let same_prefix = part.by_prefix.entry(hash).or_default();
         if same_prefix
             .iter()
-            .any(|shared| shared.settings == settings && shared.bytes == parsed.bytes)
+            .any(|shared| shared.settings == settings && shared.bytes == script.bytes)
         {
             return;
         }
@@ -613,34 +761,30 @@ impl Kept {
             part.bytes -= removed.bytes.len();
         }
         part.scripts += 1;
-        part.bytes += parsed.bytes.len();
-        same_prefix.push(Arc::new(Shared {
-            settings,
-            bytes: parsed.bytes,
-            tree: parsed.tree,
-            canonical_bytes: parsed.canonical_bytes,
-            group_elements: parsed.group_elements,
-            bound: parsed.bound,
-            bound_types: parsed.bound_types,
-            binding_writes: parsed.binding_writes,
-            // Not until a box after this one shares it.
-            used: AtomicBool::new(false),
-        }));
-        // Make room: scripts not used since the last pass go first, and every
-        // script passed over loses its mark, so a second pass always finishes.
-        let newest = same_prefix.last().map(Arc::as_ptr);
-        for _ in 0..2 {
+        part.bytes += script.bytes.len();
+        same_prefix.push(Arc::clone(script));
+        self.types.register(script);
+        // Sweep the whole part under pressure. Stopping after the first
+        // eviction leaves scripts late in hash order untouched indefinitely,
+        // even after the chain moves on to a different script version.
+        // Give recently used entries a second chance. If they alone exceed
+        // the bounds, remove only as many as necessary on the second pass.
+        for sweep_unused in [true, false] {
             if part.scripts <= PART_SCRIPTS && part.bytes <= PART_BYTES {
                 break;
             }
             let (mut scripts, mut bytes) = (part.scripts, part.bytes);
             part.by_prefix.retain(|_, same_prefix| {
                 same_prefix.retain(|shared| {
-                    let full = scripts > PART_SCRIPTS || bytes > PART_BYTES;
-                    if !full || Some(Arc::as_ptr(shared)) == newest {
+                    if Arc::ptr_eq(shared, script) {
                         return true;
                     }
-                    if shared.used.swap(false, Ordering::Relaxed) {
+                    let keep = if sweep_unused {
+                        shared.used.swap(false, Ordering::Relaxed)
+                    } else {
+                        scripts <= PART_SCRIPTS && bytes <= PART_BYTES
+                    };
+                    if keep {
                         return true;
                     }
                     scripts -= 1;
@@ -696,6 +840,14 @@ mod tests {
         r
     }
 
+    fn read_box_script_in(
+        mode: ScriptSharing,
+        kept: &Kept,
+        r: &mut VlqReader,
+    ) -> Result<BoxScript, ReadError> {
+        read_script(mode, kept, r, Scope::Box)
+    }
+
     fn read(mode: ScriptSharing, kept: &Kept, r: &mut VlqReader) -> BoxScript {
         read_box_script_in(mode, kept, r).unwrap()
     }
@@ -703,6 +855,7 @@ mod tests {
     fn settings() -> Settings {
         Settings {
             activated_script_version: None,
+            ambient_tree_version: None,
             embeddable_activated_version: None,
             trusted: false,
             strict_method_resolution: false,
@@ -729,6 +882,291 @@ mod tests {
             bound_types: None,
             binding_writes: 0,
         }
+    }
+
+    // A v0 mining reward contract. The delay and public key are the two
+    // constants. The expression compares HEIGHT with SELF's creation height.
+    fn reward(delay: i32, key: &[u8; 33]) -> Vec<u8> {
+        let mut script = ergo_primitives::writer::VlqWriter::new();
+        script.put_bytes(&[0x10, 0x02, 0x04]);
+        script.put_i32(delay);
+        script.put_bytes(&[0x08, 0xcd]);
+        script.put_bytes(key);
+        script.put_bytes(&hex::decode("ea02d192a39a8cc7a70173007301").unwrap());
+        script.result()
+    }
+
+    fn template_hit(kept: &Kept, script: &[u8], settings: Settings) -> bool {
+        template::Pool::read(kept, &settings, script)
+            .and_then(|mut pool| pool.instantiate(kept, settings, script))
+            .is_some()
+    }
+
+    fn compare_reads(kept: &Kept, script: &[u8]) -> BoxScript {
+        let candidate = candidate_bytes(1, script);
+        let reader = || {
+            let mut r = at_script(&candidate);
+            r.bind_val(77);
+            r.record_group_element(KEY);
+            r.replace_was_deserialize(true);
+            r
+        };
+        let mut parsing = reader();
+        let exact = read(ScriptSharing::Off, kept, &mut parsing);
+        let mut sharing = reader();
+        let reused = read(ScriptSharing::On, kept, &mut sharing);
+        assert_eq!(reused.bytes.as_ref(), script);
+        assert_eq!(reused.tree, exact.tree);
+        assert_eq!(
+            reused.tree.has_deserialize.get(),
+            exact.tree.has_deserialize.get()
+        );
+        assert_eq!(reused.tree.read_types.get(), exact.tree.read_types.get());
+        assert_eq!(reused.canonical_bytes, exact.canonical_bytes);
+        assert_eq!(sharing.position(), parsing.position());
+        assert_eq!(sharing.group_elements(), parsing.group_elements());
+        assert_eq!(sharing.val_bindings(), parsing.val_bindings());
+        assert_eq!(reader_types(&sharing), reader_types(&parsing));
+        assert_eq!(sharing.binding_writes(), parsing.binding_writes());
+        assert_eq!(sharing.scala_level(), parsing.scala_level());
+        assert_eq!(
+            sharing.replace_was_deserialize(false),
+            parsing.replace_was_deserialize(false)
+        );
+        assert_eq!(sharing.get_u32_exact().unwrap(), 0);
+        reused
+    }
+
+    #[test]
+    fn shared_types_require_the_live_tree_and_its_exact_pool() {
+        use crate::ergo_tree::{node_key, record_evaluation_node_types};
+        use crate::sigma_type::SigmaType;
+
+        let kept = Kept::new();
+        let script = compare_reads(&kept, &reward(720, &KEY));
+        let tree = &script.tree;
+        let owner = kept.types.owner(&tree.body, &tree.constants).unwrap();
+        let copy = tree.as_ref().clone();
+        assert!(kept.types.owner(&copy.body, &tree.constants).is_none());
+        assert!(kept.types.owner(&tree.body, &copy.constants).is_none());
+        assert!(kept.types.owner(&tree.body, &tree.constants[..1]).is_none());
+
+        let infer = |out: &mut types::Types| {
+            record_evaluation_node_types(
+                &tree.body,
+                &tree.constants,
+                &Default::default(),
+                &Default::default(),
+                out,
+            );
+        };
+        let mut expected = HashMap::new();
+        infer(&mut expected);
+        let mut first = HashMap::new();
+        owner.record_types(&mut first, infer);
+        assert_eq!(first, expected);
+        first.insert(node_key(&tree.body), SigmaType::SInt);
+        let mut second = HashMap::new();
+        owner.record_types(&mut second, |_| {
+            panic!("the immutable table was already populated")
+        });
+        assert_eq!(second, expected);
+
+        // Evict the entry while the box still borrows the tree. The type
+        // index must neither keep it alive nor serve a dangling map.
+        drop(owner);
+        for part in &kept.parts {
+            *part.write().unwrap() = Part::default();
+        }
+        assert!(kept.types.owner(&tree.body, &tree.constants).is_none());
+    }
+
+    #[test]
+    fn an_oversized_type_table_is_not_retained() {
+        use crate::sigma_type::SigmaType;
+        let kept = Kept::new();
+        let script = compare_reads(&kept, &reward(720, &KEY));
+        let tree = &script.tree;
+        let owner = kept.types.owner(&tree.body, &tree.constants).unwrap();
+        let mut out = HashMap::new();
+        owner.record_types(&mut out, |out| {
+            out.extend((0..1_000).map(|id| (id, SigmaType::SInt)));
+        });
+        assert_eq!(out.len(), 1_000);
+        assert!(owner.types.get().is_none());
+    }
+
+    #[test]
+    fn dynamic_and_overridden_types_are_evaluated_for_each_call() {
+        use crate::ergo_tree::{node_key, record_evaluation_node_types};
+        use crate::sigma_type::SigmaType;
+
+        let bytes = candidate_bytes(1, &reward(720, &KEY));
+        let script = read(ScriptSharing::On, kept(), &mut at_script(&bytes));
+        let tree = &script.tree;
+        let infer = |fresh, overrides| {
+            let mut out = HashMap::new();
+            record_evaluation_node_types(&tree.body, &tree.constants, &fresh, &overrides, &mut out);
+            out
+        };
+        let original = infer(Default::default(), HashMap::new());
+        let key = node_key(&tree.body);
+        assert_eq!(original[&key], SigmaType::SSigmaProp);
+        let overridden = infer(
+            Default::default(),
+            HashMap::from([(key, SigmaType::SBoolean)]),
+        );
+        assert_eq!(overridden[&key], SigmaType::SBoolean);
+        // A runtime root types its placeholders against an empty store.
+        let fresh = [std::ptr::from_ref(&tree.body) as usize].into();
+        assert_ne!(infer(fresh, HashMap::new()), original);
+        assert_eq!(infer(Default::default(), HashMap::new()), original);
+    }
+
+    #[test]
+    fn concurrent_evaluations_cannot_mutate_the_shared_type_table() {
+        use crate::ergo_tree::{node_key, record_evaluation_node_types};
+        use crate::sigma_type::SigmaType;
+        let bytes = candidate_bytes(1, &reward(721, &KEY));
+        let script = read(ScriptSharing::On, kept(), &mut at_script(&bytes));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let tree = &script.tree;
+                    for _ in 0..64 {
+                        let mut types = HashMap::new();
+                        record_evaluation_node_types(
+                            &tree.body,
+                            &tree.constants,
+                            &Default::default(),
+                            &Default::default(),
+                            &mut types,
+                        );
+                        assert_eq!(
+                            types.remove(&node_key(&tree.body)),
+                            Some(SigmaType::SSigmaProp)
+                        );
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn changing_constants_reuses_the_expression_and_only_the_current_points() {
+        let kept = Kept::new();
+        let a = compare_reads(&kept, &reward(720, &KEY));
+        let mut opposite_key = KEY;
+        opposite_key[0] = 3;
+        let b = reward(1, &opposite_key);
+        // The VLQ shrank by a byte and the new key has the opposite parity.
+        assert_eq!(a.bytes.len(), b.len() + 1);
+        assert!(kept.lookup(&settings(), &b).is_none());
+        assert!(template_hit(&kept, &b, settings()));
+        let compared = script_sharing_report().compared;
+        read(
+            ScriptSharing::Verify,
+            &kept,
+            &mut at_script(&candidate_bytes(1, &b)),
+        );
+        let report = script_sharing_report();
+        assert!(report.compared > compared);
+        assert_eq!(report.differences, 0, "{:?}", report.first_difference);
+
+        let instance = compare_reads(&kept, &b);
+        assert_eq!(a.tree.body, instance.tree.body);
+        assert_ne!(a.tree.constants, instance.tree.constants);
+        let exact = kept.lookup(&settings(), &b).unwrap();
+        assert_eq!(&*exact.group_elements, &[opposite_key]);
+        assert!(Arc::ptr_eq(&exact.tree, &instance.tree));
+        assert_eq!(
+            a.tree.constants[0].1,
+            crate::sigma_value::SigmaValue::Int(720)
+        );
+    }
+
+    #[test]
+    fn pooled_and_inline_points_and_bindings_survive_many_instances() {
+        let kept = Kept::new();
+        // { val v1 = proveDlog(inlineKey); sigmaAnd(v1, placeholder1) }
+        let mut script = vec![0x10, 2, 0x0e, 32];
+        script.extend_from_slice(&[0; 32]);
+        script.extend_from_slice(&[0x08, 0xcd]);
+        script.extend_from_slice(&KEY);
+        script.extend_from_slice(&[0xd8, 1, 0xd6, 1, 0x08, 0xcd]);
+        script.extend_from_slice(&KEY);
+        script.extend_from_slice(&[0xea, 2, 0x72, 1, 0x73, 1]);
+
+        for tag in 0..64 {
+            script[20] = tag;
+            script[38] = 2 + (tag & 1);
+            if tag != 0 {
+                assert!(template_hit(&kept, &script, settings()));
+            }
+            compare_reads(&kept, &script);
+            let exact = kept.lookup(&settings(), &script).unwrap();
+            assert_eq!(&*exact.bound, &[1]);
+            assert_eq!(exact.group_elements[0], script[38..71]);
+            assert_eq!(exact.group_elements[1], KEY);
+        }
+    }
+
+    #[test]
+    fn template_requires_full_body_types_settings_and_canonical_pool() {
+        let kept = Kept::new();
+        let base = reward(720, &KEY);
+        compare_reads(&kept, &base);
+        let changed = reward(719, &KEY);
+        assert!(template_hit(&kept, &changed, settings()));
+        assert!(!template_hit(
+            &kept,
+            &changed,
+            Settings {
+                trusted: true,
+                ..settings()
+            }
+        ));
+        assert!(!template_hit(
+            &kept,
+            &changed,
+            Settings {
+                activated_script_version: Some(3),
+                ..settings()
+            }
+        ));
+
+        let mut wrong_type = changed.clone();
+        wrong_type[2] = 5; // SLong with the same value bytes
+        assert!(!template_hit(&kept, &wrong_type, settings()));
+        let mut wrong_body = changed.clone();
+        *wrong_body.last_mut().unwrap() = 2; // same prefix but missing placeholder
+        assert!(!template_hit(&kept, &wrong_body, settings()));
+        let mut bad_key = changed.clone();
+        bad_key[7] = 5;
+        assert!(!template_hit(&kept, &bad_key, settings()));
+        for script in [&wrong_body, &bad_key] {
+            let bytes = candidate_bytes(1, script);
+            for mode in [ScriptSharing::Off, ScriptSharing::On] {
+                assert!(read_box_script_in(mode, &kept, &mut at_script(&bytes)).is_err());
+            }
+        }
+        for end in 0..changed.len() {
+            assert!(!template_hit(&kept, &changed[..end], settings()));
+        }
+        let mut noncanonical = changed.clone();
+        noncanonical[7] = 0; // identity with a nonzero tail
+        assert!(!template_hit(&kept, &noncanonical, settings()));
+        assert!(compare_reads(&kept, &noncanonical)
+            .canonical_bytes
+            .unwrap()
+            .is_some());
+        let mut overlong = reward(1, &KEY);
+        overlong.splice(3..4, [0x82, 0x00]);
+        assert!(!template_hit(&kept, &overlong, settings()));
+        assert!(compare_reads(&kept, &overlong)
+            .canonical_bytes
+            .unwrap()
+            .is_some());
     }
 
     // ----- happy path -----
@@ -848,6 +1286,36 @@ mod tests {
         assert!(kept.lookup(&settings(), &instance(1)).is_none());
     }
 
+    #[test]
+    fn a_full_part_releases_unused_scripts_in_any_hash_order() {
+        for active in [1, PART_SCRIPTS] {
+            let kept = Kept::new();
+            let part = &kept.parts[0];
+            let mut scripts = (0u32..)
+                .map(|n| n.to_be_bytes().repeat(PREFIX_BYTES / 4))
+                .filter(|b| std::ptr::eq(part, kept.part(kept.hash(&settings(), b))));
+            let mut previous = Vec::new();
+            for i in 0..PART_SCRIPTS {
+                let bytes = scripts.next().unwrap();
+                kept.keep(settings(), parsed(bytes.clone()));
+                if i < active {
+                    assert!(kept.lookup(&settings(), &bytes).is_some());
+                }
+                previous.push(bytes);
+            }
+            let newest = scripts.next().unwrap();
+            kept.keep(settings(), parsed(newest.clone()));
+            assert!(kept.lookup(&settings(), &newest).is_some());
+            if active == 1 {
+                assert!(kept.lookup(&settings(), &previous[0]).is_some());
+                assert!(previous[1..]
+                    .iter()
+                    .all(|b| kept.lookup(&settings(), b).is_none()));
+            }
+            assert_eq!(part.read().unwrap().scripts, (active + 1).min(PART_SCRIPTS));
+        }
+    }
+
     // ----- error paths -----
 
     #[test]
@@ -956,6 +1424,48 @@ mod tests {
     }
 
     #[test]
+    fn p2pk_template_matches_the_parser_and_keeps_current_key_only() {
+        let kept = Kept::new();
+        for lead in [2, 3, 0] {
+            let mut script = P2PK_HEAD.to_vec();
+            script.extend_from_slice(&KEY);
+            script[3] = lead;
+            let result = compare_reads(&kept, &script);
+            assert_eq!(result.canonical_bytes.unwrap().is_some(), lead == 0);
+            let candidate = candidate_bytes(1, &script);
+            let mut reader = at_script(&candidate);
+            reader.bind_val(42);
+            let compared = script_sharing_report().compared;
+            read(ScriptSharing::Verify, &kept, &mut reader);
+            let report = script_sharing_report();
+            if lead != 0 {
+                assert!(report.compared > compared);
+            }
+            assert_eq!(report.differences, 0, "{:?}", report.first_difference);
+            assert_eq!(reader.group_elements().len(), 1);
+            assert!(kept.lookup(&settings(), &script).is_none());
+        }
+    }
+
+    #[test]
+    fn malformed_p2pk_scripts_leave_the_same_error_and_position() {
+        let kept = Kept::new();
+        let mut script = P2PK_HEAD.to_vec();
+        script.extend_from_slice(&KEY);
+        let mut truncated = vec![1];
+        truncated.extend_from_slice(&script[..35]);
+        script[3] = 5;
+        for input in [truncated, candidate_bytes(1, &script)] {
+            let parse = |mode| {
+                let mut r = at_script(&input);
+                let error = read_box_script_in(mode, &kept, &mut r).err().unwrap();
+                (error.to_string(), r.position(), r.group_elements().to_vec())
+            };
+            assert_eq!(parse(ScriptSharing::On), parse(ScriptSharing::Off));
+        }
+    }
+
+    #[test]
     fn public_key_scripts_and_short_scripts_are_not_kept() {
         let kept = Kept::new();
         let mut p2pk = vec![0x00, 0x08, 0xcd];
@@ -990,6 +1500,49 @@ mod tests {
     }
 
     #[test]
+    fn early_block_outputs_share_without_changing_the_register_context() {
+        let kept = Kept::new();
+        let script = reward(720, &KEY);
+        let candidate = candidate_bytes(1, &script);
+        let block_reader = || {
+            let mut r = at_script(&candidate);
+            r.set_activated_script_version(Some(1));
+            r.set_ergo_tree_version(Some(1));
+            r
+        };
+        let mut first = block_reader();
+        let settings = Settings::of(&first, Scope::IndexedOutput).unwrap();
+        assert!(Settings::of(&first, Scope::Box).is_none());
+        let parse = |r: &mut VlqReader| {
+            read_script(ScriptSharing::On, &kept, r, Scope::IndexedOutput).unwrap()
+        };
+        let original = parse(&mut first);
+        let mut again = block_reader();
+        let shared = parse(&mut again);
+        assert!(Arc::ptr_eq(&original.tree, &shared.tree));
+        assert_eq!(again.ergo_tree_version(), Some(1));
+        assert_eq!(again.activated_script_version(), Some(1));
+        assert_eq!(again.position(), first.position());
+        assert_eq!(again.group_elements(), first.group_elements());
+        assert!(template_hit(&kept, &reward(721, &KEY), settings));
+
+        let mut other = block_reader();
+        other.set_ergo_tree_version(None);
+        assert!(!Arc::ptr_eq(&original.tree, &parse(&mut other).tree));
+        for change in [
+            |r: &mut VlqReader| r.set_scala_level(1),
+            |r: &mut VlqReader| r.set_nesting_depth_base(1),
+            |r: &mut VlqReader| r.set_constant_pool_len(Some(0)),
+            |r: &mut VlqReader| r.set_val_bindings(None),
+            |r: &mut VlqReader| r.set_ergo_tree_version(Some(2)),
+        ] {
+            let mut r = block_reader();
+            change(&mut r);
+            assert!(Settings::of(&r, Scope::IndexedOutput).is_none());
+        }
+    }
+
+    #[test]
     fn a_script_inside_another_is_not_shared() {
         let kept = Kept::new();
         let script = binding_script(7);
@@ -1004,8 +1557,9 @@ mod tests {
         ] {
             let mut r = at_script(&candidate);
             nest(&mut r);
-            assert!(Settings::of(&r).is_none());
+            assert!(Settings::of(&r, Scope::Box).is_none());
+            assert!(Settings::of(&r, Scope::IndexedOutput).is_none());
         }
-        assert!(Settings::of(&at_script(&candidate)).is_some());
+        assert!(Settings::of(&at_script(&candidate), Scope::Box).is_some());
     }
 }

@@ -24,6 +24,9 @@ const MAX_VALUE_LENGTH: usize = 4_194_304;
 ///
 pub struct BatchAVLVerifier {
     proof: SerializedAdProof,
+    // Byte offset of proof[0] in the complete proof. Bit cursors stay
+    // absolute so zero retains its special meaning for last_right_step.
+    proof_offset: usize,
     max_num_operations: Option<usize>,
     max_deletes: Option<usize>,
     base: AuthenticatedTreeOpsBase,
@@ -47,6 +50,7 @@ impl BatchAVLVerifier {
     ) -> Result<BatchAVLVerifier> {
         let mut verifier = BatchAVLVerifier {
             proof: proof.clone(),
+            proof_offset: 0,
             max_num_operations,
             max_deletes,
             base: AuthenticatedTreeOpsBase::new(tree, false),
@@ -56,6 +60,10 @@ impl BatchAVLVerifier {
         };
         verifier.reconstruct_tree(starting_digest)?;
         Ok(verifier)
+    }
+
+    fn direction_bit(&self, bit: usize) -> bool {
+        self.proof[(bit >> 3) - self.proof_offset] & (1 << (bit & 7)) != 0
     }
 
     // Will be None if the proof is not correct and thus a tree cannot be reconstructed
@@ -101,7 +109,8 @@ impl BatchAVLVerifier {
     ///
     /// If operation.key exists in the tree and the operation succeeds,
     /// returns Success(Some(v)), where v is the value associated with operation.key
-    /// before the operation.
+    /// before the operation. The returned bytes may share the proof's
+    /// backing storage. Copy them to retain a value independently.
     /// If operation.key does not exists in the tree and the operation succeeds, returns Success(None).
     /// Returns Failure if the operation fails or the proof does not verify.
     /// After one failure, all subsequent operations will fail and digest
@@ -117,7 +126,7 @@ impl BatchAVLVerifier {
             .tree
             .root
             .as_ref()
-            .ok_or(anyhow!("Empty tree"))?
+            .ok_or_else(|| anyhow!("Empty tree"))?
             .clone();
         let res = self.return_result_of_one_operation(operation, &root);
         if res.is_err() {
@@ -137,7 +146,7 @@ fn unpack_tree(
 ) -> Result<(NodeId, usize)> {
     let mut num_nodes = 0;
     let mut i: usize = 0;
-    let mut previous_leaf: Option<NodeId> = None;
+    let mut previous_next_key: Option<ADKey> = None;
     let mut stack: Vec<NodeId> = Vec::new();
     let key_length = tree.key_length;
     while proof[i] != END_OF_TREE_IN_PACKAGED_PROOF {
@@ -151,17 +160,19 @@ fn unpack_tree(
                 label.copy_from_slice(&proof[i..i + DIGEST_LENGTH]);
                 i += DIGEST_LENGTH;
                 stack.push(Node::new_label(&label));
-                previous_leaf = None;
+                previous_next_key = None;
             }
             LEAF_IN_PACKAGED_PROOF => {
-                let key = if let Some(prev) = previous_leaf {
-                    Bytes::copy_from_slice(&tree.next_node_key(&prev))
+                // Adjacent leaves share their boundary key. The immutable
+                // proof owns all fields until a modification replaces them.
+                let key = if let Some(key) = previous_next_key.take() {
+                    key
                 } else {
                     let start = i;
-                    i += tree.key_length;
-                    Bytes::copy_from_slice(&proof[start..i])
+                    i += key_length;
+                    proof.slice(start..i)
                 };
-                let next_leaf_key = Bytes::copy_from_slice(&proof[i..i + key_length]);
+                let next_leaf_key = proof.slice(i..i + key_length);
                 i += key_length;
                 let value_length = tree.value_length.unwrap_or_else(|| {
                     let vl = BigEndian::read_u32(&proof[i..i + 4]) as usize;
@@ -173,11 +184,10 @@ fn unpack_tree(
                     "value length {} exceeds maximum",
                     value_length
                 );
-                let value = Bytes::copy_from_slice(&proof[i..i + value_length]);
+                let value = proof.slice(i..i + value_length);
                 i += value_length;
-                let leaf = LeafNode::new(&key, &value, &next_leaf_key);
-                stack.push(leaf.clone());
-                previous_leaf = Some(leaf);
+                previous_next_key = Some(next_leaf_key.clone());
+                stack.push(LeafNode::new_owned(key, value, next_leaf_key));
             }
             _ => {
                 let right = stack.pop().unwrap();
@@ -207,6 +217,8 @@ pub struct UnpackedTree {
 impl UnpackedTree {
     /// Unpack the tree of `proof` as [`BatchAVLVerifier::new`] does, without
     /// a bound on its nodes. `tree` gives the key and value lengths.
+    /// Leaf fields share the proof's storage. A caller caching only the
+    /// tree can pass a buffer ending at the end-of-tree marker.
     pub fn new(proof: &SerializedAdProof, mut tree: AVLTree) -> Result<UnpackedTree> {
         ensure!(tree.key_length > 0);
         let (root, packed_length) = unpack_tree(proof, &tree, None)?;
@@ -233,12 +245,37 @@ impl UnpackedTree {
         starting_digest: &ADDigest,
         proof: &SerializedAdProof,
     ) -> Result<BatchAVLVerifier> {
+        self.verifier_at(starting_digest, proof.clone(), 0)
+    }
+
+    /// Start a verifier with just the direction bytes after this tree's
+    /// end marker. This copies the directions once, without duplicating
+    /// the packed tree for each verification.
+    pub fn verifier_with_directions(
+        &self,
+        starting_digest: &[u8],
+        directions: &[u8],
+    ) -> Result<BatchAVLVerifier> {
+        self.verifier_at(
+            starting_digest,
+            Bytes::copy_from_slice(directions),
+            self.packed_length,
+        )
+    }
+
+    fn verifier_at(
+        &self,
+        starting_digest: &[u8],
+        proof: Bytes,
+        proof_offset: usize,
+    ) -> Result<BatchAVLVerifier> {
         ensure!(starting_digest.len() == DIGEST_LENGTH + 1);
         ensure!(starting_digest.starts_with(&self.label));
         let mut tree = self.tree.clone();
         tree.height = starting_digest[DIGEST_LENGTH] as usize;
         Ok(BatchAVLVerifier {
-            proof: proof.clone(),
+            proof,
+            proof_offset,
             max_num_operations: None,
             max_deletes: None,
             base: AuthenticatedTreeOpsBase::new(tree, false),
@@ -268,13 +305,10 @@ impl AuthenticatedTreeOps for BatchAVLVerifier {
     ///
     fn next_direction_is_left(&mut self, _key: &ADKey, _r: &InternalNode) -> bool {
         // Decode bits of the proof as Booleans
-        let ret =
-            if self.proof[self.directions_index >> 3] & (1 << (self.directions_index & 7)) != 0 {
-                true
-            } else {
-                self.last_right_step = self.directions_index;
-                false
-            };
+        let ret = self.direction_bit(self.directions_index);
+        if !ret {
+            self.last_right_step = self.directions_index;
+        }
         self.directions_index += 1;
         ret
     }
@@ -316,8 +350,7 @@ impl AuthenticatedTreeOps for BatchAVLVerifier {
     fn replay_comparison(&mut self) -> i32 {
         let ret = if self.replay_index == self.last_right_step {
             0
-        } else if (self.proof[self.replay_index >> 3] & (1 << (self.replay_index & 7))) == 0
-            && self.replay_index < self.last_right_step
+        } else if !self.direction_bit(self.replay_index) && self.replay_index < self.last_right_step
         {
             1
         } else {

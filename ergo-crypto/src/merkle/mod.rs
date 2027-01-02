@@ -1,4 +1,5 @@
 use crate::autolykos::common::blake2b256;
+use ergo_primitives::digest::Blake2b256;
 
 #[cfg(test)]
 thread_local! {
@@ -8,14 +9,31 @@ thread_local! {
 const LEAF_PREFIX: u8 = 0x00;
 const INTERNAL_NODE_PREFIX: u8 = 0x01;
 
-/// Compute hash of a Merkle leaf: Blake2b256(0x00 ++ data).
-fn leaf_hash(data: &[u8]) -> [u8; 32] {
+/// Hash a prefixed Merkle preimage without allocating a buffer per node.
+fn hash_parts<const N: usize>(parts: [&[u8]; N]) -> [u8; 32] {
     #[cfg(test)]
     MERKLE_HASH_CALLS.with(|calls| calls.set(calls.get() + 1));
-    let mut input = Vec::with_capacity(1 + data.len());
-    input.push(LEAF_PREFIX);
-    input.extend_from_slice(data);
-    blake2b256(&input)
+    // A prefix and two child hashes cover all internal nodes and the
+    // common leaves. One-shot hashing is cheaper for these short inputs.
+    let mut input = [0; 1 + 2 * 32];
+    if parts.iter().map(|p| p.len()).sum::<usize>() <= input.len() {
+        let mut used = 0;
+        for part in parts {
+            input[used..used + part.len()].copy_from_slice(part);
+            used += part.len();
+        }
+        return blake2b256(&input[..used]);
+    }
+    let mut hash = Blake2b256::default();
+    for part in parts {
+        hash.update(part);
+    }
+    *hash.finalize().as_bytes()
+}
+
+/// Compute hash of a Merkle leaf: Blake2b256(0x00 ++ data).
+fn leaf_hash(data: &[u8]) -> [u8; 32] {
+    hash_parts([&[LEAF_PREFIX], data])
 }
 
 /// Public leaf-digest rule for a transaction id in a block's
@@ -30,12 +48,8 @@ pub fn tx_leaf_digest(tx_id: &[u8; 32]) -> [u8; 32] {
 
 /// Compute hash of a Merkle internal node: Blake2b256(0x01 ++ left ++ right).
 ///
-/// Even-pair reducer. The fixed `[u8; 32]` signature is the
-/// load-bearing contract — `calc_top_node` uses it to guarantee at the
-/// type level that both children are full 32-byte hashes (never the
-/// odd-trailing empty-sibling case, which goes through
-/// [`internal_hash_dyn`]). Body delegates to the variable-length
-/// helper for a single source of truth on the preimage layout.
+/// The fixed-size inputs require two full hashes. The trailing empty
+/// sibling of an odd layer goes directly through [`internal_hash_dyn`].
 fn internal_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     internal_hash_dyn(left, right)
 }
@@ -51,15 +65,45 @@ fn internal_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
 /// bypassed in this special case, matching Scala's
 /// `Algos.emptyMerkleTreeRoot = hash(LeafData @@ Array[Byte]())`.
 pub fn merkle_tree_root(elements: &[&[u8]]) -> [u8; 32] {
-    if elements.is_empty() {
-        // Ergo's Algos.emptyMerkleTreeRoot = hash(LeafData @@ Array[Byte]())
-        // = hash of empty byte array (NOT leaf_hash of empty)
-        return blake2b256(&[]);
+    root_from_hashes(elements.iter().map(|data| leaf_hash(data)))
+}
+
+/// For root-only checks keep just the unpaired left child at each height.
+/// A set bit in the leaf count represents a complete subtree of that height.
+/// For example, seven leaves leave subtrees of sizes 4, 2 and 1.
+fn root_from_hashes(hashes: impl Iterator<Item = [u8; 32]>) -> [u8; 32] {
+    let mut pending = [[0; 32]; usize::BITS as usize];
+    let mut count = 0usize;
+    for mut hash in hashes {
+        count += 1;
+        let height = count.trailing_zeros() as usize;
+        for left in &pending[..height] {
+            hash = internal_hash(left, &hash);
+        }
+        pending[height] = hash;
     }
-    // Last level holds exactly the root (build_levels guarantees that for
-    // non-empty input).
-    let levels = build_levels(elements);
-    levels[levels.len() - 1][0]
+    match count {
+        0 => return blake2b256(&[]),
+        // Scorex always reduces at least once, even for a single leaf.
+        1 => return internal_hash_dyn(&pending[0], &[]),
+        _ => {}
+    }
+
+    // Fold the remaining subtrees from right to left. Only an unmatched
+    // right edge gets an empty sibling, once per missing level.
+    let mut height = count.trailing_zeros() as usize;
+    let mut root = pending[height];
+    while !count.is_power_of_two() {
+        count &= count - 1;
+        let left_height = count.trailing_zeros() as usize;
+        while height < left_height {
+            root = internal_hash_dyn(&root, &[]);
+            height += 1;
+        }
+        root = internal_hash(&pending[left_height], &root);
+        height += 1;
+    }
+    root
 }
 
 /// Build every level of the Merkle reduction bottom-up. Level 0 is the
@@ -69,9 +113,8 @@ pub fn merkle_tree_root(elements: &[&[u8]]) -> [u8; 32] {
 /// is reconstructed at proof-extraction time from an out-of-range
 /// sibling lookup.
 ///
-/// Shared by [`merkle_tree_root`] and [`merkle_proof_by_index`] so the
-/// canonical root and any per-index proof are produced from the exact
-/// same reduction. Mirrors scorex `calcTopNode`
+/// Proof extraction needs all the siblings. Root-only verification uses
+/// [`root_from_hashes`] with the same scorex `calcTopNode` pairing
 /// (`scorex/crypto/authds/merkle/MerkleTree.scala:22-40`):
 /// - even pairs → [`internal_hash`] (`0x01 ++ left ++ right`)
 /// - odd trailing → [`internal_hash_dyn(left, &[])`] (`0x01 ++ left.hash`,
@@ -120,11 +163,12 @@ fn build_levels(elements: &[&[u8]]) -> Vec<Vec<[u8; 32]>> {
 /// Transaction ID = serialized ID (32 bytes, already a Blake2b256 hash).
 /// Witness ID = Blake2b256(concatenated spending proofs).drop(1) → 31 bytes.
 pub fn transactions_root(tx_ids: &[&[u8]], witness_ids: Option<&[&[u8]]>) -> [u8; 32] {
-    let mut leaves: Vec<&[u8]> = tx_ids.to_vec();
-    if let Some(wids) = witness_ids {
-        leaves.extend_from_slice(wids);
-    }
-    merkle_tree_root(&leaves)
+    root_from_hashes(
+        tx_ids
+            .iter()
+            .chain(witness_ids.unwrap_or_default())
+            .map(|data| leaf_hash(data)),
+    )
 }
 
 /// Single-leaf inclusion proof.
@@ -163,11 +207,8 @@ pub struct MerkleProofRaw {
 /// - sides: `0` (Left) = computed-hash on the left, sibling on the
 ///   right; `1` (Right) = the opposite
 ///
-/// Walks the same reduction levels that [`merkle_tree_root`] consumes
-/// (via `build_levels`) so the proof and root are guaranteed to be
-/// produced from one tree, not two parallel reductions. Empty siblings
-/// (the odd-trailing case) are synthesized from out-of-range sibling
-/// lookups, never as phantom nodes in the level vectors.
+/// Retains the levels needed to walk the proof path. Empty siblings
+/// (the odd-trailing case) are synthesized from out-of-range lookups.
 pub fn merkle_proof_by_index(elements: &[&[u8]], index: usize) -> Option<MerkleProofRaw> {
     if elements.is_empty() || index >= elements.len() {
         return None;
@@ -240,13 +281,7 @@ fn proof_from_levels(
 /// 33-byte preimage as scrypto's odd-node reduction (`Node.scala:22`
 /// with `EmptyNode.hash = []`).
 fn internal_hash_dyn(left: &[u8], right: &[u8]) -> [u8; 32] {
-    #[cfg(test)]
-    MERKLE_HASH_CALLS.with(|calls| calls.set(calls.get() + 1));
-    let mut input = Vec::with_capacity(1 + left.len() + right.len());
-    input.push(INTERNAL_NODE_PREFIX);
-    input.extend_from_slice(left);
-    input.extend_from_slice(right);
-    blake2b256(&input)
+    hash_parts([&[INTERNAL_NODE_PREFIX], left, right])
 }
 
 /// Compact batch Merkle proof entry: a sibling digest (`None` =
@@ -372,16 +407,15 @@ pub fn merkle_proof_by_indices(elements: &[&[u8]], indices: &[u32]) -> Option<In
 /// `MerkleProof.scala:28-37`. Used in tests and by consumers that
 /// want a self-check before trusting the proof.
 pub fn merkle_proof_verify(proof: &MerkleProofRaw, expected_root: &[u8; 32]) -> bool {
-    let mut hash: Vec<u8> = leaf_hash(&proof.leaf_data).to_vec();
+    let mut hash = leaf_hash(&proof.leaf_data);
     for (sibling, side) in &proof.levels {
-        let combined = if *side == 0 {
+        hash = if *side == 0 {
             internal_hash_dyn(&hash, sibling)
         } else {
             internal_hash_dyn(sibling, &hash)
         };
-        hash = combined.to_vec();
     }
-    hash.as_slice() == expected_root.as_slice()
+    &hash == expected_root
 }
 
 /// Compute extension root hash from key-value fields.
@@ -392,21 +426,11 @@ pub fn merkle_proof_verify(proof: &MerkleProofRaw, expected_root: &[u8; 32]) -> 
 /// Same Merkle tree as transactions (leaf prefix 0x00, internal 0x01,
 /// EmptyNode pairing for odd counts). Empty fields → `Blake2b256([])`.
 pub fn extension_root(fields: &[(&[u8], &[u8])]) -> [u8; 32] {
-    if fields.is_empty() {
-        return blake2b256(&[]);
-    }
-    let leaves: Vec<Vec<u8>> = fields
-        .iter()
-        .map(|(k, v)| {
-            let mut leaf = Vec::with_capacity(1 + k.len() + v.len());
-            leaf.push(k.len() as u8);
-            leaf.extend_from_slice(k);
-            leaf.extend_from_slice(v);
-            leaf
-        })
-        .collect();
-    let refs: Vec<&[u8]> = leaves.iter().map(|l| l.as_slice()).collect();
-    merkle_tree_root(&refs)
+    root_from_hashes(
+        fields
+            .iter()
+            .map(|(k, v)| hash_parts([&[LEAF_PREFIX, k.len() as u8], k, v])),
+    )
 }
 
 #[cfg(test)]
@@ -438,6 +462,40 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn root_only_reduction_matches_all_levels_including_ragged_right_edges() {
+        let data: Vec<_> = (0..=1024_u32).map(u32::to_be_bytes).collect();
+        let leaves: Vec<_> = data.iter().map(|v| v.as_slice()).collect();
+        for count in (1..=129).chain([255, 256, 257, 511, 512, 513, 1023, 1024, 1025]) {
+            let input = &leaves[..count];
+            let levels = build_levels(input);
+            let expected = levels.last().unwrap()[0];
+            MERKLE_HASH_CALLS.with(|calls| calls.set(0));
+            assert_eq!(merkle_tree_root(input), expected, "leaves={count}");
+            let calls = MERKLE_HASH_CALLS.with(|calls| calls.get());
+            assert_eq!(calls, levels.iter().map(Vec::len).sum::<usize>());
+            let (ids, witnesses) = input.split_at(count.div_ceil(2));
+            assert_eq!(transactions_root(ids, Some(witnesses)), expected);
+        }
+    }
+
+    #[test]
+    fn prefixed_hashes_match_concatenation_across_buffer_boundaries() {
+        let data = [0x51; 513];
+        for len in [0, 1, 31, 32, 33, 61, 62, 63, 64, 65, 127, 128, 129, 513] {
+            let bytes = &data[..len];
+            let leaf = [&[LEAF_PREFIX][..], bytes].concat();
+            assert_eq!(leaf_hash(bytes), blake2b256(&leaf));
+            let parent = [&[INTERNAL_NODE_PREFIX][..], bytes, &[2; 32]].concat();
+            assert_eq!(internal_hash_dyn(bytes, &[2; 32]), blake2b256(&parent));
+            let field = [&[2, 9, 7][..], bytes].concat();
+            assert_eq!(
+                extension_root(&[(&[9, 7], bytes)]),
+                merkle_tree_root(&[&field]),
+            );
+        }
+    }
 
     // ----- oracle parity -----
 
@@ -573,8 +631,7 @@ mod tests {
 
     #[test]
     fn root_unchanged_after_proof_module_addition() {
-        // Sanity: the new code did not touch merkle_tree_root. Pin a few
-        // known values to guard against accidental drift.
+        // Pin a few known values to guard against accidental drift.
         let known = blake2b256(&[]);
         assert_eq!(merkle_tree_root(&[]), known);
 

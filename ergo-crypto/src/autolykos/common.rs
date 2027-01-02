@@ -69,38 +69,33 @@ pub fn blake2b256(input: &[u8]) -> [u8; 32] {
 /// then take 32 overlapping 4-byte slices interpreted as big-endian unsigned
 /// integers mod N.
 pub fn gen_indexes(seed: &[u8], n: u32) -> [u32; AUTOLYKOS_K] {
-    let v = gen_indexes_k(seed, AUTOLYKOS_K, n);
     let mut out = [0u32; AUTOLYKOS_K];
-    out.copy_from_slice(&v);
+    fill_indexes(&blake2b256(seed), n, &mut out);
     out
 }
 
 /// Generalized `genIndexes` for an arbitrary index count `k`, matching
-/// Scala `Autolykos2PowValidation.genIndexes(k, seed, N)`. Used by
-/// `SGlobal.powHit`. The extended hash is `hash ++ hash[0..3]` (35
+/// Scala `Autolykos2PowValidation.genIndexes(k, seed, N)`. The
+/// extended hash is `hash ++ hash[0..3]` (35
 /// bytes), which supports `k <= 32`; callers (powHit) enforce that
 /// bound. Each index is a 4-byte big-endian window mod N.
 pub fn gen_indexes_k(seed: &[u8], k: usize, n: u32) -> Vec<u32> {
-    debug_assert!(
-        k <= 32,
-        "gen_indexes_k: k must be <= 32 (35-byte extended hash)"
-    );
-    let hash = blake2b256(seed);
-    // extended_hash = hash ++ hash[0..3] = 35 bytes
-    let mut extended = [0u8; 35];
-    extended[..32].copy_from_slice(&hash);
-    extended[32..35].copy_from_slice(&hash[..3]);
-
-    let n_big = BigUint::from(n);
-    let mut indexes = Vec::with_capacity(k);
-    for i in 0..k {
-        let slice = &extended[i..i + 4];
-        let val_big = BigUint::from_bytes_be(slice);
-        let idx = val_big % &n_big;
-        // Safe: idx < n < 2^31
-        indexes.push(idx.to_u32_digits().first().copied().unwrap_or(0));
-    }
+    assert!(k <= AUTOLYKOS_K, "gen_indexes_k: k must be <= 32");
+    let mut indexes = vec![0; k];
+    fill_indexes(&blake2b256(seed), n, &mut indexes);
     indexes
+}
+
+/// The v2 seed is hashed in pieces. Start at the same digest for both
+/// versions and generate only the requested prefix of the 32 windows.
+pub(super) fn fill_indexes(hash: &[u8; 32], n: u32, indexes: &mut [u32]) {
+    debug_assert!(indexes.len() <= AUTOLYKOS_K);
+    let mut extended = [0u8; 35];
+    extended[..32].copy_from_slice(hash);
+    extended[32..].copy_from_slice(&hash[..3]);
+    for (index, window) in indexes.iter_mut().zip(extended.array_windows()) {
+        *index = u32::from_be_bytes(*window) % n;
+    }
 }
 
 /// Convert a byte slice to BigUint (unsigned, big-endian).
@@ -111,16 +106,13 @@ pub fn to_big_int(bytes: &[u8]) -> BigUint {
 /// Convert a `BigUint` to a 32-byte big-endian array, left-padding
 /// shorter values with zeros and truncating longer ones to the low
 /// 32 bytes. Current callers pass values bounded to 32 bytes: a reduced
-/// v1 scalar or the v2 sum of 32 31-byte elements. On that domain this
+/// v1 scalar or a v2 target that fits. On that domain this
 /// matches Java `BigIntegers.asUnsignedByteArray(32, value)`. For oversized
 /// values this local helper truncates, whereas BouncyCastle rejects them.
 pub(super) fn biguint_to_32bytes(val: &BigUint) -> [u8; 32] {
-    let bytes = val.to_bytes_be();
     let mut out = [0u8; 32];
-    if bytes.len() >= 32 {
-        out.copy_from_slice(&bytes[bytes.len() - 32..]);
-    } else {
-        out[32 - bytes.len()..].copy_from_slice(&bytes);
+    for (chunk, digit) in out.rchunks_exact_mut(8).zip(val.iter_u64_digits()) {
+        chunk.copy_from_slice(&digit.to_be_bytes());
     }
     out
 }
@@ -174,6 +166,16 @@ mod tests {
         assert_eq!(indexes.len(), AUTOLYKOS_K);
         for &idx in &indexes {
             assert!(idx < AUTOLYKOS_N_BASE);
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn fixed_width_bytes_keep_the_low_256_bits(bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..=64)) {
+            let mut expected = [0u8; 32];
+            let len = bytes.len().min(32);
+            expected[32 - len..].copy_from_slice(&bytes[bytes.len() - len..]);
+            proptest::prop_assert_eq!(biguint_to_32bytes(&BigUint::from_bytes_be(&bytes)), expected);
         }
     }
 

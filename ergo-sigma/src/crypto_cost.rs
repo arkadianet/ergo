@@ -34,6 +34,15 @@ fn jit_cost(value: u64) -> JitCost {
 /// * `Cthreshold` adds the polynomial parse and per-child polynomial
 ///   evaluation cost on top of the conjunction sum.
 pub fn estimate_crypto_cost(prop: &SigmaBoolean) -> JitCost {
+    // A single leaf has no graph to traverse or memoize.
+    if matches!(
+        prop,
+        SigmaBoolean::TrivialProp(_)
+            | SigmaBoolean::ProveDlog(_)
+            | SigmaBoolean::ProveDHTuple { .. }
+    ) {
+        return jit_cost(node_cost(prop, 0));
+    }
     // Cache each stored node, retaining multiplicity when a parent sums its
     // children. Repeated references cost exactly as the expanded tree would,
     // while estimation takes time proportional to the stored graph.
@@ -62,35 +71,39 @@ pub fn estimate_crypto_cost(prop: &SigmaBoolean) -> JitCost {
                 sum.saturating_add(costs[&(child as *const SigmaBoolean)])
             })
         });
-        let cost = match node {
-            SigmaBoolean::TrivialProp(_) => 0,
-            SigmaBoolean::ProveDlog(_) => {
-                PARSE_CHALLENGE_DLOG + COMPUTE_COMMITMENTS_SCHNORR + TO_BYTES_SCHNORR
-            }
-            SigmaBoolean::ProveDHTuple { .. } => {
-                PARSE_CHALLENGE_DHT + COMPUTE_COMMITMENTS_DHT + TO_BYTES_DHT
-            }
-            SigmaBoolean::Cand(_) | SigmaBoolean::Cor(_) => {
-                TO_BYTES_CONJUNCTION.saturating_add(children_cost)
-            }
-            SigmaBoolean::Cthreshold { k, children } => {
-                let n = u64::try_from(children.len()).unwrap_or(u64::MAX);
-                let n_coefs = n.saturating_sub(u64::from(*k));
-                let parse = PARSE_POLYNOMIAL_BASE
-                    .saturating_add(PARSE_POLYNOMIAL_PER_CHUNK.saturating_mul(n_coefs));
-                let eval = EVALUATE_POLYNOMIAL_BASE
-                    .saturating_add(EVALUATE_POLYNOMIAL_PER_CHUNK.saturating_mul(n_coefs))
-                    .saturating_mul(n);
-                parse
-                    .saturating_add(eval)
-                    .saturating_add(TO_BYTES_CONJUNCTION)
-                    .saturating_add(children_cost)
-            }
-        };
+        let cost = node_cost(node, children_cost);
         // Preserve the existing per-node JIT saturation.
         costs.insert(key, jit_cost(cost).value());
     }
     jit_cost(costs[&(prop as *const SigmaBoolean)])
+}
+
+fn node_cost(node: &SigmaBoolean, children_cost: u64) -> u64 {
+    match node {
+        SigmaBoolean::TrivialProp(_) => 0,
+        SigmaBoolean::ProveDlog(_) => {
+            PARSE_CHALLENGE_DLOG + COMPUTE_COMMITMENTS_SCHNORR + TO_BYTES_SCHNORR
+        }
+        SigmaBoolean::ProveDHTuple { .. } => {
+            PARSE_CHALLENGE_DHT + COMPUTE_COMMITMENTS_DHT + TO_BYTES_DHT
+        }
+        SigmaBoolean::Cand(_) | SigmaBoolean::Cor(_) => {
+            TO_BYTES_CONJUNCTION.saturating_add(children_cost)
+        }
+        SigmaBoolean::Cthreshold { k, children } => {
+            let n = u64::try_from(children.len()).unwrap_or(u64::MAX);
+            let n_coefs = n.saturating_sub(u64::from(*k));
+            let parse = PARSE_POLYNOMIAL_BASE
+                .saturating_add(PARSE_POLYNOMIAL_PER_CHUNK.saturating_mul(n_coefs));
+            let eval = EVALUATE_POLYNOMIAL_BASE
+                .saturating_add(EVALUATE_POLYNOMIAL_PER_CHUNK.saturating_mul(n_coefs))
+                .saturating_mul(n);
+            parse
+                .saturating_add(eval)
+                .saturating_add(TO_BYTES_CONJUNCTION)
+                .saturating_add(children_cost)
+        }
+    }
 }
 
 #[cfg(test)]

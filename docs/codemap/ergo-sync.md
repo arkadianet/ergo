@@ -63,6 +63,12 @@ consumes those actions — validating + persisting headers and blocks against
 - **Failure ownership:** missing immediate parents and incomplete epoch context remain buffered without acceptance or a peer penalty. Immediate-parent arrivals retry their children; any new header progress retries context-blocked buckets once so an older retarget ancestor can unblock them. Local stored-header integrity, storage, retained-byte contract, and invalid arithmetic-context errors stop processing with diagnostics rather than penalizing peers. Batch failure follows the existing fail-stop contract because memory may already be ahead of its atomic persisted state.
 - **Durable block invalidity:** consensus block/transaction, epoch-extension and regenerated-proof-hash verdicts may durably invalidate a branch. `HeaderMeta` is a persisted consistency error and stays session-scoped, as do data/IO failures and digest-apply ambiguity.
 - **Wire-sized registration:** missing-parent lists are chunked at `MAX_INV_OBJECTS` before delivery registration. Every registered chunk has an emitted encodable request; tests decode the exact IDs, order, type and peer.
+- **Section scheduling.** While messages queue up, the coordinator checks
+  timeouts against the arrival time of the last message it processed. For
+  three seconds after detecting repeated timeouts from a silent peer, it
+  prefers other available peers for new batches. A matching late section
+  clears the pause. Socket traffic alone counts as progress only during an
+  active section wait.
 - **Section-id receive-time parity:** `verify_section_modifier_id` recomputes the section id (dual-root merkle) so a peer cannot substitute payload under a requested id (`src/coordinator/mod.rs`).
 - **ADProofs: regenerated for UTXO, shipped for digest.** A UTXO block never
   waits for a downloaded ADProofs section: `process_block_utxo` regenerates the

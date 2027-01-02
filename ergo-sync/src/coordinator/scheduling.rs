@@ -637,13 +637,23 @@ impl SyncCoordinator {
         // its `MAX_IN_FLIGHT_PER_PEER` cap contributes no usable bucket
         // anyway, and letting `distribute` assign it a bucket strands
         // the earliest IDs under it.
-        let capacity_filtered: Vec<PeerId> = peers
+        let mut capacity_filtered: Vec<PeerId> = peers
             .iter()
             .copied()
             .filter(|p| self.delivery.peer_has_capacity(p))
             .collect();
         if capacity_filtered.is_empty() {
             return actions;
+        }
+        // Only bulk refills pause. Scarce sections above still have every
+        // possible source, and a lone peer or an all-quiet set can make
+        // progress. Leave busy peers' windows to drain as usual.
+        if capacity_filtered.len() > 1
+            && capacity_filtered
+                .iter()
+                .any(|p| !self.delivery.sections_paused(p, now))
+        {
+            capacity_filtered.retain(|p| !self.delivery.sections_paused(p, now));
         }
 
         // Step 2.5: balance section types against each peer's

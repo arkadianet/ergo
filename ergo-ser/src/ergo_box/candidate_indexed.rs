@@ -102,7 +102,7 @@ pub fn read_ergo_box_candidate_indexed(
         let value = r.get_u64()?;
         // The parse, the acceptance gates of an untrusted reader and the
         // canonical bytes; see `script::read_box_script`.
-        let script = super::script::read_box_script(r)?;
+        let script = super::script::read_indexed_box_script(r)?;
         read_box_tail(r, value, script, token_id_table)
     })
 }

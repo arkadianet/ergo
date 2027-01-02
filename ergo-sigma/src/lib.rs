@@ -60,6 +60,7 @@ pub mod cost_trace;
 pub mod crypto_cost;
 pub mod dht;
 pub mod evaluator;
+mod leaf;
 pub mod policy;
 pub mod reduce;
 pub mod schnorr;
