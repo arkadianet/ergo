@@ -78,7 +78,7 @@ the exact production storage/serving seams are documented in
 
 ### Optional section requests and history ranges
 
-The [draft P2P EIP](eip-draft-p2p-extensions.md) specifies four independent
+The [draft P2P EIP](eip-draft-p2p-extensions.md) specifies independent
 offers under byte 120. All default off. Enable `section_declines` under
 `[peers]` for tagged section requests and explicit per-item declines.
 Enable `history_ranges` to exchange per-type availability on a shared
@@ -89,12 +89,23 @@ continues to use standard messages. A compression-only peer keeps
 standard requests and its existing choice of reply encoding.
 
 The Scala 6.0.9 serializers at `cf631e4c` parsed Rust handshakes for
-all 16 combinations of these settings. They preserved the standard
+all 32 combinations of these settings including `proofs`. They preserved the standard
 features on both sides of the [extension offer](eip-draft-p2p-extensions.md#legacy-handshake).
 Standard 22 and 33 payloads for types 102, 104 and 108 round-tripped
 byte for byte. Scala's header serializer also reproduced the draft's
 [400 mainnet headers](eip-draft-p2p-extensions.md#validated-mainnet-page)
 byte for byte with the same parent links and final header ID.
+
+### Optional on-demand proofs
+
+Set `proofs = true` under `[peers]` and restart to offer
+[(7, 1)](eip-draft-p2p-extensions.md#7-1-on-demand-authenticated-proofs).
+All five offers cost 20 bytes. The node serves read-only box lookups
+at its applied tip and transaction branches from retained blocks.
+Clients can use `ergo_sync::proof_client::verify_response` with their own
+validated header. The node never issues unsolicited wallet queries.
+Scala's `BatchAVLVerifier` accepted the draft's proof of one present box
+and one absent key with the same root after both operations.
 
 ### Optional contiguous header sync
 

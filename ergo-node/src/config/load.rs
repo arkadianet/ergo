@@ -1348,6 +1348,7 @@ impl NodeConfig {
             section_declines: toml_cfg.peers.section_declines.unwrap_or(false),
             history_ranges: toml_cfg.peers.history_ranges.unwrap_or(false),
             header_ranges: toml_cfg.peers.header_ranges.unwrap_or(false),
+            proofs: toml_cfg.peers.proofs.unwrap_or(false),
             bind_addr,
             declared_addr,
             agent_name,

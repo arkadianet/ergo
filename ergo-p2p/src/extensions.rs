@@ -13,6 +13,11 @@ use crate::types::ModifierTypeId;
 
 mod header_ranges;
 pub use header_ranges::{compress_header_page, HEADER_RANGES, MAX_HEADER_BYTES, MAX_HEADER_COUNT};
+mod proofs;
+pub use proofs::{
+    valid_tx_proof_ids, ProofMessage, TxProofBranch, TxProofStep, MAX_BOX_PROOF_BYTES,
+    MAX_PROOF_IDS, MAX_TX_PROOF_DEPTH, PROOFS,
+};
 
 pub const SECTION_DECLINES: [u8; 2] = [2, 1];
 pub const HISTORY_RANGES: [u8; 2] = [3, 1];
@@ -32,6 +37,7 @@ pub struct Extensions {
     pub section_declines: bool,
     pub history_ranges: bool,
     pub header_ranges: bool,
+    pub proofs: bool,
 }
 
 impl Extensions {
@@ -42,6 +48,7 @@ impl Extensions {
             SECTION_DECLINES,
             HISTORY_RANGES,
             HEADER_RANGES,
+            PROOFS,
         ]
         .into_iter()
         .filter(|pair| self.supports(*pair))
@@ -54,6 +61,7 @@ impl Extensions {
             SECTION_DECLINES => self.section_declines,
             HISTORY_RANGES => self.history_ranges,
             HEADER_RANGES => self.header_ranges,
+            PROOFS => self.proofs,
             _ => false,
         }
     }
@@ -65,6 +73,7 @@ impl Extensions {
             section_declines: agreed(SECTION_DECLINES),
             history_ranges: agreed(HISTORY_RANGES),
             header_ranges: agreed(HEADER_RANGES),
+            proofs: agreed(PROOFS),
         }
     }
 
@@ -73,6 +82,8 @@ impl Extensions {
             block_compression::MAX_ENCODED
         } else if self.header_ranges {
             header_ranges::MAX_PAYLOAD
+        } else if self.proofs {
+            proofs::MAX_PAYLOAD
         } else if self.section_declines {
             MAX_REQUEST
         } else if self.history_ranges {
@@ -94,6 +105,7 @@ pub(crate) fn valid_length(pair: [u8; 2], operation: u8, len: usize) -> bool {
         },
         HISTORY_RANGES => len == HISTORY_SIZE,
         HEADER_RANGES => header_ranges::valid_length(operation, len),
+        PROOFS => proofs::valid_length(operation, len),
         _ => false,
     }
 }
@@ -176,6 +188,7 @@ pub enum ExtensionMessage {
         reasons: Vec<u8>,
     },
     History(HistoryRanges),
+    Proof(ProofMessage),
     GetHeaders {
         tag: u32,
         after: [u8; 32],
@@ -208,6 +221,8 @@ pub enum ExtensionError {
     InvalidRange,
     #[error("invalid header range request or reply")]
     InvalidHeaders,
+    #[error("invalid proof request or reply")]
+    InvalidProof,
 }
 
 fn check_request(modifier_type: u8, ids: &[[u8; 32]]) -> Result<(), ExtensionError> {
@@ -314,6 +329,7 @@ impl ExtensionMessage {
                 out.extend_from_slice(reasons);
                 Ok(out)
             }
+            Self::Proof(message) => message.encode(),
             Self::GetHeaders { tag, after, limit } => header_ranges::get(*tag, after, *limit),
             Self::Headers { tag, headers } => header_ranges::plain(*tag, headers),
             Self::CompressedHeaders {
@@ -389,6 +405,7 @@ impl ExtensionMessage {
                 })
             }
             HEADER_RANGES => header_ranges::decode(payload),
+            PROOFS => proofs::decode(payload).map(Self::Proof),
             HISTORY_RANGES => {
                 let anchor_height = u32::from_be_bytes(payload[2..6].try_into().unwrap());
                 check_anchor(anchor_height)?;

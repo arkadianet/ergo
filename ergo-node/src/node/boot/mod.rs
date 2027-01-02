@@ -877,6 +877,7 @@ async fn run_inner_with_backend(
         section_declines: config.section_declines,
         history_ranges: config.history_ranges,
         header_ranges: config.header_ranges,
+        proofs: config.proofs,
     }
     .offers();
     if !offers.is_empty() {

@@ -1636,6 +1636,19 @@ impl StateStore {
         self.tree.lookup(box_id)
     }
 
+    /// Prove up to eight distinct box lookups against one header's state
+    /// root. A successful proof includes the serialized values for hits and
+    /// predecessor leaves for misses. `Ok(None)` means the root is not live,
+    /// or proving it would exceed the read or reply budget. Historical roots
+    /// never trigger rollback or reconstruction. See [`crate::verify_box_lookups`].
+    pub fn prove_box_lookups(
+        &self,
+        expected_root: &[u8; 33],
+        ids: &[[u8; 32]],
+    ) -> Result<Option<Vec<u8>>, StateError> {
+        self.tree.prove_box_lookups(expected_root, ids)
+    }
+
     /// Prepare to read `box_ids`, and to remove or insert them next: when
     /// state reads wait for the disk, the nodes on the way to all of them are
     /// loaded together. Keep the returned session while reading the boxes; it

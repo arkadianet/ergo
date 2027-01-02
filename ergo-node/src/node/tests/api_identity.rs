@@ -34,6 +34,7 @@ pub(super) fn cfg_with_mode(
         section_declines: false,
         history_ranges: false,
         header_ranges: false,
+        proofs: false,
         peer_limits: PeerLimits::default(),
         bind_addr: None,
         declared_addr: None,

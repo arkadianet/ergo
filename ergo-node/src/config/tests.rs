@@ -2306,34 +2306,31 @@ fn peers_allow_local_defaults_off_and_parses_when_set() {
 #[test]
 fn p2p_extensions_require_independent_opt_in() {
     let defaults = NodeConfig::load(minimal_cli(Some(&default_toml()))).unwrap();
-    assert!(
-        !defaults.block_compression
-            && !defaults.section_declines
-            && !defaults.history_ranges
-            && !defaults.header_ranges
-    );
-    for mask in 0..16 {
-        let (compression, declines, history, headers) =
-            (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0);
-        let path = write_toml(&format!(
-            r#"[peers]
-known = ["127.0.0.1:9030"]
-block_compression = {compression}
-section_declines = {declines}
-history_ranges = {history}
-header_ranges = {headers}
-"#
-        ));
+    let flags = |cfg: &NodeConfig| {
+        [
+            cfg.block_compression,
+            cfg.section_declines,
+            cfg.history_ranges,
+            cfg.header_ranges,
+            cfg.proofs,
+        ]
+    };
+    assert!(flags(&defaults).iter().all(|&on| !on));
+    let names = [
+        "block_compression",
+        "section_declines",
+        "history_ranges",
+        "header_ranges",
+        "proofs",
+    ];
+    for mask in 0..(1 << names.len()) {
+        let mut config = String::from("[peers]\nknown = [\"127.0.0.1:9030\"]\n");
+        for (i, key) in names.iter().enumerate() {
+            config.push_str(&format!("{key} = {}\n", mask & (1 << i) != 0));
+        }
+        let path = write_toml(&config);
         let cfg = NodeConfig::load(minimal_cli(Some(&path))).unwrap();
-        assert_eq!(
-            (
-                cfg.block_compression,
-                cfg.section_declines,
-                cfg.history_ranges,
-                cfg.header_ranges
-            ),
-            (compression, declines, history, headers)
-        );
+        assert_eq!(flags(&cfg), std::array::from_fn(|i| mask & (1 << i) != 0));
     }
 }
 

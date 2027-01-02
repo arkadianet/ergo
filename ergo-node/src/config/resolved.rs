@@ -113,6 +113,8 @@ pub struct NodeConfig {
     pub history_ranges: bool,
     /// Fetch and serve bounded pages of consecutive headers after a validated tip.
     pub header_ranges: bool,
+    /// Serve bounded UTXO and transaction proofs on negotiated connections.
+    pub proofs: bool,
     /// Address to bind our inbound TCP listener on. `None` → outbound
     /// only (no inbound listener spawned). When present, the node
     /// accepts inbound peers up to `peer_limits.max_inbound()`.

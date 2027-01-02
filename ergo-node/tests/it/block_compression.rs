@@ -468,7 +468,7 @@ async fn invalid_envelopes_never_enter_the_event_queue_and_release_admission() {
 /// advertisement without making this node believe it is caught up.
 #[tokio::test]
 async fn mixed_section_requests_and_history_on_live_sockets() {
-    use ergo_p2p::extensions::{ExtensionMessage, Extensions, HistoryRange};
+    use ergo_p2p::extensions::{ExtensionMessage, Extensions, HistoryRange, ProofMessage};
     use ergo_p2p::types::InvData;
     use ergo_state::store::StateStore;
 
@@ -477,9 +477,17 @@ async fn mixed_section_requests_and_history_on_live_sockets() {
         section_declines: true,
         history_ranges: true,
         header_ranges: false,
+        proofs: true,
     };
     let original = reply(102);
-    for offers in [vec![], vec![V1], vec![[2, 1]], vec![[3, 1]], all.offers()] {
+    for offers in [
+        vec![],
+        vec![V1],
+        vec![[2, 1]],
+        vec![[3, 1]],
+        vec![[7, 1]],
+        all.offers(),
+    ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::common::make_test_config(dir.path().to_owned());
@@ -487,6 +495,7 @@ async fn mixed_section_requests_and_history_on_live_sockets() {
         config.block_compression = true;
         config.section_declines = true;
         config.history_ranges = true;
+        config.proofs = true;
         let rows: Vec<serde_json::Value> = serde_json::from_str(include_str!(
             "../../../test-vectors/mainnet/headers_1_10.json"
         ))
@@ -550,6 +559,17 @@ async fn mixed_section_requests_and_history_on_live_sockets() {
             .contains(&PeerFeature::P2pExtensions(all.offers())));
         assert_eq!(conn.extensions().offers(), offers);
         let agreed = conn.extensions();
+        if agreed.proofs {
+            // The header is known but its state has not been applied.
+            let get = ExtensionMessage::Proof(ProofMessage::GetBoxProof {
+                tag: 7,
+                header_id: id,
+                ids: vec![[1; 32]],
+            });
+            conn.send(CODE_P2P_EXTENSION, get.encode().unwrap())
+                .await
+                .unwrap();
+        }
         let ids = vec![[1; 32], [99; 32], [2; 32]];
         if agreed.section_declines {
             let get = ExtensionMessage::GetSections {
@@ -572,6 +592,7 @@ async fn mixed_section_requests_and_history_on_live_sockets() {
         let budget = ReadBudget::new(PER_READER_MAX);
         let mut history = false;
         let mut declined = false;
+        let mut unavailable = false;
         timeout(WAIT, async {
             loop {
                 let admitted = conn.read_admitted_frame(&budget).await.unwrap();
@@ -588,6 +609,10 @@ async fn mixed_section_requests_and_history_on_live_sockets() {
                             );
                             assert_eq!(hint.range_for(104), HistoryRange::Empty);
                             history = true;
+                        }
+                        ExtensionMessage::Proof(ProofMessage::Unavailable { tag: 7 }) => {
+                            assert!(!unavailable && agreed.proofs);
+                            unavailable = true;
                         }
                         ExtensionMessage::Decline { tag, reasons } => {
                             assert!(!declined && agreed.section_declines);
@@ -612,8 +637,12 @@ async fn mixed_section_requests_and_history_on_live_sockets() {
         .await
         .unwrap();
         assert_eq!(
-            (history, declined),
-            (agreed.history_ranges, agreed.section_declines)
+            (history, declined, unavailable),
+            (
+                agreed.history_ranges,
+                agreed.section_declines,
+                agreed.proofs
+            )
         );
         drop(conn);
         node.shutdown().await.unwrap();

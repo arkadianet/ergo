@@ -666,6 +666,15 @@ impl AvlVerifier {
         })
     }
 
+    /// Require the exact paths and zero-padded directions of a lookup-only
+    /// proof. Use after all lookups on a fresh [`Self::new_with_height_bound`]
+    /// verifier, never on a shared script proof from [`ProofTrees`].
+    pub fn lookup_proof_consumed(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(BatchAVLVerifier::lookup_proof_consumed)
+    }
+
     /// Update an existing key with a new value. Returns the OLD value the
     /// proof witnessed for the key (scrypto `performOneOperation` semantics:
     /// the value associated with the key BEFORE the operation). `Ok(None)`

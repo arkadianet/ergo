@@ -617,7 +617,7 @@ mod tests {
             block_compression: true,
             section_declines: true,
             history_ranges: true,
-            header_ranges: false,
+            ..Extensions::default()
         };
         let mut local = make_test_handshake();
         let old_len = serialize_handshake(&local).len();
@@ -667,15 +667,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn header_ranges_add_only_one_pair_and_do_not_require_bulk_compression() {
-        use crate::extensions::{Extensions, HEADER_RANGES};
-        let all = Extensions {
-            block_compression: true,
-            section_declines: true,
-            history_ranges: true,
-            header_ranges: true,
-        };
+    fn assert_extension_offer(all: crate::extensions::Extensions, expected: &str) {
+        use crate::extensions::Extensions;
         let mut local = make_test_handshake();
         let old_len = serialize_handshake(&local).len();
         local
@@ -683,11 +676,7 @@ mod tests {
             .features
             .push(PeerFeature::P2pExtensions(all.offers()));
         let wire = serialize_handshake(&local);
-        assert_eq!(wire.len(), old_len + 18);
-        assert_eq!(
-            hex::encode(&wire[old_len..]),
-            "78104552474f2d4558010101020103010401"
-        );
+        assert_eq!(hex::encode(&wire[old_len..]), expected);
         let local = deserialize_handshake(&wire).unwrap();
         assert_eq!(Extensions::negotiated(&local, &local), all);
         let legacy = make_test_handshake();
@@ -695,19 +684,40 @@ mod tests {
             Extensions::negotiated(&local, &legacy),
             Extensions::default()
         );
-        for pair in [HEADER_RANGES, crate::block_compression::V1, [4, 2]] {
-            let mut remote = legacy.clone();
-            remote
-                .peer_spec
-                .features
-                .push(PeerFeature::P2pExtensions(vec![pair]));
-            let negotiated = Extensions::negotiated(&local, &remote);
-            assert_eq!(negotiated, Extensions::negotiated(&remote, &local));
-            assert_eq!(
-                negotiated.offers(),
-                if pair == [4, 2] { vec![] } else { vec![pair] }
-            );
+        for [id, version] in all.offers() {
+            for v in [version, version + 1] {
+                let pair = [id, v];
+                let mut remote = legacy.clone();
+                remote
+                    .peer_spec
+                    .features
+                    .push(PeerFeature::P2pExtensions(vec![pair]));
+                let negotiated = Extensions::negotiated(&local, &remote);
+                assert_eq!(negotiated, Extensions::negotiated(&remote, &local));
+                assert_eq!(
+                    negotiated.offers(),
+                    if v == version { vec![pair] } else { vec![] }
+                );
+            }
         }
+    }
+
+    #[test]
+    fn header_ranges_and_proofs_each_add_one_independent_pair() {
+        use crate::extensions::Extensions;
+        let headers = Extensions {
+            block_compression: true,
+            section_declines: true,
+            history_ranges: true,
+            header_ranges: true,
+            ..Extensions::default()
+        };
+        assert_extension_offer(headers, "78104552474f2d4558010101020103010401");
+        let proofs = Extensions {
+            proofs: true,
+            ..headers
+        };
+        assert_extension_offer(proofs, "78124552474f2d45580101010201030104010701");
     }
 
     #[test]

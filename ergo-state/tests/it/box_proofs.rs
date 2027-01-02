@@ -86,6 +86,17 @@ fn proofs_are_the_bytes_of_the_scala_node() {
         }
         let proof = state.prove_boxes(&ids).unwrap();
         assert_eq!(hex::encode(&proof), case.proof, "{}", case.name);
+        // The peer service reads the applied tree directly. Its stricter
+        // key policy permits these four Scala vectors. The synthetic values
+        // here are unrelated to their IDs, so compare the encoding only.
+        let peer = store.prove_box_lookups(root.as_bytes(), &ids);
+        match case.name.as_str() {
+            "present" | "absent" | "mixed" | "mixed reversed" => {
+                assert_eq!(peer.unwrap().as_ref(), Some(&proof), "{}", case.name);
+            }
+            "empty" | "repeated" | "many" => assert!(peer.is_err(), "{}", case.name),
+            _ => panic!("unclassified Scala fixture {}", case.name),
+        }
         let expected: Vec<_> = ids
             .iter()
             .map(|id| boxes.iter().find(|(k, _)| k == id).map(|(_, v)| v.clone()))

@@ -41,6 +41,8 @@ pub mod avl;
 /// `state_type`. `pub(crate)` until the boot dispatch wires it in.
 pub(crate) mod backend;
 mod block_files;
+mod box_proof;
+pub use box_proof::{verify_box_lookups, InvalidBoxProof, MAX_BOX_PROOF_BYTES, MAX_BOX_PROOF_IDS};
 pub mod chain;
 pub mod diff;
 /// Mode 5 (digest-verifier) apply seam. `pub(crate)` until the

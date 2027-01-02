@@ -18,6 +18,7 @@ use ergo_primitives::digest::Digest32;
 use super::changelog::NodeChange;
 use super::node::{AvlNode, NodeId, NodeMap, NodeSet};
 use super::tree::AvlTree;
+use crate::box_proof::{valid_ids, MAX_BOX_PROOF_BYTES, MAX_BOX_PROOF_HEIGHT};
 use crate::store::StateError;
 
 const LEAF: u8 = 2;
@@ -38,6 +39,17 @@ pub(super) struct ProofRecorder {
 }
 
 impl ProofRecorder {
+    fn new(tree: &AvlTree) -> Self {
+        Self {
+            root: tree.root_id(),
+            root_label: tree.root_label(),
+            first_new: tree.next_id(),
+            directions: Vec::new(),
+            steps: 0,
+            looked_up: NodeSet::default(),
+        }
+    }
+
     pub(super) fn step(&mut self, left: bool) {
         let bit = self.steps & 7;
         if bit == 0 {
@@ -47,11 +59,27 @@ impl ProofRecorder {
         }
         self.steps += 1;
     }
+
+    fn pack(self, tree: &AvlTree, revealed: NodeMap<&AvlNode>) -> Result<Vec<u8>, StateError> {
+        let mut packer = Packer {
+            tree,
+            revealed,
+            looked_up: self.looked_up,
+            out: Vec::new(),
+            previous_leaf: false,
+        };
+        packer.pack(self.root, &self.root_label)?;
+        let mut proof = packer.out;
+        proof.push(END_OF_TREE);
+        proof.extend_from_slice(&self.directions);
+        Ok(proof)
+    }
 }
 
 struct Packer<'a> {
     tree: &'a AvlTree,
-    changed: NodeMap<&'a AvlNode>,
+    // Before-images for a block, or just the requested paths for a read.
+    revealed: NodeMap<&'a AvlNode>,
     looked_up: NodeSet,
     out: Vec<u8>,
     previous_leaf: bool,
@@ -59,7 +87,7 @@ struct Packer<'a> {
 
 impl Packer<'_> {
     fn pack(&mut self, id: NodeId, label: &Digest32) -> Result<(), StateError> {
-        let node = match self.changed.get(&id) {
+        let node = match self.revealed.get(&id) {
             Some(before) => Cow::Borrowed(*before),
             // Not changed by the block, so it is still as in the parent tree.
             None if self.looked_up.contains(&id) => Cow::Owned(self.tree.prover_node(id)?),
@@ -114,14 +142,7 @@ impl AvlTree {
     /// change log must be empty.
     pub(crate) fn begin_proof(&mut self) {
         debug_assert!(self.change_log.is_empty());
-        self.recorder = Some(Box::new(ProofRecorder {
-            root: self.root_id(),
-            root_label: self.root_label(),
-            first_new: self.next_id(),
-            directions: Vec::new(),
-            steps: 0,
-            looked_up: NodeSet::default(),
-        }));
+        self.recorder = Some(Box::new(ProofRecorder::new(self)));
     }
 
     /// Look `key` up as an operation of the proof. The key may be absent.
@@ -169,18 +190,74 @@ impl AvlTree {
                 _ => None,
             })
             .collect();
-        let mut packer = Packer {
-            tree: self,
-            changed,
-            looked_up: recorder.looked_up,
-            out: Vec::new(),
-            previous_leaf: false,
-        };
-        packer.pack(recorder.root, &recorder.root_label)?;
-        let mut proof = packer.out;
-        proof.push(END_OF_TREE);
-        proof.extend_from_slice(&recorder.directions);
-        Ok(proof)
+        recorder.pack(self, changed)
+    }
+
+    /// Collect the union of the lookup paths, without touching the block
+    /// recorder or its change log. One arena read per distinct node, at
+    /// most 8 * (64 + 1), and no reads when packing the collected nodes.
+    pub(crate) fn prove_box_lookups(
+        &self,
+        expected_root: &[u8; 33],
+        ids: &[[u8; 32]],
+    ) -> Result<Option<Vec<u8>>, StateError> {
+        if !valid_ids(ids) {
+            return Err(StateError::InvalidPrecondition {
+                what: "invalid box lookup proof keys",
+            });
+        }
+        if self.root_digest().as_bytes() != expected_root
+            || self.tree_height() > MAX_BOX_PROOF_HEIGHT
+        {
+            return Ok(None);
+        }
+        let _reads = self.begin_read_session();
+        let mut recorder = ProofRecorder::new(self);
+        let mut paths = NodeMap::default();
+        let mut value_budget = MAX_BOX_PROOF_BYTES;
+        for key in ids {
+            let mut id = recorder.root;
+            let end = recorder.steps + usize::from(self.tree_height());
+            loop {
+                use std::collections::hash_map::Entry;
+                let node = match paths.entry(id) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        // prover_node may rebuild an entire legacy subtree
+                        // to recover missing labels. Never do that for a peer.
+                        let node = self.get_node(id).ok_or(StateError::InternalInvariant {
+                            what: "box lookup proof: node missing from arena",
+                        })?;
+                        if let AvlNode::Leaf { value, .. } = &node {
+                            let Some(left) = value_budget.checked_sub(value.len()) else {
+                                return Ok(None);
+                            };
+                            value_budget = left;
+                        }
+                        entry.insert(node)
+                    }
+                };
+                match node {
+                    AvlNode::Leaf { .. } => break,
+                    AvlNode::Internal {
+                        key: separator,
+                        left,
+                        right,
+                        left_label: Some(_),
+                        right_label: Some(_),
+                        ..
+                    } if recorder.steps < end => {
+                        let go_left = *key < *separator;
+                        recorder.step(go_left);
+                        id = if go_left { *left } else { *right };
+                    }
+                    AvlNode::Internal { .. } => return Ok(None),
+                }
+            }
+        }
+        let revealed = paths.iter().map(|(&id, node)| (id, node)).collect();
+        let proof = recorder.pack(self, revealed)?;
+        Ok((proof.len() <= MAX_BOX_PROOF_BYTES).then_some(proof))
     }
 }
 

@@ -1,4 +1,4 @@
-# Draft EIP — Negotiated P2P extensions for Ergo header and block downloads
+# Draft EIP — Negotiated P2P extensions for Ergo peers
 
 | Field | Value |
 | --- | --- |
@@ -10,9 +10,10 @@
 
 ## Abstract
 
-Two Ergo peers can agree on any subset of four capabilities in one
+Two Ergo peers can agree on any subset of these capabilities in one
 `PeerSpec` feature. The first three pairs add **16 bytes** together.
-All four add **18 bytes**, including the feature ID and length.
+The first four add **18 bytes**, including the feature ID and length.
+Each additional pair adds two bytes while the length fits one octet.
 A single Scorex message code carries the agreed messages.
 
 | Pair (decimal) | Purpose | Payload bytes, including pair |
@@ -24,6 +25,10 @@ A single Scorex message code carries the agreed messages.
 | (4, 1) | Request contiguous headers | 41 |
 | (4, 1) | Plain header page | 9–400,409 |
 | (4, 1) | Zstd header page | 12–400,408 before Zstd validity checks |
+| (7, 1) | GetBoxProof or GetTxProof | 72–296 |
+| (7, 1) | BoxProof | 8–131,079 |
+| (7, 1) | TxProof | 9–4,240 |
+| (7, 1) | Unavailable | 7 |
 
 A digest verifier needs the AD proof for block *h*. A UTXO archive may
 have the transactions and extension but retain proofs only for recent
@@ -94,7 +99,7 @@ payload = extensionId:u8 | version:u8 | body
 
 Reject negative lengths, payloads too short for the pair, and declarations
 above the largest negotiated cap at the header. Inspect a bounded prefix
-(pair and, for IDs 2 and 4, operation) to enforce the tighter cap before
+(pair and, for IDs 2, 4 and 7, operation) to enforce the tighter cap before
 a large allocation. Close a connection that sends 120 without agreement or uses
 an unnegotiated pair, without a misbehavior penalty for that mismatch.
 Verify the frame checksum before dispatch or decompression. Reject
@@ -354,6 +359,81 @@ Charge original page bytes, limit lookup work per peer and globally,
 and reserve validation work across peers even for pages that turn out
 to be invalid. The snapshot chunk exception never applies.
 
+## (7, 1) On-demand authenticated proofs
+
+IDs 5 and 6 are left open for separate proposals. The client chooses
+an independently validated header and retains its ID, the ordered keys
+and the request kind on the socket until a short deadline. Tags are
+nonzero and strictly increasing across both request kinds on each
+connection in each direction. Do not wrap. Ignore replays and responses
+without a matching live request. Never infer absence from a timeout.
+
+```text
+GetBoxProof = 07 01 00 | tag:u32 | headerId[32] | count:u8 | boxId[32] × count
+BoxProof    = 07 01 01 | tag:u32 | proof[remaining]
+GetTxProof  = 07 01 02 | tag:u32 | headerId[32] | count:u8 | txId[32] × count
+TxProof     = 07 01 03 | tag:u32 | count:u8 | branch × count
+branch      = depth:u8 | step × depth
+step        = 00 | right[32]   OR   01 | left[32]   OR   02
+Unavailable = 07 01 04 | tag:u32
+```
+
+Request 1–8 distinct IDs. Exclude all-zero and all-FF box IDs, the
+AVL+ boundary sentinels. Reply once with the same tag, in request order.
+Use Unavailable when the header, state or section cannot be served or
+the proof would exceed a limit. Overloaded peers MAY drop requests.
+A mismatched kind, count or invalid witness invalidates the entire reply.
+A client MUST use its original header for verification. These requests
+disclose the queried IDs and their grouping to the supplier.
+
+### Box lookups
+
+Use the standard Ergo AVL+ batch proof of exactly these read-only
+lookups with 32-byte keys and variable-length values (1–131,072 proof
+bytes). The trusted stateRoot consists of a root label and one height
+byte. Bound height to 64. Encode the union of the lookup paths as a
+postorder tree, left subtree first, with these tokens in hex.
+
+* `03` followed by a 32-byte label stands for a hidden subtree.
+* `02` followed by key, next key, value length (u32) and value reveals
+  a leaf. Each key is 32 bytes. Omit the key if the preceding leaf in
+  the traversal was revealed with no intervening hidden subtree. It
+  equals that leaf's next key. Internal nodes do not break this rule.
+* `ff`, `00` or `01` joins the two top stack entries with AVL balance
+  −1, 0 or +1. The last pushed entry is the right child.
+* `04` terminates the single tree. Append one direction bit per
+  comparison, in lookup order, least significant bit first, 1 for left.
+  Zero-pad only the last partial byte. Reject unused expanded paths,
+  surplus bytes, stack errors and lookups entering hidden subtrees.
+
+With H = BLAKE2b-256, the leaf label is H(00 | key | value | next key)
+and the internal label is H(01 | balance | left label | right label).
+Validate against stateRoot with the standard batch verifier. A matching
+leaf supplies the exact serialized box value once, with H(value) equal
+to the requested ID. A predecessor proves absence only for a key strictly
+between its key and its next key. No separate hit flags or values follow.
+
+### Transaction branches
+
+Each depth is 0–16. Zero conveys **no evidence**, including for a missing
+transaction. For positive depths, start with H(00 | txId) and fold each
+step from leaf to root. Operation 0 computes H(01 | current | right),
+1 computes H(01 | left | current) and 2 computes H(01 | current) with
+an empty right sibling. Require equality with transactionsRoot. Even
+one transaction in a version 1 block has one such empty-sibling step.
+Use the existing block tree in transaction order. For versions committing
+to witnesses, append all 31-byte witness IDs after all transaction IDs.
+
+### Serving policy
+
+Reserve queue space, read and CPU budgets before accessing storage.
+The reference node opts in with `[peers] proofs = true`. It admits two
+batches per socket and four globally per second. It serves box proofs
+at its applied tip only, with at most 520 AVL node reads. It checks the
+retention floor for transaction proofs, reads at most one section and
+parses at most 2 MiB and 32,768 transactions per request. These local
+limits imply no retention or storage mode on the wire.
+
 ## Resource and deployment considerations
 
 Charge every frame to message and wire limits. Bound decoded bytes,
@@ -411,7 +491,7 @@ The final mainnet example also exercises validation.
 ```
 
 The first offers only (1, 1). The second offers the first three pairs
-in 16 bytes. The third offers all four in 18 bytes. The first and third
+in 16 bytes. The third offers the first four in 18 bytes. The first and third
 negotiate only (1, 1). Replacing `02 01` in the second with `01 02`
 repeats an ID and disables the whole list.
 
@@ -581,4 +661,86 @@ these results after decoding and validation.
 ```text
 BLAKE2b-256(page) = 5b0a32b474e1b9c3687857f768bd4899968e080ca80157b2036220354dfd3fb2
 headerId(401)    = 1ad70106e443d6617a33505075413c9ac8de7d0a8adf7751097ef4838567250a
+```
+
+### Authenticated proof vectors
+
+The five offers for IDs 1–4 and 7 occupy 20 bytes.
+
+```text
+78 12 45 52 47 4f 2d 45 58 01 01 01 02 01 03 01
+04 01 07 01
+```
+
+GetBoxProof and BoxProof use a synthetic header ID of 32 `11` bytes
+and stateRoot `c33e5b3247f1d5607c4662c9ac516ffec20e3818120142f859b936973078289101`.
+The first key returns a 45-byte box. The sentinel proves the second absent.
+
+```text
+01 00 02 04 78 00 00 00 68 d0 bf 5a 80 07 01 00
+00 00 00 07 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 11 11 02 8b 96 ab 11 82 73 f5 d5 17 7e 20
+59 85 03 68 60 49 29 38 e0 d0 02 3f a0 c1 6d 95
+83 4a 7a 55 c1 22 22 22 22 22 22 22 22 22 22 22
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+22 22 22 22 22
+```
+
+```text
+01 00 02 04 78 00 00 00 a1 14 28 cc e3 07 01 01
+00 00 00 07 02 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 8b 96 ab 11 82 73 f5 d5 17 7e 20
+59 85 03 68 60 49 29 38 e0 d0 02 3f a0 c1 6d 95
+83 4a 7a 55 c1 00 00 00 00 02 ff ff ff ff ff ff
+ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+ff ff ff ff ff ff ff ff ff ff 00 00 00 2d c0 84
+3d 00 d1 91 a3 04 00 01 00 00 11 11 11 11 11 11
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 11 11 11 11 11 11 11 11 00 00 04 02
+```
+
+GetTxProof and TxProof use mainnet height 1 and transactionsRoot
+`93fb06aa44413ff57ac878fda9377207d5db0e78833556b331b4d9727b3153ba`.
+
+```text
+01 00 02 04 78 00 00 00 48 aa ef c0 b6 07 01 02
+00 00 00 08 b0 24 4d fc 26 7b ac a9 74 a4 ca ee
+06 12 03 21 56 27 84 30 3a 8a 68 89 76 ae 56 17
+0e 4d 17 5b 01 4c 62 82 be 41 3c 6e 30 0a 53 06
+18 b3 77 90 be 5f 28 6d ed 75 8a cc c2 ae bd 41
+55 4a 1b e3 08
+```
+
+```text
+01 00 02 04 78 00 00 00 0a c9 73 2e aa 07 01 03
+00 00 00 08 01 01 02
+```
+
+Unavailable answers a different request with tag 9.
+
+```text
+01 00 02 04 78 00 00 00 07 ed bd df bc 07 01 04
+00 00 00 09
+```
+
+The next pair uses mainnet height 417792, version 2, with transactionsRoot
+`d56f5d1ab2bdc87e238daeccf61f0085c20c14813891207346a5d024d9c5e415`.
+Here the right sibling commits to a witness ID.
+
+```text
+01 00 02 04 78 00 00 00 48 df 5f 59 37 07 01 02
+00 00 00 0a 0b a6 0a 7d b4 48 77 aa de 55 3b eb
+05 20 0f 7d 67 b5 86 94 54 18 d7 33 e4 55 84 0d
+28 3e 05 08 01 de e9 90 9f b6 a5 21 1d 62 a7 7e
+64 45 c9 b0 a4 d2 06 5f 25 c1 da 76 2d 7c a7 6e
+42 ab 74 f8 8b
+```
+
+```text
+01 00 02 04 78 00 00 00 2a a4 03 51 34 07 01 03
+00 00 00 0a 01 01 00 16 5a cf 47 05 3d 38 63 66
+a5 09 a4 a6 c0 ac 25 d3 c2 c4 6d a6 92 dc 8a 22
+df 4e 61 18 94 dc 95
 ```

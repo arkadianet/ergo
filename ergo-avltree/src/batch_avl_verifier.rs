@@ -66,6 +66,38 @@ impl BatchAVLVerifier {
         self.proof[(bit >> 3) - self.proof_offset] & (1 << (bit & 7)) != 0
     }
 
+    /// Check a standalone proof after successful lookups on a fresh
+    /// [`Self::new`] verifier. Every revealed node must be on a lookup
+    /// path, and only zero padding to the next byte may remain. Do not
+    /// use this with shared trees, whose visited flags can span verifiers.
+    /// Ordinary batch and script proofs do not require this extra check.
+    pub fn lookup_proof_consumed(&self) -> bool {
+        if self.directions_index.div_ceil(8) != self.proof_offset + self.proof.len() {
+            return false;
+        }
+        let used = self.directions_index % 8;
+        if used != 0 && self.proof.last().is_none_or(|byte| byte >> used != 0) {
+            return false;
+        }
+        let Some(root) = &self.base.tree.root else {
+            return false;
+        };
+        let mut pending = Vec::new();
+        pending.push(root.clone());
+        while let Some(node) = pending.pop() {
+            match &*node.borrow() {
+                Node::LabelOnly(_) => {}
+                Node::Leaf(leaf) if leaf.hdr.visited => {}
+                Node::Internal(inner) if inner.hdr.visited => {
+                    pending.push(inner.left.clone());
+                    pending.push(inner.right.clone());
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     // Will be None if the proof is not correct and thus a tree cannot be reconstructed
     fn reconstruct_tree(&mut self, starting_digest: &ADDigest) -> Result<()> {
         ensure!(self.base.tree.key_length > 0);
