@@ -176,7 +176,7 @@ pub struct NetworkArgs {
     #[arg(long = "network", value_name = "NETWORK")]
     pub name: Option<String>,
 
-    /// Select [node] profile (default: archive). Explicit TOML fields
+    /// Select the node profile (archive by default). Explicit TOML fields
     /// still override profile defaults. See docs/configuration.md.
     #[arg(long, value_enum)]
     pub profile: Option<OperatorProfile>,
