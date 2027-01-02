@@ -764,21 +764,27 @@ impl Kept {
         part.bytes += script.bytes.len();
         same_prefix.push(Arc::clone(script));
         self.types.register(script);
-        // Make room: scripts not used since the last pass go first, and every
-        // script passed over loses its mark, so a second pass always finishes.
-        let newest = same_prefix.last().map(Arc::as_ptr);
-        for _ in 0..2 {
+        // Sweep the whole part under pressure. Stopping after the first
+        // eviction leaves scripts late in hash order untouched indefinitely,
+        // even after the chain moves on to a different script version.
+        // Give recently used entries a second chance. If they alone exceed
+        // the bounds, remove only as many as necessary on the second pass.
+        for sweep_unused in [true, false] {
             if part.scripts <= PART_SCRIPTS && part.bytes <= PART_BYTES {
                 break;
             }
             let (mut scripts, mut bytes) = (part.scripts, part.bytes);
             part.by_prefix.retain(|_, same_prefix| {
                 same_prefix.retain(|shared| {
-                    let full = scripts > PART_SCRIPTS || bytes > PART_BYTES;
-                    if !full || Some(Arc::as_ptr(shared)) == newest {
+                    if Arc::ptr_eq(shared, script) {
                         return true;
                     }
-                    if shared.used.swap(false, Ordering::Relaxed) {
+                    let keep = if sweep_unused {
+                        shared.used.swap(false, Ordering::Relaxed)
+                    } else {
+                        scripts <= PART_SCRIPTS && bytes <= PART_BYTES
+                    };
+                    if keep {
                         return true;
                     }
                     scripts -= 1;
@@ -1278,6 +1284,36 @@ mod tests {
         }
         assert!(kept.lookup(&settings(), &instance(0)).is_some());
         assert!(kept.lookup(&settings(), &instance(1)).is_none());
+    }
+
+    #[test]
+    fn a_full_part_releases_unused_scripts_in_any_hash_order() {
+        for active in [1, PART_SCRIPTS] {
+            let kept = Kept::new();
+            let part = &kept.parts[0];
+            let mut scripts = (0u32..)
+                .map(|n| n.to_be_bytes().repeat(PREFIX_BYTES / 4))
+                .filter(|b| std::ptr::eq(part, kept.part(kept.hash(&settings(), b))));
+            let mut previous = Vec::new();
+            for i in 0..PART_SCRIPTS {
+                let bytes = scripts.next().unwrap();
+                kept.keep(settings(), parsed(bytes.clone()));
+                if i < active {
+                    assert!(kept.lookup(&settings(), &bytes).is_some());
+                }
+                previous.push(bytes);
+            }
+            let newest = scripts.next().unwrap();
+            kept.keep(settings(), parsed(newest.clone()));
+            assert!(kept.lookup(&settings(), &newest).is_some());
+            if active == 1 {
+                assert!(kept.lookup(&settings(), &previous[0]).is_some());
+                assert!(previous[1..]
+                    .iter()
+                    .all(|b| kept.lookup(&settings(), b).is_none()));
+            }
+            assert_eq!(part.read().unwrap().scripts, (active + 1).min(PART_SCRIPTS));
+        }
     }
 
     // ----- error paths -----
