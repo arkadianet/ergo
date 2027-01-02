@@ -27,7 +27,9 @@ use ergo_ser::sigma_value::{SigmaBoolean, SigmaChildren, SigmaValue};
 use super::super::cost::{add_cost, add_cost_per_item};
 use super::super::dispatch::TraceEntry;
 use super::super::eval_ctx::EvalCtx;
-use super::super::helpers::{count_sigma_nodes, trace_val, unpack_collection};
+use super::super::helpers::{
+    count_sigma_nodes, fast_element, fast_len, trace_val, unpack_collection,
+};
 use super::super::types::{check_sigma_limits, EvalError, Value};
 
 // EC point decode used by both Exponentiate (0x9F) and MultiplyGroup
@@ -691,15 +693,29 @@ pub(in crate::evaluator) fn eval_subst_constants(
     // collections need the context to enumerate their boxes; Scala lifts a box
     // once JIT is active. Substituting one is still unsupported here (no
     // context reaches the constant writer).
-    let value_items = match new_values {
-        items @ (Value::CollBox(_) | Value::BoxCollection(_) | Value::Tokens(_)) => {
-            super::super::helpers::collection_to_values(items, cx.ctx)?.1
-        }
-        other => unpack_collection(other)?,
+    // Avoid a temporary vector for one replacement. Box collections must
+    // still pay the unpacking work, and tuples can have implicit items.
+    let one = match &new_values {
+        Value::CollBox(_) | Value::Tuple(_) => None,
+        v if fast_len(v) == Some(1) => fast_element(v, 0),
+        _ => None,
+    };
+    let many;
+    let value_items: &[Value] = if let Some(value) = &one {
+        drop(new_values);
+        std::slice::from_ref(value)
+    } else {
+        many = match new_values {
+            items @ (Value::CollBox(_) | Value::BoxCollection(_) | Value::Tokens(_)) => {
+                super::super::helpers::collection_to_values(items, cx.ctx)?.1
+            }
+            other => unpack_collection(other)?,
+        };
+        &many
     };
 
     let (result, n_template_constants) =
-        super::super::helpers::substitute_constants(&script_bytes, &pos_vec, &value_items, cx)?;
+        super::super::helpers::substitute_constants(&script_bytes, &pos_vec, value_items, cx)?;
     // Scala's ErgoTreeSerializer.substituteConstants returns nItems =
     // number of constants in the template ErgoTree. The evaluator
     // charges PerItem cost based on this count, once the writing is charged.

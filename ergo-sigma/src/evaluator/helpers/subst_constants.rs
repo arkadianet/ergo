@@ -104,27 +104,35 @@ pub(in crate::evaluator) fn substitute_constants(
     let n_constants = constants.len();
 
     // getPositionsBackref: backref[i] = index into `positions` that targets
-    // constant i, or -1. Out-of-range positions are ignored; first reference
-    // wins.
-    let mut backref = vec![-1i64; n_constants];
+    // constant i, or NONE. Keep the table on the stack for small templates.
+    // Out-of-range positions are ignored; first reference wins.
+    const NONE: usize = usize::MAX;
+    let mut small = [NONE; 16];
+    let mut large;
+    let backref = if n_constants <= small.len() {
+        &mut small[..n_constants]
+    } else {
+        large = vec![NONE; n_constants];
+        &mut large[..]
+    };
     for (i_pos, &pos) in positions.iter().enumerate() {
-        if pos >= 0 && (pos as usize) < n_constants && backref[pos as usize] == -1 {
-            backref[pos as usize] = i_pos as i64;
+        if pos >= 0 && (pos as usize) < n_constants && backref[pos as usize] == NONE {
+            backref[pos as usize] = i_pos;
         }
     }
 
     // Re-serialize the constants section: the segregation count (only when
     // segregated) followed by each constant — substituted where a position
     // references it, original otherwise.
-    let mut const_w = VlqWriter::new();
+    let mut const_w = VlqWriter::with_capacity(script_bytes.len().min(MAX_ARRAY_LENGTH));
     // Pre-JIT serialization writes the count even without segregation.
     if template.constant_segregation || !is_jit_activated {
         const_w.put_u32(n_constants as u32);
     }
     for (i, constant) in constants.iter().enumerate() {
         let template_type = &constant.tpe;
-        if backref[i] >= 0 {
-            let new_value = &new_values[backref[i] as usize];
+        if backref[i] != NONE {
+            let new_value = &new_values[backref[i]];
             // Scala `require(c.tpe == newConst.tpe)`: a substitution cannot
             // change the constant's type. Liftable values carry their exact
             // type (an Option, whose None would surface as `SOption(SAny)`,
@@ -153,22 +161,28 @@ pub(in crate::evaluator) fn substitute_constants(
         // as soon as it holds more, however many constants are left.
         check_array_length(const_w.len())?;
     }
-    let const_bytes = const_w.result();
-
-    // Compose the result: header [+ recomputed size for v3+] + constants + body.
-    let mut w = VlqWriter::new();
+    // Reuse the constants buffer for the second writer. Append the header
+    // only now (the first writer checks its own length), then move it in
+    // front of the constants. The size field itself has no charge.
+    let mut result = const_w.result();
+    let constant_len = result.len();
     add_method_cost(cx.cost, 1)?;
-    w.put_u8(template.header);
+    result.push(template.header);
     if is_jit_activated && is_v3_ergo_tree && template.has_size {
-        w.put_u32((const_bytes.len() + tree_bytes.len()) as u32);
+        let size = (constant_len + tree_bytes.len()) as u32;
+        ergo_primitives::vlq::encode_vlq_into(u64::from(size), &mut result);
     }
-    for chunk in [&const_bytes, tree_bytes] {
-        check_array_length(w.len() + chunk.len())?;
-        add_method_cost(cx.cost, 3 + chunk.len() as u64)?;
-        w.put_bytes(chunk);
-    }
+    check_array_length(result.len())?;
+    add_method_cost(cx.cost, 3 + constant_len as u64)?;
+    result.rotate_left(constant_len);
+    check_array_length(result.len() + tree_bytes.len())?;
+    add_method_cost(cx.cost, 3 + tree_bytes.len() as u64)?;
+    result.extend_from_slice(tree_bytes);
+    // A tiny replacement for a large constant must not keep a template-sized
+    // allocation alive in every result of a map.
+    result.shrink_to(result.len() * 2);
 
-    Ok((w.result(), n_constants))
+    Ok((result, n_constants))
 }
 
 /// The part of a template [`substitute_constants`] reads: everything
@@ -187,7 +201,37 @@ struct TemplateConstant {
     val: SigmaValue,
     /// The constant as a substitution that keeps it writes it, and what
     /// writing it costs.
-    written: std::cell::OnceCell<(Vec<u8>, u64)>,
+    written: std::cell::OnceCell<(Encoding, u64)>,
+}
+
+// Even a Long needs at most eleven bytes including its type.
+const INLINE_BYTES: usize = 11;
+
+/// Cache the actual re-encoding, since the input can be non-canonical.
+enum Encoding {
+    Inline { bytes: [u8; INLINE_BYTES], len: u8 },
+    Heap(Vec<u8>),
+}
+
+impl Encoding {
+    fn new(encoded: &[u8]) -> Self {
+        let mut bytes = [0; INLINE_BYTES];
+        if encoded.len() > bytes.len() {
+            return Self::Heap(encoded.to_vec());
+        }
+        bytes[..encoded.len()].copy_from_slice(encoded);
+        Self::Inline {
+            bytes,
+            len: encoded.len() as u8,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { bytes, len } => &bytes[..*len as usize],
+            Self::Heap(bytes) => bytes,
+        }
+    }
 }
 
 impl TemplateConstant {
@@ -195,33 +239,37 @@ impl TemplateConstant {
     /// writes the same bytes at the same cost each time.
     fn write_kept(&self, writer: &mut VlqWriter, cx: &mut EvalCtx<'_>) -> Result<(), EvalError> {
         let version = cx.ctx.ergo_tree_version;
-        let (bytes, cost) = match self.written.get() {
-            Some(written) => written,
+        let (cost, cached) = match self.written.get() {
+            Some((bytes, cost)) => (*cost, Some(bytes)),
             None => {
                 let mut cost = 0;
                 visit_constant_puts(&self.tpe, &self.val, version, &mut |put| {
                     cost += put;
                     Ok(())
                 })?;
-                let mut w = VlqWriter::new();
+                let start = writer.len();
                 ergo_ser::sigma_value::write_constant_versioned(
-                    &mut w, &self.tpe, &self.val, version,
+                    writer, &self.tpe, &self.val, version,
                 )
                 .map_err(|_| {
                     EvalError::RuntimeException("substConstants: constant re-serialization failed")
                 })?;
-                self.written.get_or_init(|| (w.result(), cost))
+                self.written
+                    .get_or_init(|| (Encoding::new(&writer.as_slice()[start..]), cost));
+                (cost, None)
             }
         };
-        if cx.cost.remaining().is_none_or(|left| *cost <= left.value()) {
-            add_method_cost(cx.cost, *cost)?;
+        if cx.cost.remaining().is_none_or(|left| cost <= left.value()) {
+            add_method_cost(cx.cost, cost)?;
         } else {
             // One of the puts goes over the limit.
             visit_constant_puts(&self.tpe, &self.val, version, &mut |put| {
                 add_method_cost(cx.cost, put)
             })?;
         }
-        writer.put_bytes(bytes);
+        if let Some(bytes) = cached {
+            writer.put_bytes(bytes.as_slice());
+        }
         Ok(())
     }
 }
@@ -356,6 +404,8 @@ fn read_template(
         // Scala `deserializeConstants` reads the count as `getUInt().toInt`
         // and treats a count that wraps negative as no constants.
         let n = r.get_uint_to_i32().map_err(parse_err)?.max(0) as usize;
+        // The declared count is untrusted. Reserve for small templates only.
+        constants.reserve_exact(n.min(16));
         for _ in 0..n {
             let (tpe, val) = read_constant(&mut r).map_err(parse_err)?;
             // Scala deserializes the constants under the executing

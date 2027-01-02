@@ -103,7 +103,7 @@ pub(super) fn map(
     cx: &mut EvalCtx<'_>,
 ) -> Result<Value, EvalError> {
     check_arity(args, 1)?;
-    let mapper = cx.eval_expr(&args[0])?;
+    let mapper = super::super::collection::Callback::eval(&args[0], cx)?;
     let n = collection_len(&obj_val, cx.ctx);
     super::super::super::cost::add_cost_per_item(cx.cost, 0xAD, n as u32)?;
     let declared = match crate::evaluator::static_types::op_type(node) {

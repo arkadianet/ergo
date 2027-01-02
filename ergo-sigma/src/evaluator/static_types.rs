@@ -12,13 +12,12 @@
 //!
 //! The table lives for one script evaluation (a [`Scope`] at the evaluation
 //! root). Every tree it describes stays alive and unmoved for that time: the
-//! evaluated tree is borrowed by the root call, and lambda bodies are cloned
-//! once per evaluation into reference-counted copies the table owns, with the
-//! original nodes' types copied onto them, so closures never evaluate a node
-//! whose address could be reused while the table refers to it.
+//! evaluated tree is borrowed by the root call, including lambda bodies used
+//! directly by collection operations. For closures that need an owned body
+//! the table keeps one reference-counted copy with the original node types.
 //! <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L251-L260>
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -39,6 +38,7 @@ pub(crate) type FuncParts = (Rc<[(u32, Option<SigmaType>)]>, Rc<Expr>);
 struct Table {
     /// Node address -> static type, for every node the typer determines.
     types: HashMap<usize, SigmaType>,
+    in_loop: bool,
     /// Original lambda body address -> the lambda's stable per-evaluation
     /// copy.
     funcs: HashMap<usize, FuncParts>,
@@ -73,29 +73,6 @@ pub(crate) fn take_fresh_root(expr: &Expr) -> bool {
             .as_mut()
             .is_some_and(|table| table.fresh_roots.remove(&addr(expr)))
     })
-}
-
-/// Move the fresh-root records and read types of `original`'s descendants
-/// to the same nodes of its structural `copy` (the roots themselves are the
-/// caller's: a copy is usually moved into place afterwards).
-pub(crate) fn copy_fresh_roots(original: &Expr, copy: &Expr) {
-    TABLE.with(|t| {
-        if let Some(table) = t.borrow_mut().as_mut() {
-            for ((_, o), (_, c)) in ergo_ser::opcode::preorder(original)
-                .zip(ergo_ser::opcode::preorder(copy))
-                .skip(1)
-            {
-                if table.fresh_roots.remove(&addr(o)) {
-                    table.fresh_roots.insert(addr(c));
-                }
-                if let Some(tpe) = table.read_types.remove(&ergo_ser::ergo_tree::node_key(o)) {
-                    table
-                        .read_types
-                        .insert(ergo_ser::ergo_tree::node_key(c), tpe);
-                }
-            }
-        }
-    });
 }
 
 /// Record the types the read gave nodes of `body` ([`ReadTypes`]), for
@@ -281,8 +258,35 @@ pub(crate) fn keep_read_type(node: &IrNode, tpe: &SigmaType) {
     });
 }
 
+type Recent = Option<(usize, SigmaType)>;
+const RECENT_COUNT: usize = 32;
 thread_local! {
+    static RECENT: RefCell<[Recent; RECENT_COUNT]> =
+        const { RefCell::new([const { None }; RECENT_COUNT]) };
     static TABLE: RefCell<Option<Table>> = const { RefCell::new(None) };
+    // Reuse the ordinary script's type table allocation. No address or type
+    // survives the outer scope, and a large tree cannot pin its table here.
+    static SPARE_TYPES: Cell<Option<HashMap<usize, SigmaType>>> = const { Cell::new(None) };
+}
+
+/// Repeated invocations look up the same nodes. Keep a small set of
+/// recent types once a loop actually repeats, until the next annotation or
+/// the end of the evaluation. Copies made by func_parts only add new keys.
+pub(crate) fn repeated_call() {
+    TABLE.with(|t| {
+        if let Some(table) = t.borrow_mut().as_mut() {
+            table.in_loop = true;
+        }
+    });
+}
+
+impl Table {
+    fn clear_recent(&mut self) {
+        if self.in_loop {
+            self.in_loop = false;
+            RECENT.with(|recent| recent.borrow_mut().fill(None));
+        }
+    }
 }
 
 /// Keeps the type table alive for one evaluation. Nested scopes share it; the
@@ -296,10 +300,14 @@ impl Scope {
     pub(crate) fn enter() -> Self {
         TABLE.with(|t| {
             let mut t = t.borrow_mut();
-            if t.is_none() {
+            t.get_or_insert_with(|| {
                 super::lowered::begin();
-            }
-            t.get_or_insert_with(Table::default).depth += 1;
+                Table {
+                    types: SPARE_TYPES.take().unwrap_or_default(),
+                    ..Table::default()
+                }
+            })
+            .depth += 1;
         });
         Scope {
             _comparisons: super::helpers::memo::Use::enter(),
@@ -325,10 +333,14 @@ impl Drop for Scope {
                 None
             }
         });
-        if finished.is_some() {
+        if let Some(mut table) = finished {
+            table.clear_recent();
             super::lowered::end();
+            if table.types.capacity() <= 512 {
+                table.types.clear();
+                SPARE_TYPES.set(Some(table.types));
+            }
         }
-        drop(finished);
     }
 }
 
@@ -369,6 +381,7 @@ pub(crate) fn annotate(expr: &Expr, constants: &[(SigmaType, SigmaValue)]) {
                 },
                 "a script read at run time that is no part of the tree"
             );
+            table.clear_recent();
             ergo_ser::ergo_tree::record_evaluation_node_types(
                 expr,
                 constants,
@@ -382,19 +395,41 @@ pub(crate) fn annotate(expr: &Expr, constants: &[(SigmaType, SigmaValue)]) {
 
 /// The static type of `expr`, when the typer determined it.
 pub(crate) fn node_type(expr: &Expr) -> Option<SigmaType> {
-    lookup(ergo_ser::ergo_tree::node_key(expr))
+    with_node_type(expr, SigmaType::clone)
+}
+
+/// Inspect a recorded type in place. The callback must not look up another
+/// type or evaluate another expression while the cache is borrowed.
+pub(crate) fn with_node_type<R>(expr: &Expr, f: impl FnOnce(&SigmaType) -> R) -> Option<R> {
+    lookup(ergo_ser::ergo_tree::node_key(expr), f)
 }
 
 /// The static type of an operation node.
 pub(crate) fn op_type(node: &IrNode) -> Option<SigmaType> {
-    lookup(node as *const IrNode as usize)
+    lookup(node as *const IrNode as usize, SigmaType::clone)
 }
 
-fn lookup(key: usize) -> Option<SigmaType> {
+fn lookup<R>(key: usize, f: impl FnOnce(&SigmaType) -> R) -> Option<R> {
     TABLE.with(|t| {
-        t.borrow()
-            .as_ref()
-            .and_then(|table| table.types.get(&key).cloned())
+        let t = t.borrow();
+        let table = t.as_ref()?;
+        if !table.in_loop {
+            return table.types.get(&key).map(f);
+        }
+        RECENT.with(|recent| {
+            let mut recent = recent.borrow_mut();
+            // Mix two parts of the aligned address. A collision only
+            // replaces the entry after the full key has been checked.
+            let slot = &mut recent[((key >> 4) ^ (key >> 10)) % RECENT_COUNT];
+            if let Some((address, ty)) = slot {
+                if *address == key {
+                    return Some(f(ty));
+                }
+            }
+            let ty = table.types.get(&key)?;
+            *slot = Some((key, ty.clone()));
+            Some(f(ty))
+        })
     })
 }
 
@@ -432,17 +467,14 @@ pub(crate) fn func_parts(args: &[(u32, Option<SigmaType>)], body: &Expr) -> Func
 /// reference's own `Any` (an item of a non-pair tuple), and the reference's
 /// check throws for it whatever the value.
 pub(crate) fn check_node(expr: &Expr, value: &Value, v3_tree: bool) -> Result<(), EvalError> {
-    check_typed(node_type(expr), value, v3_tree)
+    check_typed(ergo_ser::ergo_tree::node_key(expr), value, v3_tree)
 }
 
 /// [`check_node`] for an operation node.
 pub(crate) fn check_op(node: &IrNode, value: &Value, v3_tree: bool) -> Result<(), EvalError> {
-    check_typed(op_type(node), value, v3_tree)
+    check_typed(node as *const IrNode as usize, value, v3_tree)
 }
 
-fn check_typed(tpe: Option<SigmaType>, value: &Value, v3_tree: bool) -> Result<(), EvalError> {
-    match tpe {
-        None => Ok(()),
-        Some(tpe) => check_value_type(&tpe, value, v3_tree),
-    }
+fn check_typed(key: usize, value: &Value, v3_tree: bool) -> Result<(), EvalError> {
+    lookup(key, |tpe| check_value_type(tpe, value, v3_tree)).unwrap_or(Ok(()))
 }

@@ -28,7 +28,17 @@ pub(in crate::evaluator) fn eval_bool_to_sigma_prop(
         });
     }
     match val {
-        Value::Bool(b) => Ok(Value::SigmaProp(SigmaBoolean::TrivialProp(b).into())),
+        Value::Bool(b) => {
+            // These two immutable propositions are independent of the tree
+            // and context. Keep reference counts local to each worker.
+            thread_local! {
+                static TRIVIAL: [std::sync::Arc<SigmaBoolean>; 2] =
+                    [false, true].map(|v| SigmaBoolean::TrivialProp(v).into());
+            }
+            Ok(Value::SigmaProp(
+                TRIVIAL.with(|p| p[usize::from(b)].clone()),
+            ))
+        }
         // trees.scala:39: VersionContext.current.isJitActivated is activation >= 2.
         Value::SigmaProp(_) if (cx.ctx.activated_script_version as i8) < 2 => Ok(val),
         _ => Err(EvalError::TypeError {

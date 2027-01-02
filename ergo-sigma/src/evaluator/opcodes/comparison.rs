@@ -155,16 +155,7 @@ pub(in crate::evaluator) fn eval_eq(
     right: &Expr,
     cx: &mut EvalCtx<'_>,
 ) -> Result<Value, EvalError> {
-    let l = cx.eval_expr(left).and_then(reject_sstring)?;
-    super::binding::check_expr_tuple_type(left, cx.constants, &l)?;
-    // Value.checkType(left, l) / (right, r) (trees.scala:1206-1228).
-    crate::evaluator::static_types::check_node(left, &l, cx.ctx.is_v3_ergo_tree())?;
-    let r = cx.eval_expr(right).and_then(reject_sstring)?;
-    super::binding::check_expr_tuple_type(right, cx.constants, &r)?;
-    crate::evaluator::static_types::check_node(right, &r, cx.ctx.is_v3_ergo_tree())?;
-    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
-    reject_mixed_numeric_equality(&l, &r)?;
-    Ok(Value::Bool(eq_with_cost(&l, &r, cx.ctx, cx.cost)?))
+    evaluate_equality(left, right, cx).map(Value::Bool)
 }
 
 // 0x94 NEQ (!=)
@@ -173,6 +164,10 @@ pub(in crate::evaluator) fn eval_neq(
     right: &Expr,
     cx: &mut EvalCtx<'_>,
 ) -> Result<Value, EvalError> {
+    evaluate_equality(left, right, cx).map(|equal| Value::Bool(!equal))
+}
+
+fn evaluate_equality(left: &Expr, right: &Expr, cx: &mut EvalCtx<'_>) -> Result<bool, EvalError> {
     let l = cx.eval_expr(left).and_then(reject_sstring)?;
     super::binding::check_expr_tuple_type(left, cx.constants, &l)?;
     // Value.checkType(left, l) / (right, r) (trees.scala:1206-1228).
@@ -180,7 +175,13 @@ pub(in crate::evaluator) fn eval_neq(
     let r = cx.eval_expr(right).and_then(reject_sstring)?;
     super::binding::check_expr_tuple_type(right, cx.constants, &r)?;
     crate::evaluator::static_types::check_node(right, &r, cx.ctx.is_v3_ergo_tree())?;
+    // Both operands already passed Value.checkType against their own
+    // recorded types. Equal carriers therefore need neither a numeric class
+    // check nor widening. Keep the full cast and mismatch rules otherwise.
+    if std::mem::discriminant(&l) == std::mem::discriminant(&r) {
+        return eq_with_cost(&l, &r, cx.ctx, cx.cost);
+    }
     let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     reject_mixed_numeric_equality(&l, &r)?;
-    Ok(Value::Bool(!eq_with_cost(&l, &r, cx.ctx, cx.cost)?))
+    eq_with_cost(&l, &r, cx.ctx, cx.cost)
 }

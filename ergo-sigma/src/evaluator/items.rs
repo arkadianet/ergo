@@ -509,6 +509,23 @@ impl Items {
         Self::build(Store::Two(values), Layout::List, summary)
     }
 
+    /// Reuse a fold argument only when its storage has no other readers.
+    /// Nested items still go through Node's non-recursive release path.
+    pub(crate) fn replace_pair(mut self, left: Value, right: Value) -> Self {
+        if let Some(node) = Rc::get_mut(&mut self.0) {
+            if node.layout == Layout::List && node.summary.depth == 1 {
+                if let Store::Two(pair) = &mut node.values {
+                    debug_assert!(node.types.is_none() && node.rows.get().is_none());
+                    *pair = [left, right];
+                    node.summary = Summary::over(pair);
+                    node.holder_type.take();
+                    return self;
+                }
+            }
+        }
+        Self::pair(left, right)
+    }
+
     pub(crate) fn summary(&self) -> Summary {
         self.0.summary
     }

@@ -402,12 +402,19 @@ pub(crate) fn sigma_to_value_versioned(
     sigma_to_value(tpe, val)
 }
 
+/// A stored expression fails the lazy value cast before the type match.
+fn unsupported_constant(tpe: &SigmaType, val: &SigmaValue) -> EvalError {
+    match val {
+        SigmaValue::Unevaluated(_) => EvalError::RuntimeException(
+            "stored child is not an EvaluatedValue (Scala lazy value cast)",
+        ),
+        _ => EvalError::UnsupportedConstant(tpe.clone()),
+    }
+}
+
 pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalError> {
     use ergo_ser::sigma_value::CollValue;
     match (tpe, val) {
-        (_, SigmaValue::Unevaluated(_)) => Err(EvalError::RuntimeException(
-            "stored child is not an EvaluatedValue (Scala lazy value cast)",
-        )),
         // Unit, Byte, Short no longer erase to Int — typed-carrier
         // invariant on the sigma-value → evaluator boundary.
         (SigmaType::SUnit, SigmaValue::Unit) => Ok(Value::Unit),
@@ -531,89 +538,36 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
                     Ok(Value::CollBool(bits.clone().into()))
                 }
                 (elem_type, CollValue::Values(vs)) => {
-                    let items: Result<Vec<Value>, EvalError> =
-                        vs.iter().map(|v| sigma_to_value(elem_type, v)).collect();
-                    let items = items?;
+                    // These leaves have a single stored representation. Read
+                    // directly into the typed array, reporting the first bad
+                    // item just as the scalar conversion would.
+                    macro_rules! native {
+                        ($pattern:pat => $value:expr) => {{
+                            let mut values = Vec::with_capacity(vs.len());
+                            for item in vs {
+                                let $pattern = item else {
+                                    return Err(unsupported_constant(elem_type, item));
+                                };
+                                values.push($value);
+                            }
+                            values.into()
+                        }};
+                    }
                     match elem_type {
                         SigmaType::SByte => {
-                            // Rare: Coll[Byte] arriving as generic Values — canonicalize to CollBytes.
-                            let v: Vec<u8> = items
-                                .iter()
-                                .filter_map(|v| {
-                                    if let Value::Byte(n) = v {
-                                        Some(*n as u8)
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect();
-                            Ok(Value::CollBytes(v.into()))
+                            Ok(Value::CollBytes(native!(SigmaValue::Byte(n) => *n as u8)))
                         }
                         SigmaType::SShort => {
-                            let v: Vec<i16> = items
-                                .iter()
-                                .filter_map(|v| {
-                                    if let Value::Short(n) = v {
-                                        Some(*n)
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect();
-                            Ok(Value::CollShort(v.into()))
+                            Ok(Value::CollShort(native!(SigmaValue::Short(n) => *n)))
                         }
-                        SigmaType::SInt => {
-                            let v: Vec<i32> = items
-                                .iter()
-                                .filter_map(|v| {
-                                    if let Value::Int(n) = v {
-                                        Some(*n)
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect();
-                            Ok(Value::CollInt(v.into()))
-                        }
-                        SigmaType::SLong => {
-                            let v: Vec<i64> = items
-                                .iter()
-                                .filter_map(|v| {
-                                    if let Value::Long(n) = v {
-                                        Some(*n)
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect();
-                            Ok(Value::CollLong(v.into()))
-                        }
+                        SigmaType::SInt => Ok(Value::CollInt(native!(SigmaValue::Int(n) => *n))),
+                        SigmaType::SLong => Ok(Value::CollLong(native!(SigmaValue::Long(n) => *n))),
                         SigmaType::SBoolean => {
-                            let v: Vec<bool> = items
-                                .iter()
-                                .filter_map(|v| {
-                                    if let Value::Bool(b) = v {
-                                        Some(*b)
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect();
-                            Ok(Value::CollBool(v.into()))
+                            Ok(Value::CollBool(native!(SigmaValue::Boolean(b) => *b)))
                         }
-                        SigmaType::SSigmaProp => {
-                            let v: Vec<Arc<SigmaBoolean>> = items
-                                .into_iter()
-                                .filter_map(|v| {
-                                    if let Value::SigmaProp(sb) = v {
-                                        Some(sb)
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect();
-                            Ok(Value::CollSigmaProp(v.into()))
-                        }
+                        SigmaType::SSigmaProp => Ok(Value::CollSigmaProp(
+                            native!(SigmaValue::SigmaProp(sb) => Arc::new((**sb).clone())),
+                        )),
                         // SColl(non-primitive) → boxed-element coll
                         // carrier (Coll[Tuple], Coll[Header], etc.).
                         // `elem_type` is the inner T from the wire
@@ -624,6 +578,10 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
                         // tuples the item type `Coll[Any]`, not the tuple
                         // type.
                         _ => {
+                            let mut items = Vec::with_capacity(vs.len());
+                            for v in vs {
+                                items.push(sigma_to_value(elem_type, v)?);
+                            }
                             let tuple_items =
                                 matches!(elem_type, SigmaType::STuple(ts) if ts.len() != 2);
                             if !tuple_items {
@@ -831,6 +789,6 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
             header.received_bytes = received.clone();
             Ok(Value::Header(Rc::new(header)))
         }
-        _ => Err(EvalError::UnsupportedConstant(tpe.clone())),
+        _ => Err(unsupported_constant(tpe, val)),
     }
 }
