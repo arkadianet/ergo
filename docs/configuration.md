@@ -92,11 +92,16 @@ use the standalone `api-key` command when a new credential is needed.
 
 ## Resolution model
 
-Values are resolved from three sources, highest precedence first:
+For each field the node uses the first available value in this order.
 
-1. **CLI flags** (e.g. `--network`, `--data-dir`)
-2. **TOML file** values
-3. **Built-in defaults**
+1. Explicit CLI flags such as `--network` and `--mining-enabled`
+2. Explicit TOML fields, including `false`
+3. Defaults from the selected [operator profile](#operator-profiles)
+4. Built-in defaults, shown in the tables below
+
+`--profile` takes precedence over `[node] profile`. The node expands only
+that one profile. Even a CLI-selected profile leaves explicit TOML fields
+in place. The resolved combination must pass the usual mode checks.
 
 The config file path is `--config <path>`; when that flag is absent the
 node looks for `ergo-node.toml` inside the data directory
@@ -125,6 +130,103 @@ editing the file; `netwrk = "testnet"` starts a mainnet node. In every other
 section an unknown key is a parse error that names the key and lists the valid
 ones, and the node does not start.
 
+## Operator profiles
+
+**Choose `archive` for a new node** unless you need faster startup or a
+specialized mode. Compressed block files reduce the disk space needed for
+history. Starting at genesis also leaves the option to enable indexed
+queries and rent claims later. Profiles are optional from 0.21.0 onward.
+With no profile the original field defaults still give a Mode 1 archive,
+and the original field combinations for Modes 1–6 still load.
+
+Set the profile in the existing `[node]` table before any nested tables.
+
+```toml
+[node]
+profile = "explorer"
+```
+
+Or select it for one invocation. Use a separate data directory when
+trying another backend or bootstrap method.
+
+```sh
+ergo-node --profile archive --data-dir ./archive-data
+ergo-node --profile explorer --data-dir ./explorer-data
+```
+
+### Tier 1 — common deployments
+
+All four start with `state_type = "utxo"`, `verify_transactions = true`
+and `blocks_to_keep = -1`. Mining and the extra-index are off unless
+enabled below or by an explicit setting.
+
+| Profile | Mode | Additional defaults and trade-offs |
+|---|---|---|
+| `archive` | 1 | Sync from genesis. Both bootstrap flags are off. AD proof storage follows `ad_proofs_suffix_length` independently. |
+| `explorer` | 1 | Start the extra-index with `[indexer] enabled = true`. `[api.readiness] require_indexer` follows the index setting. The default API stays on loopback with normal request limits. No wallet is required. |
+| `miner` | 1 | Enable external mining, the index and `[mining] claim_storage_rent = true`. Claims change candidate contents and pay the miner. Supply a reward key and configure API authentication. |
+| `fast-sync` | 2 | Set both `[node.utxo] utxo_bootstrap` and `[node.nipopow] nipopow_bootstrap` to `true`. Start on an empty directory. The snapshot skips historical blocks. Neither the extra-index nor rent claims can run. |
+
+For an explorer, wait for `GET /api/v1/node/readiness` before routing
+indexed traffic. Set `[api.readiness] require_indexer = false` to use
+ordinary readiness while the index catches up. Indexed queries can still
+return 503. No profile opens a public listener, adds a credential or
+relaxes authentication.
+
+For a miner, pin `[mining] miner_reward_address` or
+`miner_public_key_hex` on a new installation. The existing
+[reward-key fallback](#mining) still applies at boot. Setting
+`claim_storage_rent = false` skips the implicit index. Setting
+`[indexer] enabled = false` skips implicit claims. Setting
+`[mining] enabled = false` skips both defaults unless you also pass
+`--mining-enabled`. A snapshot or pruned miner defaults to neither
+indexing nor claims.
+
+For a fast miner, use the following with your reward and API settings.
+Equivalently, select `miner` and set both bootstrap flags to `true`.
+
+```toml
+[node]
+profile = "fast-sync"
+
+[mining]
+enabled = true
+# miner_reward_address = "your P2PK reward address"
+```
+
+Read the [snapshot trust and startup notes](operating.md#fast-clean-db-boot-mode-2--nipopow)
+first. Verify the installed root against an independent reference.
+To keep a `[chain] checkpoint`, override `[node.nipopow] nipopow_bootstrap = false`
+and sync all headers. Switching a snapshot directory to `archive` does
+not fetch the missing history.
+
+### Tier 2 — specialized deployments
+
+Use the existing fields for a pruned suffix (Mode 3), a pruned snapshot
+node (Mode 4) or a digest verifier (Mode 5). The `light` profile selects
+Mode 6 by default. It sets `state_type = "digest"`,
+`verify_transactions = false` and `blocks_to_keep = 0`. It downloads
+headers only and the node disables the mempool. Both digest modes lack
+UTXO queries, mining and the extra-index. See the
+[six mode combinations](operating.md#state-modes-and-how-to-choose) for
+the other settings and current limits.
+
+### Overrides and conflicts
+
+Profiles supply defaults, so valid overrides can change the effective
+mode. For example, `archive` with `blocks_to_keep = 1024` gives Mode 3
+at the default rollback depth. The node rejects incompatible combinations
+and names the selected profile and conflicting fields. A named profile also
+rejects explicit claims with mining disabled and required indexer readiness
+with the index disabled. Files without a profile retain their previous
+handling of those dormant settings.
+
+The `init --preset` wizard writes explicit fields. Its preset names and
+bootstrap consent checks are unchanged. Review those fields before adding
+a profile. The bundled `ergo-node.toml`, for example, pins the index on
+and mining off. Remove those settings to inherit profile defaults, or start
+with the commented template. Profile names are lowercase and use hyphens.
+
 ## Top-level keys
 
 | Key | Type | Default | Description |
@@ -136,6 +238,7 @@ ones, and the node does not start.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
+| `profile` | string | absent (archive defaults) | Optional [operator profile](#operator-profiles). One of `archive`, `explorer`, `miner`, `fast-sync` or `light`. CLI `--profile` selects the profile. |
 | `agent_name` | string | `"ergo-rust"` | Agent name announced in the P2P handshake and shown as `agent_name` by the API. While it is not set, empty or `"ergo-rust"`, the node adds its release: `ergo-rust/0.18.0`. Any other name is announced exactly as written, so set one, such as `"ergo-rust-node"`, to keep the release to yourself. |
 | `node_name` | string | `"ergo-rust-node"` | Node name advertised in the handshake. |
 | `blocks_to_keep` | i32 | `-1` | Pruning suffix length. `-1` = full archive (keep every block). `N > 0` = retain a pruned suffix of `N` blocks. `0` is reserved for the headers-only combo (see below). Values below `-1` are rejected. A positive `N` must be at least the rollback-window floor (`keep_versions + SAFETY_MARGIN`); a smaller value is rejected because a reorg could otherwise need evicted block sections. Blocks are removed one voting epoch (1,024 blocks on mainnet) at a time, so up to an epoch more is kept. When a full archive is switched to pruning, the blocks that are older than the new retention at that moment stay; start from an empty data directory to free their space. |
@@ -798,10 +901,9 @@ disk requirements and how to retain the previous database.
 
 ## `[mining]`
 
-The external-miner subsystem and its `/mining/*` routes. Disabled by
-default. Field-level defaults below apply when the `[mining]` section is
-present; if the section is entirely absent the subsystem stays disabled
-either way.
+The external-miner subsystem and its `/mining/*` routes are disabled by
+default. The `miner` profile or `--mining-enabled` can enable them even
+when the `[mining]` table is absent.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
@@ -917,7 +1019,7 @@ These flags have no `ergo-node.toml` equivalent:
 | `--config`, `-c <path>` | path | `<data_dir>/ergo-node.toml` | Config file location. |
 | `--ibd-flush-interval <N>` | u32 | `500` | Durability-flush cadence (in blocks) during initial sync; `0` = always durable. On a hard crash, up to `N` blocks replay from peers. |
 
-The flags `--network`, `--data-dir`, `--peers`, `--cache-bytes`,
+The flags `--profile`, `--network`, `--data-dir`, `--peers`, `--cache-bytes`,
 `--checkpoint-height`, `--checkpoint-block-id`, `--mempool-disabled`,
 `--mempool-sort`, `--mining-enabled`, and `--mining-public-key` override
 their TOML counterparts as described in the tables above.
@@ -936,10 +1038,14 @@ checks and are enforced at load:
   `utxo_bootstrap = true`.
 - **R5** — `nipopow_bootstrap = true` requires a configured genesis id
   (cannot use `genesis_id = ""`).
+- **R6** — a `[chain] checkpoint` requires `nipopow_bootstrap = false`.
+  With `fast-sync`, set this override in `[node.nipopow]` to validate
+  all headers before installing the snapshot.
 - The digest backend additionally rejects `[mining] enabled = true` and
   `[indexer] enabled = true`, and requires one of the Mode 5 or Mode 6 combinations above.
-- `[mining] claim_storage_rent = true` requires `[indexer] enabled = true`
-  (the eligible-box scan reads the extra-index).
+- Active storage-rent claims require `[indexer] enabled = true` because the
+  eligible-box scan reads the extra-index. See [profile conflicts](#overrides-and-conflicts)
+  for the handling of dormant settings.
 - `[voting.targets]` set with `[mining] enabled = false` is rejected — the
   votes are only ever cast by blocks this node mines.
 - `[mining] enabled = true` with no reward key boots only when a wallet left
@@ -967,11 +1073,9 @@ bind = "127.0.0.1:9099"
 # api_key_hash = "<64 lowercase hex characters>"
 ```
 
-For the full set of keys, comments, and a fast clean-database boot
-configuration (Mode 2 + NiPoPoW), see the bundled config at
-[`../ergo-node/ergo-node.toml`](../ergo-node/ergo-node.toml) and the
-operator template at
-[`../ergo-node/ergo-node.toml.example`](../ergo-node/ergo-node.toml.example).
+See the [indexed archive example](../ergo-node/ergo-node.toml), the
+[commented template](../ergo-node/ergo-node.toml.example) and the
+[fast clean-database boot recipe](operating.md#fast-clean-db-boot-mode-2--nipopow).
 Configuration is unstable until 1.0; keys and shapes may change between
 minor versions — see [`./compatibility.md`](./compatibility.md) for the
 versioning policy.

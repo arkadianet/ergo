@@ -10,13 +10,15 @@ network  = "mainnet"             # or "testnet"
 # data_dir = "./ergo-data"       # default; holds the node DB + logs
 
 [node]
+# This example pins indexing on and mining off below. Explicit fields
+# override profile defaults, even with --profile. Use the commented
+# template for a different setup (see docs/configuration.md).
 # Peers see "ergo-rust" with the release of this node, such as ergo-rust/0.18.0.
 # Any other name is announced as it is.
 agent_name = "ergo-rust"
 node_name  = "ergo-rust-node"
-# Full archival is the default and needs no knobs: state_type = "utxo",
-# verify_transactions = true, blocks_to_keep = -1 — keep every block, validate
-# every transaction, and sync from genesis.
+# Compressed block storage makes archive the recommended default.
+# With no mode settings, the node keeps the UTXO set and syncs from genesis.
 
 [peers]
 target_outbound = 96

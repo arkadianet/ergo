@@ -215,9 +215,12 @@ With the bundled default config the node:
   API-key check.
 - Uses the bundled mainnet seed list plus any `[peers].known`.
 
-The first run performs an Initial Block Download (IBD) from genesis; subsequent
-runs resume from the persisted tip. For a fast clean-DB boot, combine Mode 2 +
-NiPoPoW (see Configuration). CLI flags override TOML keys override defaults.
+The first run performs an Initial Block Download (IBD) from genesis.
+Subsequent runs resume from the persisted tip. Compressed storage makes
+an archive the recommended default. For the common Tier 1 profiles
+(`archive`, `explorer`, `miner`, `fast-sync`) and specialized Tier 2
+options (pruning, digest verification, `light`), see
+[choosing a mode](operating.md#state-modes-and-how-to-choose).
 
 The wallet binary ships separately for HD key derivation and operator mnemonic
 flows:
@@ -285,6 +288,7 @@ network  = "mainnet"            # or "testnet"
 [node]
 agent_name = "ergo-rust"
 node_name  = "your-node"
+# profile = "archive"           # --profile selects this too. Explicit fields below win.
 
 # Mode-selection knobs (defaults shown; omit to keep Mode 1 full archive):
 # state_type           = "utxo"  # "utxo" | "digest" (Mode 5 / 6)
@@ -335,14 +339,14 @@ rotation  = "daily"
 max_files = 14
 ```
 
-For a fast clean-DB boot, combine Mode 2 with the NiPoPoW bootstrap:
+For a fast clean-DB boot, use this separate minimal file. It combines
+Mode 2 with NiPoPoW bootstrap. The explicit `false` bootstrap settings and
+enabled index in the longer example above would override or conflict
+with this selection.
 
 ```toml
-[node.utxo]
-utxo_bootstrap = true
-
-[node.nipopow]
-nipopow_bootstrap = true
+[node]
+profile = "fast-sync"
 ```
 
 End-to-end this has been measured at 27 minutes on mainnet versus a

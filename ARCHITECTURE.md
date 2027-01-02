@@ -312,23 +312,61 @@ oracle-parity tests.
 
 ## Node operating modes
 
-A "mode" is a combination of config fields, not a single enum:
+**Start with an archive.** [Compressed block storage](docs/storage-format.md)
+reduces the disk cost of keeping transaction and extension history from
+genesis. A Mode 1 node can serve that history, replay it and build the
+extra-index later. AD proofs have a separate retention policy. An archive
+still needs space for growth, the UTXO set and any optional index.
+
+### Operator profiles and tiers (0.21.0+)
+
+Choose one `[node] profile` or pass `--profile` at startup. The CLI selects
+the profile in preference to TOML. Explicit fields win over its defaults.
+[`config`](ergo-node/src/config/profile.rs) expands the selection before
+the existing consistency checks. Only the resolved fields reach the
+runtime, disk and peer handshake. With no selection the existing defaults
+and all six Scala-compatible field combinations continue to work.
+
+Rust callers constructing [`Cli`](ergo-node/src/config/cli.rs) directly
+can set `network: Some("mainnet".into())` or supply `NetworkArgs` with
+optional `name` and `profile` fields. The two command-line options remain
+independent. `NodeConfig` keeps its existing shape.
+
+| Tier | Profile or settings | Result with defaults |
+|---|---|---|
+| 1 | `archive` (recommended default) | Mode 1, genesis sync, full UTXO state and history. |
+| 1 | `explorer` | Mode 1 plus `[indexer] enabled = true`. API readiness waits for the index. Loopback API, no wallet required. |
+| 1 | `miner` | Mode 1 plus external mining, extra-index and storage-rent claims. A snapshot miner can mine without the index or claims. |
+| 1 | `fast-sync` | Mode 2 with UTXO snapshot and NiPoPoW bootstrap. Keeps new blocks, lacks pre-snapshot history. |
+| 2 | Positive `blocks_to_keep` | Modes 3 and 4 for a bounded block suffix, with optional UTXO bootstrap. |
+| 2 | Digest with transaction verification | Mode 5 uses AD proofs to verify state transitions. |
+| 2 | `light` | Mode 6 verifies headers only. |
+
+Tier 1 covers common deployments. Tier 2 keeps specialized storage and
+verification choices available. The tiers describe use cases. See
+[operating-mode status](docs/compatibility.md#operating-mode-status) for
+coverage and [operator profiles](docs/configuration.md#operator-profiles)
+for overrides, reward keys and snapshot trust.
+
+### Scala-compatible mode matrix
+
+The resolved combination determines the mode. The last two columns show
+what a mode supports, independent of which subsystems an operator enables.
 
 | Mode | `state_type` | `verify_transactions` | `blocks_to_keep` | Mines? | Extra-index? |
 |---|---|---|---|:--:|:--:|
 | 1 — full archive | utxo | true | -1 | ✅ | ✅ |
 | 2 — UTXO snapshot bootstrap | utxo | true | -1 (+ `utxo_bootstrap`) | ✅ | ✗ |
 | 3 — pruned suffix window | utxo | true | N ≥ floor | ✅ | ✗ |
-| 4 — pruned + bootstrap | utxo | true | N (+ bootstrap) | ✅ | ✗ |
+| 4 — pruned + bootstrap | utxo | true | N ≥ floor (+ `utxo_bootstrap`) | ✅ | ✗ |
 | 5 — digest verifier | digest | true | -1 | ✗ | ✗ |
 | 6 — headers-only | digest | false | 0 | ✗ | ✗ |
 
-The cross-cutting rules, enforced at config-load **and** a runtime backstop:
-**mining requires `state_type = "utxo"`** (any of Modes 1–4 — candidate
-generation needs the UTXO box store; digest modes are rejected); **the
-extra-index requires Mode 1** (full archive, un-pruned, no bootstrap); **storage-
-rent self-claim requires the indexer**. `ergo-state` keeps `utxo` and `digest`
-data directories non-interconvertible via a persisted sentinel.
+Mining needs the UTXO box store (Modes 1–4). The extra-index needs Mode 1
+and storage-rent self-claim needs that index. The pruning floor is
+`keep_versions + SAFETY_MARGIN` (250 by default). Digest modes disable the
+mempool. `ergo-state` pins the backend in the data directory. Changing
+profiles neither converts a backend nor restores skipped or pruned blocks.
 
 ## Trait boundaries
 

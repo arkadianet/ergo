@@ -9,6 +9,8 @@ use super::*;
 use ergo_mempool::MempoolConfig;
 use ergo_state::CacheBudget;
 
+mod profiles;
+
 fn parse(toml_str: &str) -> TomlConfig {
     toml::from_str::<TomlConfig>(toml_str).expect("parse TOML")
 }

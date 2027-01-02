@@ -21,13 +21,9 @@ use super::Network;
 /// the `state_type` byte of the wire `Mode` peer-feature.
 ///
 /// - `Utxo` (wire byte 0): full UTXO set kept on disk; the canonical
-///   archive backend used by Modes 1, 2, 3.
+///   backend used by Modes 1–4.
 /// - `Digest` (wire byte 1): AD-root + header-window only; the
 ///   backend Modes 5 (Digest Verifier) and 6 (Headers-only) use.
-///
-/// Only `Utxo` is honored by the runtime today — Mode 6 part 1 lands
-/// the schema, gate, and wire advertisement; the `Digest` backend
-/// itself is the part-2 follow-up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateType {
     Utxo,
@@ -123,7 +119,8 @@ pub struct NodeConfig {
     /// operator set, or `ergo-rust` with the release of this binary.
     pub agent_name: String,
     pub node_name: String,
-    /// Pruning suffix length advertised in the `Mode` peer-feature.
+    /// Configured pruning suffix. The handshake advertises this value
+    /// unless UTXO bootstrap is enabled.
     /// `-1` = full archive (default); `N > 0` = Mode 3 pruned suffix,
     /// where load rejects any `N` below the configurable floor
     /// (`keep_versions + SAFETY_MARGIN`); `0` is reserved for the
@@ -150,12 +147,9 @@ pub struct NodeConfig {
     /// `true`. R1 (per Scala `ErgoSettingsReader.consistentSettings`)
     /// requires `state_type = Digest` when this is `false`.
     pub verify_transactions: bool,
-    /// Operator intent: when `true`, bootstrap the UTXO set from a
-    /// snapshot instead of replaying the chain from genesis
-    /// (Mode 2). Distinct from the runtime "snapshot applied" flag
-    /// — this is what was asked for; the wire `-2` sentinel
-    /// (`UTXOSetBootstrapped`) is set only after the actual
-    /// snapshot apply completes. Default `false`.
+    /// Request UTXO snapshot bootstrap (Mode 2). Default `false`.
+    /// The handshake advertises `-2` for this setting even before
+    /// installation. The state store records actual installation separately.
     pub utxo_bootstrap: bool,
     /// Operator intent: when `true`, download a PoPoW proof at
     /// startup and bootstrap headers from it. Distinct from the
