@@ -127,7 +127,14 @@ fn read_box_script_in(
     let start = r.position();
     let rest = r.data_slice(start, start + r.remaining());
     if rest.starts_with(&P2PK_HEAD) {
-        // Never kept (see `is_p2pk`), so not looked up either.
+        // Only the canonical compressed-key encoding has this shortcut.
+        // Identities (including noncanonical ones), invalid leads and
+        // truncated scripts retain the full reader's behavior.
+        if let Some(bytes) = rest.first_chunk::<36>() {
+            if matches!(bytes[3], 2 | 3) {
+                return read_p2pk(r, bytes, settings, mode);
+            }
+        }
         return parse_box_script(r).map(|(script, _)| script);
     }
     let mut shared = kept.lookup(&settings, rest);
@@ -445,6 +452,71 @@ const P2PK_HEAD: [u8; 3] = [0x00, 0x08, 0xcd];
 /// each is cheap to parse.
 fn is_p2pk(bytes: &[u8]) -> bool {
     bytes.len() == 36 && bytes.starts_with(&P2PK_HEAD)
+}
+
+/// The fixed P2PK template is a v0 tree with one inline SigmaProp, no
+/// methods or bindings, and no normalization for a compressed point. Read
+/// the point through the ordinary codec so deferred validation sees it.
+/// Never retain the address in the script cache.
+fn read_p2pk(
+    r: &mut VlqReader,
+    bytes: &[u8; 36],
+    settings: Settings,
+    mode: ScriptSharing,
+) -> Result<BoxScript, ReadError> {
+    use crate::ergo_tree::HasDeserialize;
+    use crate::opcode::Expr;
+    use crate::sigma_type::SigmaType;
+    use crate::sigma_value::{SigmaBoolean, SigmaValue};
+
+    let mark = (mode == ScriptSharing::Verify).then(|| r.mark());
+    let start = r.position();
+    r.set_position(start + P2PK_HEAD.len());
+    let pk = ergo_primitives::group_element::read_group_element(r)?;
+    let script = BoxScript {
+        bytes: Arc::from(bytes.as_slice()),
+        tree: Arc::new(ErgoTree {
+            version: 0,
+            has_size: false,
+            constant_segregation: false,
+            reserved_header_bits: 0,
+            has_deserialize: HasDeserialize::read(false),
+            read_types: Default::default(),
+            constants: Vec::new(),
+            body: Expr::Const {
+                tpe: SigmaType::SSigmaProp,
+                val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(pk).into()),
+            },
+        }),
+        canonical_bytes: Ok(None),
+    };
+    let Some(mark) = mark else { return Ok(script) };
+
+    // Verify mode returns the ordinary parse, including all reader effects.
+    r.rewind(mark);
+    let before = Before::of(r, true);
+    let expected = Shared {
+        settings,
+        bytes: script.bytes,
+        tree: script.tree,
+        canonical_bytes: script.canonical_bytes,
+        group_elements: Box::new([*pk.as_bytes()]),
+        bound: Box::new([]),
+        bound_types: None,
+        binding_writes: 0,
+        used: AtomicBool::new(false),
+    };
+    match parse_box_script(r) {
+        Ok((parsed, _)) => {
+            compare(&expected, &parsed, &before, r, start);
+            Ok(parsed)
+        }
+        Err(error) => {
+            COMPARED.fetch_add(1, Ordering::Relaxed);
+            differs(&expected, "the P2PK parse failed");
+            Err(error)
+        }
+    }
 }
 
 /// Record what a verifying parse found where a shared script exists.
@@ -1153,6 +1225,48 @@ mod tests {
         assert!(Arc::ptr_eq(&first.tree, &second.tree));
         assert!(!again.tracks_val_bindings());
         assert!(read_box_script_in(ScriptSharing::On, &kept, &mut at_script(&candidate)).is_err());
+    }
+
+    #[test]
+    fn p2pk_template_matches_the_parser_and_keeps_current_key_only() {
+        let kept = Kept::new();
+        for lead in [2, 3, 0] {
+            let mut script = P2PK_HEAD.to_vec();
+            script.extend_from_slice(&KEY);
+            script[3] = lead;
+            let result = compare_reads(&kept, &script);
+            assert_eq!(result.canonical_bytes.unwrap().is_some(), lead == 0);
+            let candidate = candidate_bytes(1, &script);
+            let mut reader = at_script(&candidate);
+            reader.bind_val(42);
+            let compared = script_sharing_report().compared;
+            read(ScriptSharing::Verify, &kept, &mut reader);
+            let report = script_sharing_report();
+            if lead != 0 {
+                assert!(report.compared > compared);
+            }
+            assert_eq!(report.differences, 0, "{:?}", report.first_difference);
+            assert_eq!(reader.group_elements().len(), 1);
+            assert!(kept.lookup(&settings(), &script).is_none());
+        }
+    }
+
+    #[test]
+    fn malformed_p2pk_scripts_leave_the_same_error_and_position() {
+        let kept = Kept::new();
+        let mut script = P2PK_HEAD.to_vec();
+        script.extend_from_slice(&KEY);
+        let mut truncated = vec![1];
+        truncated.extend_from_slice(&script[..35]);
+        script[3] = 5;
+        for input in [truncated, candidate_bytes(1, &script)] {
+            let parse = |mode| {
+                let mut r = at_script(&input);
+                let error = read_box_script_in(mode, &kept, &mut r).err().unwrap();
+                (error.to_string(), r.position(), r.group_elements().to_vec())
+            };
+            assert_eq!(parse(ScriptSharing::On), parse(ScriptSharing::Off));
+        }
     }
 
     #[test]
