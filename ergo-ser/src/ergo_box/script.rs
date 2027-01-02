@@ -26,6 +26,9 @@
 //! back on the reader each time it is shared.
 
 mod template;
+mod types;
+
+pub(crate) use types::with_shared_types;
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
@@ -326,6 +329,8 @@ struct Shared {
     binding_writes: usize,
     /// Set by a use; cleared when the script is passed over for removal.
     used: AtomicBool,
+    /// The types of this exact, immutable tree, populated on first evaluation.
+    types: OnceLock<types::Types>,
 }
 
 impl Shared {
@@ -505,6 +510,7 @@ fn read_p2pk(
         bound_types: None,
         binding_writes: 0,
         used: AtomicBool::new(false),
+        types: OnceLock::new(),
     };
     match parse_box_script(r) {
         Ok((parsed, _)) => {
@@ -629,10 +635,12 @@ struct Kept {
     hasher: RandomState,
     parts: [RwLock<Part>; PARTS],
     templates: template::Templates,
+    types: types::TypeIndex,
 }
 
+static KEPT: OnceLock<Kept> = OnceLock::new();
+
 fn kept() -> &'static Kept {
-    static KEPT: OnceLock<Kept> = OnceLock::new();
     KEPT.get_or_init(Kept::new)
 }
 
@@ -642,6 +650,7 @@ impl Kept {
             hasher: RandomState::new(),
             parts: std::array::from_fn(|_| RwLock::new(Part::default())),
             templates: template::Templates::new(),
+            types: types::TypeIndex::new(),
         }
     }
 
@@ -687,6 +696,7 @@ impl Kept {
             bound_types: parsed.bound_types,
             binding_writes: parsed.binding_writes,
             used: AtomicBool::new(false),
+            types: OnceLock::new(),
         });
         self.keep_shared(&script);
         script
@@ -728,6 +738,7 @@ impl Kept {
         part.scripts += 1;
         part.bytes += script.bytes.len();
         same_prefix.push(Arc::clone(script));
+        self.types.register(script);
         // Make room: scripts not used since the last pass go first, and every
         // script passed over loses its mark, so a second pass always finishes.
         let newest = same_prefix.last().map(Arc::as_ptr);
@@ -884,6 +895,121 @@ mod tests {
         );
         assert_eq!(sharing.get_u32_exact().unwrap(), 0);
         reused
+    }
+
+    #[test]
+    fn shared_types_require_the_live_tree_and_its_exact_pool() {
+        use crate::ergo_tree::{node_key, record_evaluation_node_types};
+        use crate::sigma_type::SigmaType;
+
+        let kept = Kept::new();
+        let script = compare_reads(&kept, &reward(720, &KEY));
+        let tree = &script.tree;
+        let owner = kept.types.owner(&tree.body, &tree.constants).unwrap();
+        let copy = tree.as_ref().clone();
+        assert!(kept.types.owner(&copy.body, &tree.constants).is_none());
+        assert!(kept.types.owner(&tree.body, &copy.constants).is_none());
+        assert!(kept.types.owner(&tree.body, &tree.constants[..1]).is_none());
+
+        let infer = |out: &mut types::Types| {
+            record_evaluation_node_types(
+                &tree.body,
+                &tree.constants,
+                &Default::default(),
+                &Default::default(),
+                out,
+            );
+        };
+        let mut expected = HashMap::new();
+        infer(&mut expected);
+        let mut first = HashMap::new();
+        owner.record_types(&mut first, infer);
+        assert_eq!(first, expected);
+        first.insert(node_key(&tree.body), SigmaType::SInt);
+        let mut second = HashMap::new();
+        owner.record_types(&mut second, |_| {
+            panic!("the immutable table was already populated")
+        });
+        assert_eq!(second, expected);
+
+        // Evict the entry while the box still borrows the tree. The type
+        // index must neither keep it alive nor serve a dangling map.
+        drop(owner);
+        for part in &kept.parts {
+            *part.write().unwrap() = Part::default();
+        }
+        assert!(kept.types.owner(&tree.body, &tree.constants).is_none());
+    }
+
+    #[test]
+    fn an_oversized_type_table_is_not_retained() {
+        use crate::sigma_type::SigmaType;
+        let kept = Kept::new();
+        let script = compare_reads(&kept, &reward(720, &KEY));
+        let tree = &script.tree;
+        let owner = kept.types.owner(&tree.body, &tree.constants).unwrap();
+        let mut out = HashMap::new();
+        owner.record_types(&mut out, |out| {
+            out.extend((0..1_000).map(|id| (id, SigmaType::SInt)));
+        });
+        assert_eq!(out.len(), 1_000);
+        assert!(owner.types.get().is_none());
+    }
+
+    #[test]
+    fn dynamic_and_overridden_types_are_evaluated_for_each_call() {
+        use crate::ergo_tree::{node_key, record_evaluation_node_types};
+        use crate::sigma_type::SigmaType;
+
+        let bytes = candidate_bytes(1, &reward(720, &KEY));
+        let script = read(ScriptSharing::On, kept(), &mut at_script(&bytes));
+        let tree = &script.tree;
+        let infer = |fresh, overrides| {
+            let mut out = HashMap::new();
+            record_evaluation_node_types(&tree.body, &tree.constants, &fresh, &overrides, &mut out);
+            out
+        };
+        let original = infer(Default::default(), HashMap::new());
+        let key = node_key(&tree.body);
+        assert_eq!(original[&key], SigmaType::SSigmaProp);
+        let overridden = infer(
+            Default::default(),
+            HashMap::from([(key, SigmaType::SBoolean)]),
+        );
+        assert_eq!(overridden[&key], SigmaType::SBoolean);
+        // A runtime root types its placeholders against an empty store.
+        let fresh = [std::ptr::from_ref(&tree.body) as usize].into();
+        assert_ne!(infer(fresh, HashMap::new()), original);
+        assert_eq!(infer(Default::default(), HashMap::new()), original);
+    }
+
+    #[test]
+    fn concurrent_evaluations_cannot_mutate_the_shared_type_table() {
+        use crate::ergo_tree::{node_key, record_evaluation_node_types};
+        use crate::sigma_type::SigmaType;
+        let bytes = candidate_bytes(1, &reward(721, &KEY));
+        let script = read(ScriptSharing::On, kept(), &mut at_script(&bytes));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let tree = &script.tree;
+                    for _ in 0..64 {
+                        let mut types = HashMap::new();
+                        record_evaluation_node_types(
+                            &tree.body,
+                            &tree.constants,
+                            &Default::default(),
+                            &Default::default(),
+                            &mut types,
+                        );
+                        assert_eq!(
+                            types.remove(&node_key(&tree.body)),
+                            Some(SigmaType::SSigmaProp)
+                        );
+                    }
+                });
+            }
+        });
     }
 
     #[test]

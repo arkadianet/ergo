@@ -74,7 +74,9 @@ pub fn record_node_types(
 /// given, and the nodes above them are typed from them.
 ///
 /// The evaluator uses these types for the reference's runtime
-/// `Value.checkType` calls and the runtime types of its results.
+/// `Value.checkType` calls and the runtime types of its results. A shared box
+/// script can supply an initial table for its exact immutable tree. Runtime
+/// substitutions and reader overrides always take the full inference path.
 pub fn record_evaluation_node_types(
     body: &crate::opcode::Expr,
     constants: &[(crate::sigma_type::SigmaType, crate::sigma_value::SigmaValue)],
@@ -82,7 +84,12 @@ pub fn record_evaluation_node_types(
     read_types: &std::collections::HashMap<usize, crate::sigma_type::SigmaType>,
     out: &mut std::collections::HashMap<usize, crate::sigma_type::SigmaType>,
 ) {
-    record_types(body, constants, fresh_roots, read_types, out, true);
+    let infer = |out: &mut _| record_types(body, constants, fresh_roots, read_types, out, true);
+    if fresh_roots.is_empty() && read_types.is_empty() && out.is_empty() {
+        crate::ergo_box::with_shared_types(body, constants, out, infer);
+    } else {
+        infer(out);
+    }
 }
 
 fn record_types(

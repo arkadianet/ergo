@@ -158,6 +158,7 @@ impl Pool {
             bound_types: base.bound_types.clone(),
             binding_writes: base.binding_writes,
             used: false.into(),
+            types: Default::default(),
         }))
     }
 
