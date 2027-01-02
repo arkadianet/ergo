@@ -109,6 +109,8 @@ impl RuntimeControl {
                 "max_connections": config.peer_limits.max_connections,
                 "allow_local": config.allow_local,
                 "block_compression": config.block_compression,
+                "section_declines": config.section_declines,
+                "history_ranges": config.history_ranges,
             },
             "sync": {
                 "download_window": config.download_window,

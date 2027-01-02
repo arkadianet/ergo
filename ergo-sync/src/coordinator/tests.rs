@@ -4669,3 +4669,243 @@ fn repair_requests_track_their_exact_type_and_reopen_only_received_ids() {
         SyncCoordinator::new_with_window_and_mode(100, ergo_p2p::sync::DOWNLOAD_WINDOW, true);
     assert!(headers.request_repair(peer(1), &keys, now).is_empty());
 }
+
+mod section_peers {
+    use super::*;
+    use ergo_p2p::extensions::{HistoryRange, HistoryRanges};
+    use HistoryRange::{Empty, Inclusive, Unknown};
+
+    fn hint(transactions: HistoryRange, proofs: HistoryRange) -> HistoryRanges {
+        HistoryRanges {
+            anchor_height: 200,
+            anchor_id: mk(200),
+            ranges: [Unknown, transactions, proofs, transactions, Unknown],
+        }
+    }
+
+    fn requests(actions: Vec<Action>, kind: u8) -> Vec<(PeerId, Vec<[u8; 32]>)> {
+        actions
+            .into_iter()
+            .filter_map(|action| {
+                let Action::SendToPeer {
+                    peer,
+                    code,
+                    payload,
+                } = action
+                else {
+                    panic!("a decline or hint cannot justify a penalty");
+                };
+                assert_eq!(code, message::CODE_REQUEST_MODIFIER);
+                let inv = message::deserialize_inv(&payload).unwrap();
+                (inv.type_id == kind).then_some((peer, inv.ids))
+            })
+            .collect()
+    }
+
+    fn proof(coord: &SyncCoordinator, index: u32) -> [u8; 32] {
+        coord
+            .assembly
+            .expected_section_ids(&mk32(index))
+            .unwrap()
+            .into_iter()
+            .find(|(kind, _)| *kind == 104)
+            .unwrap()
+            .1
+    }
+
+    #[test]
+    fn a_moving_proof_floor_changes_only_future_assignments() {
+        let (mut coord, chain) = setup_n_pending_blocks(3);
+        coord.set_requires_proofs(true);
+        let (archive, digest) = (peer(1), peer(2));
+        let all = Inclusive { low: 1, high: 200 };
+        let now = Instant::now();
+        let ids: Vec<_> = (1..=3).map(|i| proof(&coord, i)).collect();
+        coord.set_history_ranges(
+            archive,
+            Some(hint(
+                all,
+                Inclusive {
+                    low: 102,
+                    high: 200,
+                },
+            )),
+        );
+        coord.set_history_ranges(digest, Some(hint(Empty, all)));
+        let first = coord.request_missing_sections_bucketed(&chain, now, &[archive, digest]);
+        assert_eq!(count_by_type(&first), (3, 3));
+        assert_eq!(
+            requests(first, 104),
+            [(archive, ids[1..].to_vec()), (digest, ids[..1].to_vec())]
+        );
+        let tag = coord.tag_section_request(archive, 104, &ids[1..]).unwrap();
+        coord.set_history_ranges(
+            archive,
+            Some(hint(
+                all,
+                Inclusive {
+                    low: 103,
+                    high: 200,
+                },
+            )),
+        );
+        assert_eq!(coord.section_coverage(&archive, 104, &ids[1]), Some(false));
+        assert_eq!(coord.delivery.inflight_count(&archive), 8);
+        let moved = coord
+            .on_section_decline(archive, tag, &[2], now, &[archive, digest])
+            .unwrap();
+        assert_eq!(requests(moved, 104), [(digest, vec![ids[1]])]);
+        assert_eq!(coord.delivery.inflight_count(&archive), 7);
+        assert_eq!(coord.delivery.inflight_count(&digest), 2);
+        assert!(coord
+            .request_missing_sections_bucketed(&chain, now, &[archive, digest])
+            .is_empty());
+        coord.on_peer_disconnected(&archive, now, &[digest]);
+        assert_eq!(coord.section_coverage(&archive, 104, &ids[1]), None);
+    }
+
+    #[test]
+    fn initial_requests_leave_known_gaps_for_refill_and_ignore_stale_tip_bounds() {
+        let (mut coord, chain) = setup_n_pending_blocks(0);
+        coord.set_requires_proofs(true);
+        let (a, b) = (peer(1), peer(2));
+        let now = Instant::now();
+        let all = Inclusive { low: 1, high: 200 };
+        coord.set_history_ranges(a, Some(hint(all, Empty)));
+        let expected = ExpectedSections::from_header(&mk(1), &mk(2), &mk(3), &mk(4));
+        let first = coord.on_header_validated(a, mk(1), 101, 0, expected.clone(), true, now);
+        assert_eq!(count_by_type(&first), (1, 1));
+        assert!(requests(first, 104).is_empty());
+        let refill = coord.request_missing_sections_bucketed(&chain, now, &[a, b]);
+        assert_eq!(requests(refill, 104), [(b, vec![expected.ad_proofs_id])]);
+        let mut old = hint(Empty, Empty);
+        old.anchor_height = 100;
+        coord.set_history_ranges(a, Some(old));
+        assert_eq!(
+            coord.section_coverage(&a, 104, &expected.ad_proofs_id),
+            None
+        );
+    }
+
+    #[test]
+    fn full_covered_supplier_does_not_spill_work_to_a_known_gap() {
+        let (mut coord, chain) = setup_n_pending_blocks(32);
+        let (a, b) = (peer(1), peer(2));
+        coord.set_history_ranges(a, Some(hint(Empty, Empty)));
+        let now = Instant::now();
+        let room = coord.delivery.section_room(&b, 102);
+        let first = coord.request_missing_sections_bucketed(&chain, now, &[a, b]);
+        assert_eq!(count_by_type(&first), (room, room));
+        assert_eq!(coord.delivery.inflight_count(&a), 0);
+        assert!(coord
+            .request_missing_sections_bucketed(&chain, now, &[a, b])
+            .is_empty());
+        // With only negative hints, fall back to ordinary attempts.
+        assert!(!coord
+            .request_missing_sections_bucketed(&chain, now, &[a])
+            .is_empty());
+    }
+
+    #[test]
+    fn an_all_history_claim_does_not_monopolize_a_mixed_batch() {
+        let (mut coord, chain) = setup_n_pending_blocks(12);
+        let (claimant, legacy) = (peer(1), peer(2));
+        coord.set_history_ranges(
+            claimant,
+            Some(hint(Inclusive { low: 1, high: 200 }, Unknown)),
+        );
+        let now = Instant::now();
+        let first = coord.request_missing_sections_bucketed(&chain, now, &[legacy, claimant]);
+        assert_eq!(count_by_type(&first), (12, 12));
+        assert!(coord.delivery.inflight_count(&legacy) > 0);
+        assert!(coord.delivery.inflight_count(&claimant) > coord.delivery.inflight_count(&legacy));
+        let tx = requests(first, 102)
+            .into_iter()
+            .find(|(p, _)| *p == claimant)
+            .unwrap()
+            .1;
+        let tag = coord.tag_section_request(claimant, 102, &tx).unwrap();
+        let mut reasons = vec![0; tx.len().div_ceil(4)];
+        reasons[0] = 0x39;
+        let moved = coord
+            .on_section_decline(claimant, tag, &reasons, now, &[legacy, claimant])
+            .unwrap();
+        assert_eq!(requests(moved, 102), [(legacy, tx[..3].to_vec())]);
+    }
+
+    #[test]
+    fn a_sole_supplier_cannot_force_fast_retries_or_block_other_heights() {
+        let (mut coord, chain) = setup_n_pending_blocks(20);
+        let a = peer(1);
+        let now = Instant::now();
+        let first = coord.request_missing_sections_bucketed(&chain, now, &[a]);
+        let tx = requests(first, 102).pop().unwrap().1;
+        let tag = coord.tag_section_request(a, 102, &tx).unwrap();
+        assert_eq!(tx.len(), 16);
+        assert!(coord
+            .on_section_decline(a, tag, &[0xff; 4], now, &[a])
+            .unwrap()
+            .is_empty());
+        let next = requests(
+            coord.request_missing_sections_bucketed(&chain, now, &[a]),
+            102,
+        );
+        assert_eq!(next[0].1.len(), 4);
+        assert!(next[0].1.iter().all(|id| !tx.contains(id)));
+        let later = now + ergo_p2p::delivery::DELIVERY_TIMEOUT;
+        let retry = requests(
+            coord.request_missing_sections_bucketed(&chain, later, &[a]),
+            102,
+        );
+        assert_eq!(retry[0].1, tx[..12]);
+    }
+
+    #[test]
+    fn a_declining_primary_is_not_routed_back_to_an_already_declining_hedge() {
+        let (mut coord, _) = setup_n_pending_blocks(1);
+        coord.set_requires_proofs(true);
+        let (a, b) = (peer(1), peer(2));
+        let now = Instant::now();
+        let id = proof(&coord, 1);
+        coord.delivery.request(a, 104, &[id], now);
+        coord.delivery.register_hedge_peers(104, &[id], &[b], now);
+        let primary = coord.tag_section_request(a, 104, &[id]).unwrap();
+        let hedge = coord.tag_section_request(b, 104, &[id]).unwrap();
+        for (p, tag) in [(b, hedge), (a, primary)] {
+            assert!(coord
+                .on_section_decline(p, tag, &[1], now, &[a, b])
+                .unwrap()
+                .is_empty());
+        }
+        assert_eq!(coord.delivery.total_inflight(), 0);
+    }
+
+    #[test]
+    fn hol_hedge_can_use_a_matching_suffix_holder_for_just_the_proof() {
+        let (mut coord, _) = setup_n_pending_blocks(1);
+        coord.set_requires_proofs(true);
+        let (owner, archive, suffix) = (peer(1), peer(2), peer(3));
+        let now = Instant::now();
+        let id = proof(&coord, 1);
+        coord.delivery.request(owner, 104, &[id], now);
+        coord.set_history_ranges(archive, Some(hint(Unknown, Empty)));
+        coord.set_history_ranges(
+            suffix,
+            Some(hint(
+                Empty,
+                Inclusive {
+                    low: 101,
+                    high: 200,
+                },
+            )),
+        );
+        let moved = coord.check_hol_hedges_with_suffixes(
+            100,
+            Duration::from_secs(1),
+            now + Duration::from_secs(2),
+            &[archive],
+            &[suffix],
+        );
+        assert_eq!(requests(moved, 104), [(suffix, vec![id])]);
+    }
+}

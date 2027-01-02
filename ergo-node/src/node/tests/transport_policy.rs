@@ -8,6 +8,7 @@ fn register_connected_peer(
     state.registry.peers.insert(
         peer,
         super::state::PeerRuntime {
+            extensions: Default::default(),
             sync_version: SyncVersion::V2,
             outbound_tx: tx,
         },
@@ -505,6 +506,7 @@ async fn handshake_complete_for_registered_address_keeps_existing_runtime() {
     state.registry.peers.insert(
         peer,
         PeerRuntime {
+            extensions: Default::default(),
             sync_version: SyncVersion::V1,
             outbound_tx: tx,
         },

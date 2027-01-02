@@ -34,7 +34,8 @@
 //! small — the honest-peer cost of a false eviction is much higher than
 //! the cost of a slightly cheaper trickle.
 
-use crate::node::section_serving::{servable_section, serving_sentinel};
+use crate::node::section_serving::{servable_section_result, serving_sentinel};
+use ergo_p2p::extensions::{DeclineReason, ExtensionMessage};
 use std::collections::HashSet;
 use std::time::Instant;
 
@@ -225,44 +226,9 @@ pub(in crate::node) fn handle_message(
                 }]
             }
         },
+        message::CODE_P2P_EXTENSION => handle_extension(state, peer, payload, now),
         message::CODE_REQUEST_MODIFIER => match message::deserialize_inv(payload) {
-            Ok(inv) => {
-                let type_id = inv.type_id;
-                let request_work = inv.ids.len() as u32;
-                if !state
-                    .serve_throttle
-                    .try_record_serve_work(now, request_work)
-                {
-                    debug!(
-                        peer = %peer,
-                        requested = request_work,
-                        "aggregate serve work budget spent; not answering RequestModifier"
-                    );
-                    return Vec::new();
-                }
-                let parts = collect_requested_modifiers(state, peer, inv, now);
-                // Only a request we answered counts as progress.
-                if !parts.is_empty() {
-                    note_progress(state, &peer, now);
-                }
-                let mut replies = Vec::with_capacity(parts.len());
-                for modifiers in parts {
-                    match message::serialize_modifiers(&ModifiersData { type_id, modifiers }) {
-                        Ok(payload) => {
-                            state.serve_throttle.record(peer, now, payload.len() as u64);
-                            replies.push(Action::SendToPeer {
-                                peer,
-                                code: message::CODE_MODIFIER,
-                                payload,
-                            });
-                        }
-                        Err(e) => {
-                            warn!(type_id = type_id, error = %e, "failed to serialize Modifier");
-                        }
-                    }
-                }
-                replies
-            }
+            Ok(inv) => serve_request(state, peer, inv, None, now),
             Err(e) => {
                 warn!(peer = %peer, error = %e, "bad RequestModifier");
                 vec![Action::Penalize {
@@ -558,6 +524,122 @@ pub(in crate::node) fn handle_message(
     }
 }
 
+/// Transport has already checked the pair, frame checksum and size. The
+/// ordinary inbound throttle runs before decoding even a stale control.
+fn handle_extension(
+    state: &mut NodeState,
+    peer: PeerId,
+    payload: &[u8],
+    now: Instant,
+) -> Vec<Action> {
+    let invalid = || {
+        vec![Action::Penalize {
+            peer,
+            penalty: Penalty::Misbehavior,
+        }]
+    };
+    let Some(runtime) = state.registry.peers.get_mut(&peer) else {
+        return Vec::new();
+    };
+    let ext = &mut runtime.extensions;
+    let Ok(message) = ExtensionMessage::decode(payload) else {
+        return invalid();
+    };
+    match message {
+        ExtensionMessage::GetSections {
+            tag,
+            modifier_type,
+            ids,
+        } if ext.agreed.section_declines => {
+            if tag <= ext.last_request {
+                return Vec::new();
+            }
+            ext.last_request = tag;
+            serve_request(
+                state,
+                peer,
+                InvData {
+                    type_id: modifier_type,
+                    ids,
+                },
+                Some(tag),
+                now,
+            )
+        }
+        ExtensionMessage::Decline { tag, reasons } if ext.agreed.section_declines => {
+            if !state.coordinator.has_section_tag(peer, tag) {
+                return Vec::new();
+            }
+            let candidates = state.peer_manager.eligible_download_peers(now);
+            state
+                .coordinator
+                .on_section_decline(peer, tag, &reasons, now, &candidates)
+                .unwrap_or_else(|_| invalid())
+        }
+        ExtensionMessage::History(ranges) if ext.agreed.history_ranges => {
+            crate::node::extensions::receive_history(state, peer, ranges, now);
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Both request formats spend the same lookup, serving and queue budgets.
+/// Untouched positions (including an unexamined suffix) start out Busy.
+fn serve_request(
+    state: &mut NodeState,
+    peer: PeerId,
+    inv: InvData,
+    tag: Option<u32>,
+    now: Instant,
+) -> Vec<Action> {
+    let type_id = inv.type_id;
+    let count = inv.ids.len();
+    let mut reasons = tag
+        .map(|_| vec![Some(DeclineReason::Busy); count])
+        .unwrap_or_default();
+    let mut replies = Vec::new();
+    if state
+        .serve_throttle
+        .try_record_serve_work(now, count as u32)
+    {
+        let parts = collect_requested_modifiers(state, peer, inv, now, &mut reasons);
+        for modifiers in parts {
+            match message::serialize_modifiers(&ModifiersData { type_id, modifiers }) {
+                Ok(payload) => {
+                    state.serve_throttle.record(peer, now, payload.len() as u64);
+                    replies.push(Action::SendToPeer {
+                        peer,
+                        code: message::CODE_MODIFIER,
+                        payload,
+                    });
+                }
+                Err(e) => warn!(type_id, error = %e, "failed to serialize Modifier"),
+            }
+        }
+    }
+    if !replies.is_empty() {
+        note_progress(state, &peer, now);
+    }
+    // Queue the small negative first so a large hit cannot delay retry.
+    // Leave a message slot for each positive. The collector reserves byte
+    // headroom. Full queues and exhausted byte budgets may stay silent.
+    if let Some(tag) = tag.filter(|_| reasons.iter().any(Option::is_some)) {
+        let bytes = (7 + count.div_ceil(4)) as u64;
+        if state.serve_throttle.remaining_bytes(peer, now) >= bytes {
+            if let Some(runtime) = state.registry.peers.get(&peer) {
+                if runtime.outbound_tx.slots() > replies.len()
+                    && ExtensionMessage::declined(tag, &reasons)
+                        .is_ok_and(|msg| runtime.outbound_tx.try_send_extension(msg).is_ok())
+                {
+                    state.serve_throttle.record(peer, now, bytes);
+                }
+            }
+        }
+    }
+    replies
+}
+
 /// Entry bytes one `Modifier` message can carry. The encoder reserves five
 /// bytes for the type and count before its per-entry accounting.
 const MAX_REPLY_BYTES: u64 = message::MAX_MODIFIER_WITH_RESERVE as u64 - 5;
@@ -612,6 +694,7 @@ fn collect_requested_modifiers(
     peer: PeerId,
     inv: InvData,
     now: Instant,
+    reasons: &mut [Option<DeclineReason>],
 ) -> Vec<Vec<([u8; 32], Vec<u8>)>> {
     let Some(kind) = ModifierTypeId::from_byte(inv.type_id) else {
         return Vec::new();
@@ -624,7 +707,12 @@ fn collect_requested_modifiers(
             room.saturating_sub(QUEUE_RESERVE) as u64
         });
     let budget = peer_budget.min(room);
-    if budget == 0 {
+    let slots = state
+        .registry
+        .peers
+        .get(&peer)
+        .map_or(usize::MAX, |r| r.outbound_tx.slots());
+    if budget == 0 || slots == 0 {
         debug!(peer = %peer, "serve budget or queue used up; not answering RequestModifier");
         return Vec::new();
     }
@@ -642,7 +730,7 @@ fn collect_requested_modifiers(
     let mut part_bytes: u64 = 0;
     let mut collected: u64 = 0;
     let mut skipped: u64 = 0;
-    for id in inv.ids {
+    for (i, id) in inv.ids.into_iter().enumerate() {
         if !seen.insert(id) {
             continue;
         }
@@ -655,7 +743,15 @@ fn collect_requested_modifiers(
             ModifierTypeId::BlockTransactions
             | ModifierTypeId::ADProofs
             | ModifierTypeId::Extension => {
-                servable_section(&state.store, &id, sentinel.unwrap_or_default())
+                match servable_section_result(&state.store, &id, sentinel.unwrap_or_default()) {
+                    Ok(bytes) => Some(bytes),
+                    Err(reason) => {
+                        if let Some(slot) = reasons.get_mut(i) {
+                            *slot = Some(reason);
+                        }
+                        None
+                    }
+                }
             }
         };
         let Some(bytes) = bytes else {
@@ -675,17 +771,26 @@ fn collect_requested_modifiers(
             }
             continue;
         }
-        if collected.saturating_add(entry) > budget {
+        let new_part = parts.is_empty() || part_bytes + entry > REPLY_PART_BYTES;
+        let cost = entry + if new_part { 5 } else { 0 };
+        if (new_part && parts.len() >= slots)
+            || collected + cost > budget.min(peer_budget.saturating_sub(skipped))
+        {
+            // The read already happened. Repeated requests that miss the
+            // remaining queue space must still consume the byte budget.
+            state.serve_throttle.record(peer, now, entry);
             break;
         }
-        collected += entry;
-        part_bytes = part_bytes.saturating_add(entry);
-        match parts.last_mut() {
-            Some(part) if part_bytes <= REPLY_PART_BYTES => part.push((id, bytes)),
-            _ => {
-                parts.push(vec![(id, bytes)]);
-                part_bytes = entry;
-            }
+        if let Some(slot) = reasons.get_mut(i) {
+            *slot = None;
+        }
+        collected += cost;
+        if new_part {
+            parts.push(vec![(id, bytes)]);
+            part_bytes = entry;
+        } else if let Some(part) = parts.last_mut() {
+            part.push((id, bytes));
+            part_bytes += entry;
         }
         if collected >= budget {
             break;
@@ -1664,7 +1769,7 @@ mod tests {
             type_id: ModifierTypeId::Header.as_byte(),
             ids: vec![big, small],
         };
-        let parts = collect_requested_modifiers(&mut state, peer, inv, now);
+        let parts = collect_requested_modifiers(&mut state, peer, inv, now, &mut []);
         let hits: Vec<_> = parts.iter().flatten().map(|(id, _)| *id).collect();
         assert_eq!(hits, [small]);
         let left = state.serve_throttle.remaining_bytes(peer, now);
@@ -1708,6 +1813,7 @@ mod tests {
         state.registry.peers.insert(
             peer,
             crate::node::PeerRuntime {
+                extensions: Default::default(),
                 sync_version: SyncVersion::V2,
                 outbound_tx,
             },

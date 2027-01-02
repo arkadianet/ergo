@@ -33,6 +33,7 @@ use super::snapshot_state;
 // ---- Peer registry ----
 
 pub(crate) struct PeerRuntime {
+    pub(super) extensions: super::extensions::PeerExtensions,
     pub(super) sync_version: SyncVersion,
     pub(super) outbound_tx: crate::peer_loop::outbound::Sender,
 }

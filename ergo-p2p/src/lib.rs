@@ -11,6 +11,7 @@
 //! * [`framing`] — wire-frame codec: `magic[4] || code[1] ||
 //!   length[4 BE i32]` plus optional `checksum[4] || payload`.
 //! * [`block_compression`] — negotiated Zstd envelopes for bulk section replies.
+//! * [`extensions`] — negotiated section requests, declines and history ranges.
 //! * [`connection`] — async TCP `Connection` wrapper that buffers
 //!   reads, drains complete frames, and rejects oversized payloads.
 //!   Its read splits into a header phase and a body phase so a caller
@@ -44,6 +45,7 @@ pub mod assembly;
 pub mod block_compression;
 pub mod connection;
 pub mod delivery;
+pub mod extensions;
 pub mod framing;
 pub mod handshake;
 pub mod message;

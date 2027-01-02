@@ -76,6 +76,23 @@ at that point. The oracle records both states separately. Reproduction and
 the exact production storage/serving seams are documented in
 [the pinned oracle archive](https://github.com/arkadianet/ergo/tree/ba2ac17932c8ca818594f110b5b25e9c07ac6dba/scripts/jvm_section_oracle/README.md).
 
+### Optional section requests and history ranges
+
+The [draft P2P EIP](eip-draft-p2p-extensions.md) specifies three independent
+offers under byte 120. All default off. Enable `section_declines` under
+`[peers]` for tagged section requests and explicit per-item declines.
+Enable `history_ranges` to exchange per-type availability on a shared
+chain. Restart to apply either setting. The combined offer with
+`block_compression` costs 16 bytes per PeerSpec. A Scala 6.0.9 peer
+continues to use standard messages. A compression-only peer keeps
+standard requests and its existing choice of reply encoding.
+
+The Scala 6.0.9 serializers at `cf631e4c` parsed Rust handshakes for
+all eight combinations of these settings. They preserved the standard
+features on both sides of the [extension offer](eip-draft-p2p-extensions.md#legacy-handshake).
+Standard 22 and 33 payloads for types 102, 104 and 108 round-tripped
+byte for byte.
+
 ### Optional block reply compression
 
 Set `block_compression = true` under `[peers]` on both ends and restart to
@@ -118,9 +135,9 @@ negotiation counts as misbehavior.
 Code 33 remains valid on every connection. Senders use it for Scala 6.0.9,
 older or disabled peers, single sections, unsupported types, out-of-range
 sizes, insufficient savings, and when both encoder workers are busy.
-Requests are unchanged. The receiver checks the outer checksum, admits
-the decoded allocation, and restores code 33 before the normal throttle,
-parser and section checks.
+Compression alone leaves requests unchanged. The receiver checks the
+outer checksum, admits the decoded allocation, and restores code 33
+before the normal throttle, parser and section checks.
 Queue and serving limits continue to use uncompressed sizes.
 
 ### Sync and API behavior

@@ -259,7 +259,7 @@ pub(super) fn hedge_request_modifiers(
                     })
                 {
                     // Pick K hedge peers (least-loaded, excluding primary).
-                    let hedge_peers = pick_hedge_peers(state, primary, HEDGE_PEERS);
+                    let hedge_peers = pick_hedge_peers(state, primary, HEDGE_PEERS, &inv);
                     if !hedge_peers.is_empty() {
                         // Register hedge peers as late-acceptable for
                         // these IDs so their responses Accept.
@@ -290,13 +290,28 @@ pub(super) fn hedge_request_modifiers(
 /// Pick `n` peers from the connected set (excluding `exclude`) ranked
 /// by lowest in-flight count. Less-loaded peers are likely faster to
 /// respond, so the hedge race favours them.
-fn pick_hedge_peers(state: &NodeState, exclude: PeerId, n: usize) -> Vec<PeerId> {
+fn pick_hedge_peers(
+    state: &NodeState,
+    exclude: PeerId,
+    n: usize,
+    inv: &ergo_p2p::types::InvData,
+) -> Vec<PeerId> {
     let mut peers: Vec<(PeerId, usize)> = state
         .peer_manager
         .connected_peers()
         .map(|p| p.addr)
         .filter(|p| *p != exclude)
-        .filter(|p| state.registry.peers.contains_key(p))
+        // Hedges are optional. Avoid duplicating a batch to someone who
+        // explicitly lacks a requested height. The primary is unaffected.
+        .filter(|p| {
+            state.registry.peers.get(p).is_some_and(|runtime| {
+                !ergo_p2p::types::ModifierTypeId::is_block_body_section(inv.type_id)
+                    || runtime.extensions.checked_history().is_none()
+                    || !inv.ids.iter().any(|id| {
+                        state.coordinator.section_coverage(p, inv.type_id, id) == Some(false)
+                    })
+            })
+        })
         .map(|p| (p, state.coordinator.delivery().inflight_count(&p)))
         .collect();
     peers.sort_by_key(|(_, cnt)| *cnt);

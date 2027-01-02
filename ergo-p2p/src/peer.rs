@@ -331,12 +331,13 @@ pub struct PeerInfo {
     /// `Arc` so the per-peer I/O task increments lock-free while the
     /// action loop reads via the accessors. A `PeerInfo` clone SHARES
     /// these counters by design — the snapshot path only ever reads
-    /// `&PeerInfo`. Never fed into scoring or the throttle; the download
-    /// scheduler reads that data is arriving ([`PeerInfo::take_received`]).
+    /// `&PeerInfo`. Never fed into scoring or the throttle.
     bytes_in: Arc<AtomicU64>,
     bytes_out: Arc<AtomicU64>,
-    /// `bytes_in` at the last [`PeerInfo::take_received`].
-    bytes_in_seen: u64,
+    /// In-flight delivery progress excludes control traffic. The total wire
+    /// counter above continues to account for every message.
+    progress: Arc<AtomicU64>,
+    progress_seen: u64,
 }
 
 impl PeerInfo {
@@ -356,7 +357,8 @@ impl PeerInfo {
             sync_version: SyncVersion::V2, // default until handshake
             bytes_in: Arc::new(AtomicU64::new(0)),
             bytes_out: Arc::new(AtomicU64::new(0)),
-            bytes_in_seen: 0,
+            progress: Arc::default(),
+            progress_seen: 0,
         }
     }
 
@@ -381,7 +383,8 @@ impl PeerInfo {
             sync_version: SyncVersion::V2,
             bytes_in: Arc::new(AtomicU64::new(0)),
             bytes_out: Arc::new(AtomicU64::new(0)),
-            bytes_in_seen: 0,
+            progress: Arc::default(),
+            progress_seen: 0,
         }
     }
 
@@ -396,11 +399,15 @@ impl PeerInfo {
         self.bytes_in.load(Ordering::Relaxed)
     }
 
-    /// Bytes received since the last call. They may belong to a message that
-    /// is not complete yet.
+    /// A separate counter for framed modifier replies, including partial bodies.
+    pub fn progress_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.progress)
+    }
+
+    /// Modifier reply bytes received since the last call.
     pub fn take_received(&mut self) -> u64 {
-        let total = self.bytes_in();
-        total - std::mem::replace(&mut self.bytes_in_seen, total)
+        let total = self.progress.load(Ordering::Relaxed);
+        total - std::mem::replace(&mut self.progress_seen, total)
     }
 
     /// Cumulative post-handshake framed bytes sent to this peer.

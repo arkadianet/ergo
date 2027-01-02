@@ -32,6 +32,7 @@ mod block_upgrade;
 mod boot;
 mod event_feed;
 mod events;
+mod extensions;
 mod first_deliverer;
 mod handle;
 mod heartbeat;

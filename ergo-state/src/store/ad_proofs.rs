@@ -60,6 +60,17 @@ impl StateStore {
         Some(self.chain_state.best_header_height.saturating_sub(length))
     }
 
+    /// First height at which we expect to serve proofs, before applying
+    /// the block pruning floor. A wider setting cannot restore swept proofs.
+    /// Individual proofs may still be missing or too large to send.
+    pub fn ad_proof_serving_floor(&self) -> Option<u32> {
+        if self.ad_proofs_apply_policy == AdProofsApplyPolicy::VerifyShipped {
+            return Some(1);
+        }
+        self.lowest_kept_ad_proof()
+            .map(|low| low.max(self.ad_proof_scan_position()))
+    }
+
     /// Whether this store keeps an AD proof section of `len` bytes for a block
     /// at `height`.
     pub fn keeps_ad_proofs(&self, height: u32, len: usize) -> bool {

@@ -1,11 +1,13 @@
 //! Per-peer outbound limits. Permits cover queued and currently writing frames.
 
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use ergo_p2p::block_compression;
 use ergo_p2p::connection::MAX_PAYLOAD_SIZE;
+use ergo_p2p::extensions::{ExtensionMessage, Extensions};
 use ergo_p2p::framing::{wire_len, MessageFrame};
 use ergo_p2p::message::{CODE_MODIFIER, CODE_P2P_EXTENSION};
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
@@ -17,12 +19,14 @@ pub const MAX_MESSAGES: usize = 2048;
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 pub struct Sender {
+    connection: u64,
     tx: mpsc::Sender<QueuedFrame>,
     bytes: Arc<Semaphore>,
     stop: watch::Sender<bool>,
 }
 
 pub struct Receiver {
+    pub(super) connection: u64,
     rx: mpsc::Receiver<QueuedFrame>,
     pub(super) stop: watch::Receiver<bool>,
     /// How long the first message waits; see [`Self::with_pause`].
@@ -39,8 +43,18 @@ static ENCODERS: Semaphore = Semaphore::const_new(block_compression::WORKERS_PER
 impl QueuedFrame {
     /// Keep the original queue charge through the worker and the write.
     /// If both encoder slots are busy, send plain without queuing more work.
-    pub(super) async fn prepare(mut self, negotiated: bool) -> std::io::Result<Self> {
-        if !negotiated || self.code != CODE_MODIFIER || !block_compression::eligible(&self.payload)
+    pub(super) async fn prepare(mut self, negotiated: Extensions) -> std::io::Result<Self> {
+        if self.code == CODE_P2P_EXTENSION {
+            // Only try_send_extension can enqueue such a frame. Recheck
+            // against this socket immediately before it goes on the wire.
+            if !negotiated.supports([self.payload[0], self.payload[1]]) {
+                return Err(std::io::Error::other("unnegotiated outbound extension"));
+            }
+            return Ok(self);
+        }
+        if !negotiated.block_compression
+            || self.code != CODE_MODIFIER
+            || !block_compression::eligible(&self.payload)
         {
             return Ok(self);
         }
@@ -70,15 +84,21 @@ pub fn channel(messages: usize) -> (Sender, Receiver) {
 }
 
 fn with_limits(messages: usize, bytes: usize) -> (Sender, Receiver) {
+    // Bind messages and teardown to a particular socket even on reconnect
+    // to the same address. Zero is reserved for synthetic test messages.
+    static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
+    let connection = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::channel(messages);
     let (stop, stopped) = watch::channel(false);
     (
         Sender {
+            connection,
             tx,
             bytes: Arc::new(Semaphore::new(bytes)),
             stop,
         },
         Receiver {
+            connection,
             rx,
             stop: stopped,
             pause: Duration::ZERO,
@@ -92,36 +112,52 @@ impl Sender {
         self.bytes.available_permits()
     }
 
+    pub fn connection_id(&self) -> u64 {
+        self.connection
+    }
+
+    /// Remaining queue entries, independent of the byte limit.
+    pub fn slots(&self) -> usize {
+        self.tx.capacity()
+    }
+
+    /// Bounded control traffic is best effort. It shares both limits with
+    /// data but cannot force a disconnect when no room remains.
+    pub fn try_send_extension(&self, msg: ExtensionMessage) -> Result<(), SendError> {
+        self.enqueue(MessageFrame {
+            code: CODE_P2P_EXTENSION,
+            payload: msg.encode().map_err(|_| SendError)?,
+        })
+    }
+
     pub fn try_send(&self, frame: MessageFrame) -> Result<(), SendError> {
-        let result = (|| {
-            // Only the socket task may create a negotiated envelope.
-            if *self.stop.borrow()
-                || frame.payload.len() > MAX_PAYLOAD_SIZE
-                || frame.code == CODE_P2P_EXTENSION
-            {
-                return Err(SendError);
-            }
-            // Charge allocation capacity, not just initialized length.
-            let charge =
-                u32::try_from(wire_len(frame.payload.capacity())).map_err(|_| SendError)?;
-            let permit = self
-                .bytes
-                .clone()
-                .try_acquire_many_owned(charge)
-                .map_err(|_| SendError)?;
-            self.tx
-                .try_send(QueuedFrame {
-                    frame,
-                    _permit: permit,
-                })
-                .map_err(|_| SendError)
-        })();
-        if result.is_err() {
+        // The action loop may never enqueue an arbitrary envelope.
+        if frame.code == CODE_P2P_EXTENSION || self.enqueue(frame).is_err() {
             // Wake the socket task even when it is blocked writing. Callers
             // that ignore a failed dispatch cannot leave the peer alive.
             let _ = self.stop.send(true);
+            return Err(SendError);
         }
-        result
+        Ok(())
+    }
+
+    fn enqueue(&self, frame: MessageFrame) -> Result<(), SendError> {
+        if *self.stop.borrow() || frame.payload.len() > MAX_PAYLOAD_SIZE {
+            return Err(SendError);
+        }
+        // Charge allocation capacity, not just initialized length.
+        let charge = u32::try_from(wire_len(frame.payload.capacity())).map_err(|_| SendError)?;
+        let permit = self
+            .bytes
+            .clone()
+            .try_acquire_many_owned(charge)
+            .map_err(|_| SendError)?;
+        self.tx
+            .try_send(QueuedFrame {
+                frame,
+                _permit: permit,
+            })
+            .map_err(|_| SendError)
     }
 }
 
@@ -174,7 +210,11 @@ mod tests {
         let busy = ENCODERS
             .try_acquire_many(block_compression::WORKERS_PER_DIRECTION as u32)
             .unwrap();
-        let plain = rx.try_recv().unwrap().prepare(true).await.unwrap();
+        let extensions = Extensions {
+            block_compression: true,
+            ..Default::default()
+        };
+        let plain = rx.try_recv().unwrap().prepare(extensions).await.unwrap();
         assert_eq!(plain.code, CODE_MODIFIER);
         assert_eq!(plain.payload, original.payload);
         assert_eq!(tx.room(), 0);
@@ -182,7 +222,7 @@ mod tests {
         assert_eq!(tx.room(), charge);
 
         tx.try_send(original).unwrap();
-        let packed = rx.try_recv().unwrap().prepare(true).await.unwrap();
+        let packed = rx.try_recv().unwrap().prepare(extensions).await.unwrap();
         assert_eq!(packed.code, CODE_P2P_EXTENSION);
         assert!(wire_len(packed.payload.len()) < charge);
         assert_eq!(tx.room(), 0);
@@ -195,6 +235,41 @@ mod tests {
             })
             .is_err());
         assert_eq!(tx.room(), charge);
+    }
+
+    #[tokio::test]
+    async fn typed_controls_share_limits_and_require_the_right_negotiated_pair() {
+        let msg = ExtensionMessage::Decline {
+            tag: 1,
+            reasons: vec![1],
+        };
+        let wire = wire_len(msg.encode().unwrap().len());
+        let (tx, mut rx) = with_limits(1, wire);
+        let (other, _) = channel(1);
+        assert_ne!(tx.connection_id(), other.connection_id());
+        tx.try_send_extension(msg.clone()).unwrap();
+        assert_eq!(tx.slots(), 0);
+        assert_eq!(tx.room(), 0);
+        assert!(tx.try_send_extension(msg.clone()).is_err());
+        assert!(!*rx.stop.borrow());
+        let wrong = Extensions {
+            block_compression: true,
+            history_ranges: true,
+            ..Default::default()
+        };
+        assert!(rx.try_recv().unwrap().prepare(wrong).await.is_err());
+        assert_eq!(tx.room(), wire);
+        tx.try_send_extension(msg.clone()).unwrap();
+        let right = Extensions {
+            section_declines: true,
+            ..Default::default()
+        };
+        let got = rx.try_recv().unwrap().prepare(right).await.unwrap();
+        assert_eq!(got.code, CODE_P2P_EXTENSION);
+        assert_eq!(ExtensionMessage::decode(&got.payload), Ok(msg));
+        assert_eq!(tx.room(), 0);
+        drop(got);
+        assert_eq!(tx.room(), wire);
     }
 
     #[test]

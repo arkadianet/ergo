@@ -36,6 +36,7 @@ use crate::peer::PeerId;
 use crate::types::ModifierTypeId;
 
 mod asked;
+mod declines;
 mod late;
 
 use asked::Asked;
@@ -153,6 +154,8 @@ pub struct TimeoutResult {
 #[derive(Debug, Clone)]
 struct InflightRequest {
     peer: PeerId,
+    /// Changes on each new request, even to the same peer at the same instant.
+    generation: u64,
     requested_at: Instant,
     /// HOL-hedge reassignments so far in this request cycle. Bounded by
     /// [`MAX_HEDGES`]; reset to 0 by a fresh `request` (re-entry after a
@@ -200,6 +203,8 @@ pub struct DeliveryTracker {
     recently_released: HashMap<ModifierKey, Instant>,
     /// Requests sent and not answered yet, by peer.
     asked: Asked,
+    next_generation: u64,
+    declines: declines::Declines,
     /// When the message being handled had arrived.
     arrived_at: Option<Instant>,
 }
@@ -226,6 +231,8 @@ impl DeliveryTracker {
             failed: HashSet::new(),
             late_acceptable: LateAllowances::default(),
             asked: Asked::default(),
+            next_generation: 0,
+            declines: declines::Declines::default(),
             arrived_at: None,
         }
     }
@@ -440,6 +447,7 @@ impl DeliveryTracker {
             let key = (modifier_type, *id);
             if self.inflight.contains_key(&key)
                 || self.received_set.contains(&key)
+                || self.declines.cooling(&key, now)
                 || (!allow_failed && self.failed.contains(&key))
             {
                 continue;
@@ -453,10 +461,19 @@ impl DeliveryTracker {
             // Re-entering inflight clears any stale recently-released
             // record — the live entry below is now authoritative.
             self.recently_released.remove(&key);
+            self.next_generation = self.next_generation.wrapping_add(1);
+            let generation = if on_its_way {
+                self.declines
+                    .pending_generation(&peer, &key, &self.asked)
+                    .unwrap_or(self.next_generation)
+            } else {
+                self.next_generation
+            };
             self.inflight.insert(
                 key,
                 InflightRequest {
                     peer,
+                    generation,
                     requested_at: now,
                     hedge_count: 0,
                     asked_again: false,
@@ -512,6 +529,7 @@ impl DeliveryTracker {
     /// Evicts oldest entry if the received set exceeds MAX_RECEIVED_ENTRIES.
     pub fn mark_received(&mut self, modifier_type: u8, modifier_id: &[u8; 32]) {
         let key = (modifier_type, *modifier_id);
+        self.declines.cooldown.remove(&key);
         if let Some(req) = self.inflight.remove(&key) {
             if let Some(count) = self.peer_inflight_count.get_mut(&req.peer) {
                 *count = count.saturating_sub(1);
@@ -565,8 +583,13 @@ impl DeliveryTracker {
         now: Instant,
     ) {
         let key = (modifier_type, *modifier_id);
-        if self.inflight.get(&key).is_some_and(|req| req.peer == *peer) {
-            self.inflight.remove(&key);
+        self.release_owner(&key, peer);
+        self.late_acceptable.answered(key, *peer, now);
+    }
+
+    fn release_owner(&mut self, key: &ModifierKey, peer: &PeerId) {
+        if self.inflight.get(key).is_some_and(|req| req.peer == *peer) {
+            self.inflight.remove(key);
             if let Some(count) = self.peer_inflight_count.get_mut(peer) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
@@ -574,7 +597,6 @@ impl DeliveryTracker {
                 }
             }
         }
-        self.late_acceptable.answered(key, *peer, now);
     }
 
     /// Whether `peer` answered for this modifier recently without completing
@@ -807,6 +829,7 @@ impl DeliveryTracker {
         // lifetime.
         self.late_acceptable.sweep(now);
         self.asked.sweep(now);
+        self.declines.sweep(&self.inflight, &self.asked, now);
 
         TimeoutResult {
             retryable: retryable.into_iter().collect(),
@@ -824,6 +847,7 @@ impl DeliveryTracker {
         // answer while a primary request is being rerouted.
         self.late_acceptable.forget_peer(peer);
         self.asked.forget_peer(peer);
+        self.forget_section_tags(peer);
         // Capture (id, type) BEFORE removing inflight entries — the
         // retry-bucket classifier consults `recently_released` after
         // this loop, so the type must be stashed BEFORE the inflight
@@ -914,7 +938,7 @@ impl DeliveryTracker {
         } else {
             self.available_slots(&new_peer) > 0
         };
-        if !can_ask {
+        if !can_ask || self.declines.cooling(&key, now) {
             return false;
         }
         if let Some(req) = self.inflight.get_mut(&key) {
@@ -929,6 +953,8 @@ impl DeliveryTracker {
                 return false;
             }
             req.hedge_count += 1;
+            self.next_generation = self.next_generation.wrapping_add(1);
+            req.generation = self.next_generation;
             let old_peer = req.peer;
             req.peer = new_peer;
             req.requested_at = now;

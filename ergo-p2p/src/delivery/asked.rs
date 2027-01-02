@@ -285,6 +285,18 @@ impl Asked {
             .is_some_and(|asked| asked.open.contains_key(key))
     }
 
+    /// Identity of the newest unsatisfied wire request to this sender,
+    /// independent of which peer currently owns the delivery timer.
+    pub(super) fn latest_request(&self, peer: &PeerId, key: &ModifierKey) -> Option<u64> {
+        self.peers
+            .get(peer)?
+            .open
+            .get(key)?
+            .requests
+            .last()
+            .copied()
+    }
+
     /// Whether `peer` was asked for `key` and its answer is still waited for.
     pub(super) fn waits_for(&self, peer: &PeerId, key: &ModifierKey) -> bool {
         self.peers
@@ -297,6 +309,24 @@ impl Asked {
     pub(super) fn give_up(&mut self, peer: &PeerId, key: &ModifierKey) {
         if let Some(asked) = self.peers.get_mut(peer) {
             asked.stop_waiting(key);
+        }
+    }
+
+    /// Close just the latest assignment without crediting progress, growing
+    /// the window or inferring that earlier requests were skipped.
+    pub(super) fn declined(&mut self, peer: &PeerId, key: &ModifierKey) {
+        let Some(asked) = self.peers.get_mut(peer) else {
+            return;
+        };
+        asked.stop_waiting(key);
+        if let Some(open) = asked.open.get_mut(key) {
+            if let Some(number) = open.requests.pop() {
+                asked.by_request.remove(&(number, *key));
+                self.total = self.total.saturating_sub(1);
+            }
+            if open.requests.is_empty() {
+                asked.open.remove(key);
+            }
         }
     }
 

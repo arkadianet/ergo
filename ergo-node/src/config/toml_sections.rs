@@ -509,6 +509,8 @@ pub(super) struct TomlPeers {
     /// entries are dialable regardless of this setting.
     pub(super) allow_local: Option<bool>,
     pub(super) block_compression: Option<bool>,
+    pub(super) section_declines: Option<bool>,
+    pub(super) history_ranges: Option<bool>,
 }
 
 /// `[sync]` TOML section: tunables for the download pipeline.

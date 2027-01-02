@@ -1,0 +1,404 @@
+# Draft EIP — Negotiated P2P extensions for Ergo block downloads
+
+| Field | Value |
+| --- | --- |
+| Status | Draft for implementation review |
+| Category | Networking |
+| Registry requests | PeerFeature 120 and MessageCode 120, separately |
+| Activation | Per connection, by mutual opt-in |
+| Consensus impact | None |
+
+## Abstract
+
+Two Ergo peers can agree on any subset of three capabilities in one
+`PeerSpec` feature. The full offer adds **16 bytes**, including the feature
+ID and length. A single Scorex message code carries the agreed messages.
+
+| Pair (decimal) | Purpose | Payload bytes, including pair |
+| --- | --- | ---: |
+| (1, 1) | One Zstd-compressed bulk section reply | 7–2,048,575 before Zstd validity checks |
+| (2, 1) | Tagged section request | 41–12,810 |
+| (2, 1) | Decline specific positions, with reasons | 8–107 |
+| (3, 1) | Anchored history ranges | 78 |
+
+A digest verifier needs the AD proof for block *h*. A UTXO archive may
+have the transactions and extension but retain proofs only for recent
+blocks. A range hint lets the downloader choose a different proof supplier
+up front. If the archive has already swept the proof, a decline lets the
+downloader retry that one item immediately. A successful bulk reply can
+use compression independently of both features.
+
+No change is required to block or transaction serialization, modifier IDs,
+validation, chain selection, storage layout or snapshot verification.
+An implementation may continue using standard requests and replies on
+every connection. Silence still requires a timeout.
+
+## Common wire contract
+
+The words MUST, MUST NOT, SHOULD and MAY indicate requirements,
+prohibitions, recommendations and options. Numbers are decimal unless
+prefixed by `0x` or inside a hex vector. `u8` is one unsigned octet.
+`u32` and `i32` are four-byte big-endian unsigned and signed integers.
+`id[32]` is the usual 32 raw Ergo ID bytes in wire order. `|` denotes
+concatenation. `VLQ` is Scorex unsigned base-128, least significant group
+first, high bit set on every nonfinal octet. Emit the shortest encoding.
+For example, 127, 128 and 400 encode as `7f`, `80 01` and `90 03`.
+
+### PeerFeature 120 (0x78)
+
+Use one feature in the existing, unframed handshake's `PeerSpec`.
+
+```text
+78 | bodyLength:VLQ UShort | body[bodyLength]
+body = 45 52 47 4f 2d 45 58 | 01 | (extensionId:u8 | version:u8) × k
+```
+
+The first seven bytes spell ASCII `ERGO-EX`. The next byte is the list
+revision, independent of the versions in the pairs. There is no pair
+count. The length is exactly `8 + 2k`, with `1 ≤ k ≤ 255`. IDs and
+versions MUST be nonzero. IDs MUST increase strictly in unsigned order,
+including unknown IDs. Advertise at most one version per ID. Omit the
+feature when no capability is enabled. Preserve the outer limit of 127
+features and the 8,096-byte handshake limit. Heights and per-peer state
+never appear in this feature.
+
+Count raw occurrences of feature 120 before discarding any parser failures.
+A duplicate feature, bad tag, unsupported revision, empty or odd pair list,
+zero field, duplicate ID or incorrect ordering disables **all** pairs for
+that connection. Invalid outer handshakes follow existing framing rules.
+Ignore well-formed unknown pairs.
+
+After both handshakes, intersect the exact pairs actually sent and
+received on **this socket**. Only a pair in that intersection authorizes
+either direction of that pair. A peer advertising version 2 of an ID has
+made no offer of version 1. No probing, inference from agent/version strings,
+or use of offers learned from `Peers` gossip or cached addresses is allowed.
+Discard all agreement, tags and hints on disconnect. Fence queued messages
+and timers by the connection instance, even on reconnect to the same address.
+
+### MessageCode 120 (0x78)
+
+Use the ordinary nonempty Scorex frame. The payload length excludes the
+13 bytes of framing. The checksum is the first four bytes of BLAKE2b with
+a 32-byte output, over the complete on-wire payload.
+
+```text
+networkMagic[4] | 78 | payloadLength:i32 | checksum[4] | payload
+payload = extensionId:u8 | version:u8 | body
+```
+
+Reject negative lengths, payloads too short for the pair, and declarations
+above the largest negotiated cap at the header. Inspect a bounded prefix
+(pair and, for ID 2, operation) to enforce the tighter cap before a large
+allocation. Close a connection that sends 120 without agreement or uses
+an unnegotiated pair, without a misbehavior penalty for that mismatch.
+Verify the frame checksum before dispatch or decompression. Reject
+malformed negotiated messages as protocol errors. Use checked arithmetic,
+bound counts before allocating, consume each extension body exactly and
+never unwrap nested envelopes. Only (1, 1) permits decompression.
+
+The ordinary message set stays valid throughout. In particular,
+`RequestModifier` 22 and `Modifier` 33 remain available regardless of
+negotiation. A peer without an offer, including Scala 6.0.9, receives no
+code 120. A peer offering only (1, 1) continues to issue and receive 22
+and may exchange plain or compressed eligible replies.
+
+## (1, 1) Zstd bulk replies
+
+```text
+01 01 | originalLength:u32 | zstdFrame
+```
+
+The uncompressed bytes are exactly one ordinary code-33 **payload**,
+without a Scorex header or checksum. Its existing form is
+
+```text
+modifierType:u8 | count:VLQ UInt | (id[32] | size:VLQ UInt | object[size]) × count
+```
+
+* Only BlockTransactions (102) and Extension (108) qualify, with 2–400
+  entries and `4,096 ≤ originalLength ≤ 2,048,576`.
+* Let `L` be the entire encoded payload length, including the six-byte
+  prefix. Require `L < originalLength ≤ max(65,536, 128 × L)`.
+* Encode one ordinary Zstd frame without a dictionary. Level 1 is
+  recommended. Require a content checksum, explicit content size equal
+  to `originalLength`, dictionary ID zero and a window no larger than
+  2,048,576 bytes. Reject skippable frames, concatenation, trailing bytes,
+  checksum failure, and any difference in actual output length.
+* Reserve input and output capacity before decoding. Restore the original
+  bytes and apply the ordinary 33 parser, sender and typed-ID ownership,
+  byte accounting and section verification. A valid checksum grants no
+  delivery credit by itself.
+
+Sending plain 33 is always permitted, including when encoding would cost
+more than it saves. A decoder-only implementation can advertise this pair
+and always send plain replies. This pair changes no request format.
+
+## (2, 1) Tagged section requests and explicit declines
+
+A tag binds a negative reply to a particular request. The same ID may
+have been assigned to that peer several times by the time a delayed
+negative reply arrives.
+
+### Operation 0 — Get sections
+
+```text
+02 01 00 | tag:u32 | modifierType:u8 | n:VLQ UInt | id[32] × n
+```
+
+Use this in place of one 22. The suffix after the tag is the ordinary
+typed ID list, restricted to one of 102, 104 (ADProofs) or 108. Require
+1–400 distinct IDs, a shortest-form count and exactly `32n` ID bytes.
+Tags are nonzero, strictly increasing in wire order per direction on
+this connection. They need not be consecutive. Never wrap or reuse.
+Use 22 if tags or tracking capacity run out. A receiver remembers the
+greatest valid incoming tag and ignores repeats and lower tags before
+doing any lookup.
+
+Apply the same serving eligibility, pruning, lookup, queue and byte
+limits as for 22. Return hits in zero or more ordinary 33 replies, each
+eligible for (1, 1) only by separate agreement. A positive reply still
+identifies its objects by type and ID. It carries no tag.
+
+### Operation 1 — Decline
+
+```text
+02 01 01 | tag:u32 | reasons[ceil(n / 4)]
+```
+
+The sender SHOULD promptly report skipped items in at most one decline
+per request. The original request supplies `n`. For zero-based position
+`i`, use `(reasons[i / 4] >> (2 × (i % 4))) & 3` with integer division
+and an unsigned shift. The first ID occupies the low two bits.
+
+| Value | Meaning |
+| ---: | --- |
+| 0 | No decline for this position. No delivery promise. |
+| 1 | `NotFound` — no servable object was found, including unknown history or a proof never retained. |
+| 2 | `Pruned` — the serving policy is known to exclude this object. |
+| 3 | `Busy` — cannot serve now, including queue, size, work or read limits. |
+
+Unused high bits of the last byte MUST be zero. At least one position
+MUST be nonzero. Never decline an item selected for a positive reply to
+this request. No all-hit acknowledgment or end marker exists. An
+unexamined suffix can be marked `Busy` without more reads. The sender
+may omit the decline under pressure. The receiver MUST tolerate either
+ordering of hits and declines.
+
+### Matching and retry
+
+1. Retain the original order and a local assignment identity per position.
+   Check the socket, tag, exact mask length and padding before acting.
+   Ignore unknown, duplicate and retired replies within rate limits.
+   Consume the decline opportunity once. Reclaim positions as requests
+   settle, move, expire or disconnect.
+2. Only a nonzero position that still matches that sender's outstanding
+   request can release its wait. A secondary supplier cannot cancel the
+   primary or another hedge. A previous assignment cannot cancel a new
+   one. Suppress obsolete timeout events. Preserve bounded acceptance of
+   late positives and normal duplicate handling. Valid data wins.
+3. Retry a declined primary promptly on an eligible alternative. Coalesce
+   requests, respect existing in-flight and hedge limits, and back off
+   when no alternative is available. Keep ordinary timeout recovery for
+   silence. Count only positive deliveries as successes. An honest decline
+   incurs no non-delivery penalty. It has no effect on block validity or global
+   availability. Reasons are advisory.
+
+## (3, 1) History ranges
+
+Send a one-way hint after agreement, with no query or acknowledgment.
+
+```text
+03 01 | anchorHeight:u32 | anchorHeaderId[32] | (low:u32 | high:u32) × 5
+```
+
+Offsets are zero-based within the 78-byte payload.
+
+| Bytes | Meaning |
+| --- | --- |
+| 0–1 | Pair `03 01` |
+| 2–5 | Anchor height |
+| 6–37 | Header ID on the sender's selected chain at that height |
+| 38–45 | Headers (101) |
+| 46–53 | BlockTransactions (102) |
+| 54–61 | ADProofs (104) |
+| 62–69 | Extension (108) |
+| 70–77 | UTXO snapshots at eligible snapshot heights |
+
+Require `1 ≤ anchorHeight ≤ 2^31 − 1`. Each interval is inclusive and
+MUST satisfy `1 ≤ low ≤ high ≤ anchorHeight`, except for exactly two
+sentinels. `(0,0)` means unknown and `(0,1)` means no service. Any other
+invalid interval invalidates the entire update. Heights above the anchor
+carry no information.
+
+Report a conservative contiguous interval per type on the anchored
+branch. Use a dense run for sparse headers, the applied and actually
+servable interval for bodies, and the independent proof interval for
+ADProofs. A node bootstrapped at height *s* may have bodies only from
+*s + 1*. A snapshot interval describes expected manifest and chunk
+service at the network's snapshot heights in that interval. A single
+available snapshot can use `[s,s]`. Snapshot discovery (76–77), manifest
+and chunk requests (78–81), quorum, state-root binding, ownership and
+verification remain unchanged. A hint cannot supply a vote.
+
+Keep only the latest record per live socket. Rate-limit before looking
+up an anchor. Give the hint **no scheduling weight** until the local
+selected header at that height has the same ID. Never fetch headers to
+satisfy a hint. Discard a conflicting record, recheck after chain changes
+and expire stale records. Senders SHOULD coalesce changes and send at most
+once per 30 seconds, with a refresh around 120 seconds. Receivers SHOULD
+expire records after 180 seconds. Loss of a hint restores ordinary
+selection.
+
+Use coverage per type and height alongside demonstrated performance,
+capacity and peer diversity. Prefer suppliers likely to have that item,
+including peers retaining only a suffix. Allow work on legacy peers and
+fallback if all hints are negative or unreliable. A range can contain
+holes, a fork can diverge and a pruning boundary can move. Lookups decide
+what can actually be served. Never forward hints or use them for chain
+selection, local pruning, validation or peer height votes.
+
+## Resource and deployment considerations
+
+Charge every frame to message and wire limits. Bound decoded bytes,
+concurrent codec jobs, queue entries and retained allocations separately.
+Charge each requested ID, including misses, to the same work budgets as
+22. Apply ordinary serving limits to the original reply size. No control
+message earns a solicited-data allowance or extends a delivery deadline.
+The snapshot chunk size exception does not apply to 120.
+
+One implementation policy is 64 live tags and 1,200 retained positions
+per peer, with 38,400 retained positions and retry cooldown entries
+combined across the node. Limit accelerated retries to one
+per typed ID per three seconds, cool down repeated decliners and retain
+ordinary fallback. These are local policies. A malicious peer can lie
+about availability or repeatedly decline. Neither technique should buy
+exclusive access to the download window, induce fan-out or invalidate
+another supplier's work.
+
+For incremental Scala deployment, first register the feature descriptor
+and a single bounded message dispatcher. Count duplicate feature IDs
+before optional parsing drops errors. Keep advertisements disabled until
+the corresponding inbound paths are safe. Each capability can then ship
+independently.
+
+* For (3, 1), publish known intervals and leave uncertain ones unknown.
+  Add scheduling after anchor checks and expiry work.
+* For (2, 1), reuse the typed request lookup loop and preserve positions
+  before converting hits to a map. Start by serving requests. Before
+  sending tagged requests, match queued delivery checks against the
+  assignment identity, even when cancellation raced the actor mailbox.
+* For (1, 1), ship bounded decoding first and enable encoding separately.
+
+Roll back a capability by omitting its pair on fresh handshakes. No
+fork height, minimum application version or database migration is needed.
+
+## Interoperability vectors
+
+Whitespace between hex bytes is insignificant. The feature examples
+include the feature ID and length. The handshake is unframed. The
+message examples include mainnet magic `01 00 02 04`, code, length and
+checksum. Synthetic IDs and object bytes exercise the codec only.
+
+### Features
+
+```text
+78 0a 45 52 47 4f 2d 45 58 01 01 01
+78 0e 45 52 47 4f 2d 45 58 01 01 01 02 01 03 01
+```
+
+The first offers only Zstd. The second offers all three, for a total of
+16 bytes. The two negotiate only (1, 1). Replacing `02 01` in the second
+with `01 02` repeats an ID and disables the whole list.
+
+### Legacy handshake
+
+This 62-byte Rust handshake inserts the complete offer between the Mode
+and SessionId features. The feature count at offset 32 is `03`.
+
+```text
+80 d0 95 ff bc 31 10 65 72 67 6f 2d 72 75 73 74
+2f 30 2e 32 31 2e 30 06 00 09 04 74 65 73 74 00
+03
+10 04 00 01 00 01
+78 0e 45 52 47 4f 2d 45 58 01 01 01 02 01 03 01
+03 05 01 00 02 04 54
+```
+
+The Scala 6.0.9 `HandshakeSerializer` at `cf631e4c` skips feature 120
+and retains Mode and SessionId in order. Reserializing yields the same
+first 32 bytes followed by these 14 bytes.
+
+```text
+02 10 04 00 01 00 01 03 05 01 00 02 04 54
+```
+
+### Zstd reply
+
+```text
+01 00 02 04 78 00 00 00 2b c7 3c fe 50
+01 01 00 00 18 46 28 b5 2f fd 64 46 17 bd 00 00
+50 66 02 01 80 20 a5 02 80 10 bb 04 10 00 fc ff
+d3 5c fe fb a3 19 02 41 16 98 0c
+```
+
+The 43-byte payload decodes to 6,214 bytes. In the following description
+`×` repeats one byte. Different valid Zstd encoders can produce different
+compressed bytes for this same payload.
+
+```text
+66 02 | 01 × 32 | 80 20 | a5 × 4096 | 02 × 32 | 80 10 | bb × 2048
+BLAKE2b-256 = fb9788b661aedb05db11cead1683ab1112548c137092e404f733ef393c448e6e
+```
+
+### Tagged request and two alternative replies
+
+Request BlockTransactions A, B and C using tag 7.
+
+```text
+01 00 02 04 78 00 00 00 69 31 ee 23 ca
+02 01 00 00 00 00 07 66 03
+aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa
+aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa
+bb bb bb bb bb bb bb bb bb bb bb bb bb bb bb bb
+bb bb bb bb bb bb bb bb bb bb bb bb bb bb bb bb
+cc cc cc cc cc cc cc cc cc cc cc cc cc cc cc cc
+cc cc cc cc cc cc cc cc cc cc cc cc cc cc cc cc
+```
+
+If A and C are served, decline B as `Pruned` (`2 << 2 = 08`).
+
+```text
+01 00 02 04 78 00 00 00 08 0f 25 95 a7 02 01 01 00 00 00 07 08
+```
+
+Alternatively decline A as `NotFound`, B as `Pruned` and C as `Busy`.
+
+```text
+01 00 02 04 78 00 00 00 08 a3 6e 54 30 02 01 01 00 00 00 07 39
+```
+
+For this live request, reason byte `00` is empty and `40` sets padding.
+Reject both. Replacing count `03` with `83 00` in the request is invalid
+even with an updated frame length and checksum.
+
+### History
+
+The anchor is 200,000 with an ID of 32 bytes of `11`. Headers cover
+1–200,000. BlockTransactions and Extension cover 180,001–200,000.
+The peer offers no AD proofs and a single snapshot at 156,671.
+
+```text
+01 00 02 04 78 00 00 00 4e 8e e2 7e a9
+03 01 00 03 0d 40
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+00 00 00 01 00 03 0d 40
+00 02 bf 21 00 03 0d 40
+00 00 00 00 00 00 00 01
+00 02 bf 21 00 03 0d 40
+00 02 63 ff 00 02 63 ff
+```
+
+A range of `00 00 00 00 00 00 00 00` would mean unknown. A high bound
+of `00 03 0d 41` exceeds this anchor and invalidates the update.

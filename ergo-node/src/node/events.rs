@@ -63,6 +63,14 @@ pub(super) fn handle_event_batch(state: &mut NodeState, events: Vec<PeerEvent>) 
             else {
                 continue;
             };
+            if !state
+                .registry
+                .peers
+                .get(&peer)
+                .is_some_and(|r| payload.belongs_to(&r.outbound_tx))
+            {
+                continue;
+            }
             if state.peer_manager.get(&peer).is_none() {
                 warn!(peer = %peer, "dropping message from untracked peer");
                 cleanup_disconnected_peer(state, &peer);
@@ -224,16 +232,14 @@ fn handle_event(state: &mut NodeState, event: PeerEvent) {
             addr,
             peer_spec,
             time: _,
-            conn,
+            mut conn,
         } => {
             // Skip if this address is already registered — a late
             // HandshakeComplete from a previous dial, or an inbound
             // connection from a reused ephemeral port whose predecessor
             // has not been torn down yet. The connection is dropped, not
-            // swapped in: the registry is keyed by remote address alone,
-            // and so is `PeerEvent::Disconnected`, so a replaced runtime
-            // would be torn down by the *old* connection's teardown
-            // event and leave a live socket with no registry entry.
+            // swapped in. A single runtime owns all outstanding work for
+            // this address. Events from a prior socket are fenced below.
             // Scala drops the duplicate for the same reason
             // (`NetworkController.handleHandshake`'s
             // `connectionForPeerAddress(peerAddress).exists(_.handlerRef
@@ -383,16 +389,12 @@ fn handle_event(state: &mut NodeState, event: PeerEvent) {
             // succeeded and mutates the PeerInfo in place, so this `get`
             // yields the same instance the snapshot projection reads — the
             // task increments exactly the Arcs `/api/v1/network/peers` surfaces.
-            let (peer_bytes_in, peer_bytes_out) = state
-                .peer_manager
-                .get(&addr)
-                .map(|pi| pi.byte_counters())
-                .unwrap_or_else(|| {
-                    (
-                        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                    )
-                });
+            let Some(info) = state.peer_manager.get(&addr) else {
+                return;
+            };
+            let (peer_bytes_in, peer_bytes_out) = info.byte_counters();
+            conn.count_progress(info.progress_counter());
+            let extensions = super::extensions::PeerExtensions::new(conn.extensions());
 
             tokio::spawn(peer_loop::peer_task(
                 addr,
@@ -407,6 +409,7 @@ fn handle_event(state: &mut NodeState, event: PeerEvent) {
             state.registry.peers.insert(
                 addr,
                 PeerRuntime {
+                    extensions,
                     sync_version,
                     outbound_tx,
                 },
@@ -422,6 +425,8 @@ fn handle_event(state: &mut NodeState, event: PeerEvent) {
             );
 
             super::sync_helpers::send_initial_sync_info(state, &addr, sync_version, now);
+
+            super::extensions::send_initial_history(state, addr, now);
 
             // Sync-S4: request the peer's known addresses so the dial
             // pool can fill beyond the CLI-seeded peer(s) over time.
@@ -486,6 +491,14 @@ fn handle_event(state: &mut NodeState, event: PeerEvent) {
             code,
             payload,
         } => {
+            if !state
+                .registry
+                .peers
+                .get(&peer)
+                .is_some_and(|r| payload.belongs_to(&r.outbound_tx))
+            {
+                return;
+            }
             if state.peer_manager.get(&peer).is_none() {
                 warn!(peer = %peer, "dropping message from untracked peer");
                 cleanup_disconnected_peer(state, &peer);
@@ -503,7 +516,19 @@ fn handle_event(state: &mut NodeState, event: PeerEvent) {
             flush_actions(state, actions);
         }
 
-        PeerEvent::Disconnected { peer, penalty } => {
+        PeerEvent::Disconnected {
+            peer,
+            penalty,
+            connection,
+        } => {
+            if !state
+                .registry
+                .peers
+                .get(&peer)
+                .is_some_and(|r| connection == r.outbound_tx.connection_id())
+            {
+                return;
+            }
             // Score first when the peer earned it (a frame body it
             // declared and then withheld). `penalize_peer` is idempotent
             // with the cleanup below: a ban removes the peer here and the

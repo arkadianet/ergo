@@ -211,6 +211,22 @@ mod tests {
     }
 
     #[test]
+    fn draft_mainnet_bulk_vector_decodes_to_the_exact_standard_payload() {
+        use crate::framing::{deserialize_frame, MAINNET_MAGIC};
+        // Produced independently with libzstd. Other encoders may choose
+        // different block boundaries and still decode to the same bytes.
+        let wire = hex::decode(concat!(
+            "01000204780000002bc73cfe50",
+            "01010000184628b52ffd644617bd0000506602018020a5028010bb041000fcffd35cfefba319024116980c"
+        ))
+        .unwrap();
+        let (frame, used) = deserialize_frame(&MAINNET_MAGIC, &wire).unwrap().unwrap();
+        assert_eq!(used, wire.len());
+        assert_eq!(frame.code, crate::message::CODE_P2P_EXTENSION);
+        assert_eq!(decode(&frame.payload), Some(reply(102)));
+    }
+
+    #[test]
     fn envelope_contains_exact_code_33_payload() {
         for kind in [102, 108] {
             let raw = reply(kind);

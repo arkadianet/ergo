@@ -20,6 +20,7 @@ fn handshake_complete_digest_backend_sends_sync_info_without_panic() {
     state.registry.peers.insert(
         peer,
         PeerRuntime {
+            extensions: Default::default(),
             sync_version,
             outbound_tx: tx,
         },

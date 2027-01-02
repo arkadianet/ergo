@@ -2547,18 +2547,23 @@ impl StateStore {
         id: &[u8; 32],
         sentinel: u32,
     ) -> Result<Option<Vec<u8>>, StateError> {
-        if sentinel > 1
-            && self
-                .headers
-                .get_section_height(id)?
-                .is_none_or(|h| h < sentinel)
-        {
-            return Ok(None);
-        }
-        if let Some(bytes) = self.block_files.pending(id) {
-            return Ok(Some(bytes));
-        }
-        self.headers.get_block_section(id)
+        self.lookup_section_for_serving(id, sentinel)
+            .map(crate::SectionLookup::into_bytes)
+    }
+
+    pub(crate) fn lookup_section_for_serving(
+        &self,
+        id: &[u8; 32],
+        sentinel: u32,
+    ) -> Result<crate::SectionLookup, StateError> {
+        crate::SectionLookup::read(
+            sentinel,
+            || self.headers.get_section_height(id),
+            || match self.block_files.pending(id) {
+                Some(bytes) => Ok(Some(bytes)),
+                None => self.headers.get_block_section(id),
+            },
+        )
     }
 
     /// Retrieve a header by its ID. Checks the batch buffer first.

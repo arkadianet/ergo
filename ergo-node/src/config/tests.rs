@@ -2304,26 +2304,31 @@ fn peers_allow_local_defaults_off_and_parses_when_set() {
 }
 
 #[test]
-fn block_compression_requires_explicit_opt_in() {
-    let path = default_toml();
-    assert!(
-        !NodeConfig::load(minimal_cli(Some(&path)))
-            .unwrap()
-            .block_compression
-    );
-    for enabled in [true, false] {
-        let config = format!(
+fn p2p_extensions_require_independent_opt_in() {
+    let defaults = NodeConfig::load(minimal_cli(Some(&default_toml()))).unwrap();
+    assert!(!defaults.block_compression && !defaults.section_declines && !defaults.history_ranges);
+    for (compression, declines, history) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+        (true, true, true),
+    ] {
+        let path = write_toml(&format!(
             r#"[peers]
 known = ["127.0.0.1:9030"]
-block_compression = {enabled}
+block_compression = {compression}
+section_declines = {declines}
+history_ranges = {history}
 "#
-        );
-        let path = write_toml(&config);
+        ));
+        let cfg = NodeConfig::load(minimal_cli(Some(&path))).unwrap();
         assert_eq!(
-            NodeConfig::load(minimal_cli(Some(&path)))
-                .unwrap()
-                .block_compression,
-            enabled
+            (
+                cfg.block_compression,
+                cfg.section_declines,
+                cfg.history_ranges
+            ),
+            (compression, declines, history)
         );
     }
 }

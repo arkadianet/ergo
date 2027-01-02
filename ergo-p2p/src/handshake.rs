@@ -611,6 +611,62 @@ mod tests {
     }
 
     #[test]
+    fn all_three_capabilities_add_sixteen_bytes_and_intersect_independently() {
+        use crate::extensions::Extensions;
+        let all = Extensions {
+            block_compression: true,
+            section_declines: true,
+            history_ranges: true,
+        };
+        let mut local = make_test_handshake();
+        let old_len = serialize_handshake(&local).len();
+        local
+            .peer_spec
+            .features
+            .push(PeerFeature::P2pExtensions(all.offers()));
+        let wire = serialize_handshake(&local);
+        assert_eq!(wire.len(), old_len + 16);
+        assert_eq!(
+            hex::encode(&wire[old_len..]),
+            "780e4552474f2d455801010102010301"
+        );
+        let local = deserialize_handshake(&wire).unwrap();
+        assert_eq!(Extensions::negotiated(&local, &local), all);
+        let mut remote = make_test_handshake();
+        assert_eq!(
+            Extensions::negotiated(&local, &remote),
+            Extensions::default()
+        );
+        remote
+            .peer_spec
+            .features
+            .push(PeerFeature::P2pExtensions(vec![
+                [1, 2],
+                [2, 1],
+                [3, 1],
+                [255, 3],
+            ]));
+        let controls = Extensions {
+            block_compression: false,
+            ..all
+        };
+        assert_eq!(Extensions::negotiated(&local, &remote), controls);
+        let duplicate = PeerFeature::Unknown {
+            feature_id: FEATURE_P2P_EXTENSIONS,
+            data: vec![0],
+        };
+        for position in [0, remote.peer_spec.features.len()] {
+            let mut bad = remote.clone();
+            bad.peer_spec.features.insert(position, duplicate.clone());
+            let parsed = deserialize_handshake(&serialize_handshake(&bad)).unwrap();
+            assert_eq!(
+                Extensions::negotiated(&local, &parsed),
+                Extensions::default()
+            );
+        }
+    }
+
+    #[test]
     fn p2p_extensions_require_one_canonical_list_on_the_wire() {
         use crate::block_compression::V1;
         let mut hs = make_test_handshake();

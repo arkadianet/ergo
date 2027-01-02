@@ -83,7 +83,8 @@ pub use redb_util::{
 /// `StateBackendKind` enum (UTXO arena or Mode 5 digest verifier) and
 /// the three traits it implements.
 pub use backend::{
-    BlockApply, ChainStateRead, HeaderSectionStore, SectionRef, StateBackend, StateBackendKind,
+    BlockApply, ChainStateRead, HeaderSectionStore, SectionLookup, SectionRef, StateBackend,
+    StateBackendKind,
 };
 pub use digest_store::DigestStateStore;
 pub use header_store::BestHeader;
