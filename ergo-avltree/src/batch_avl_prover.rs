@@ -196,7 +196,7 @@ impl BatchAVLProver {
 
         // prepare for the next time proof
         self.base.tree.reset();
-        self.directions = Vec::new();
+        self.directions.clear();
         self.directions_bit_length = 0;
         self.old_top_node = self.base.tree.root.clone();
 

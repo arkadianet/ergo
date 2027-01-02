@@ -128,6 +128,11 @@ impl Node {
     /// only ever called here on a node whose children are already labelled, so
     /// it returns without descending.
     fn label_subtree(node: &NodeId) {
+        // In the post-order step both children are already labelled.
+        // Stop here before allocating another traversal stack for each.
+        if node.borrow().hdr().label.is_some() {
+            return;
+        }
         // (node, children_already_processed)
         let mut stack: Vec<(NodeId, bool)> = vec![(node.clone(), false)];
         while let Some((current, children_done)) = stack.pop() {

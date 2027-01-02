@@ -29,7 +29,11 @@ at your option. Upstream's own README is kept as
   integration tests import the new name.
 - Formatted with the workspace's rustfmt settings, and lint allowances added
   at the crate root so the vendored code builds under the workspace's
-  `clippy -D warnings` gate. No logic changes.
+  `clippy -D warnings` gate.
+- Operation keys can be borrowed. The width check runs before the two
+  sentinel checks, which inspect the key in place. Labels already present
+  are read without allocating a traversal stack, and the prover reuses
+  direction storage between batches.
 
 Behaviour relative to crates.io 0.1.1 (all from upstream master):
 

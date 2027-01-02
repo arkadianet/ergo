@@ -326,31 +326,18 @@ fn scan_proof(
 /// `BatchAVLVerifier::perform_one_operation`, failing a key whose length is
 /// not the tree's key length without handing it to the crate.
 ///
-/// The crate checks the key against its `-inf` / `+inf` sentinel keys
-/// (`authenticated_tree_ops.rs` `return_result_of_one_operation`) before it
-/// checks the length, and builds both sentinels afresh on every operation as
-/// `key_length`-byte vectors. `key_length` is the tree's declared length,
-/// which script data sets (anything the KeyTooLong guard in
-/// `make_avl_verifier` lets through, up to `i32::MAX - 2`), so a short key
-/// against a large declared length cost an allocation and fill of up to
-/// gigabytes per operation, only for the operation to fail on the length
-/// check.
-///
-/// A key of the wrong length always fails that check, whichever of the three
-/// fires first, and every failure inside the crate's operation leaves the
-/// same state: `perform_one_operation` clears the root and sets the height
-/// to 0, so later operations fail with "Empty tree" and the digest is
-/// absent. The early return reproduces exactly that: `Err` and the cleared
-/// root and height. (The crate also resets its private replay cursor; it is
-/// only read while walking a tree, which a cleared root never reaches.) A
+/// Keep the caller's early length check in sync with the crate. The crate
+/// also checks the width first and tests the two sentinels in place. On any
+/// failed operation it clears the root and height, leaving later operations
+/// with "Empty tree" and no digest. Its private replay cursor is only read
+/// while walking a tree, which a cleared root never reaches. A
 /// verifier whose root is already cleared fails the same way in the crate,
 /// so the order of the two checks does not matter.
 fn perform_one_operation(
     bv: &mut BatchAVLVerifier,
     operation: &Operation,
 ) -> Result<Option<bytes::Bytes>, ()> {
-    if operation_key(operation).len() != bv.get_state().tree.key_length
-        && !crate_key_length_check_only()
+    if operation.key_ref().len() != bv.get_state().tree.key_length && !crate_key_length_check_only()
     {
         let state = bv.state();
         state.tree.root = None;
@@ -390,18 +377,6 @@ pub(crate) fn with_crate_key_length_check<R>(f: impl FnOnce() -> R) -> R {
     }
     let _reset = Reset(CRATE_KEY_LENGTH_CHECK_ONLY.with(|c| c.replace(true)));
     f()
-}
-
-/// The key an operation addresses, borrowed (`Operation::key` clones it).
-fn operation_key(operation: &Operation) -> &[u8] {
-    match operation {
-        Operation::Lookup(key)
-        | Operation::UnknownModification(key)
-        | Operation::Remove(key)
-        | Operation::RemoveIfExists(key) => key,
-        Operation::Insert(kv) | Operation::InsertOrUpdate(kv) | Operation::Update(kv) => &kv.key,
-        Operation::UpdateLongBy(delta) => &delta.key,
-    }
 }
 
 /// Opaque handle to a BatchAVLVerifier from `ergo-avltree`.
@@ -1747,7 +1722,7 @@ mod key_length_tests {
         assert_eq!(before, after, "ops {ops:?}");
     }
 
-    /// Wrong-length keys reaching each of the crate's three checks first:
+    /// Wrong-length keys on both sides of the sentinel boundaries:
     /// not above `-inf` (zeros), not below `+inf` (0xFF), and between the
     /// sentinels but of the wrong length; shorter, longer and empty.
     fn wrong_length_keys() -> Vec<Vec<u8>> {

@@ -117,7 +117,7 @@ impl BatchAVLVerifier {
             .tree
             .root
             .as_ref()
-            .ok_or(anyhow!("Empty tree"))?
+            .ok_or_else(|| anyhow!("Empty tree"))?
             .clone();
         let res = self.return_result_of_one_operation(operation, &root);
         if res.is_err() {
