@@ -118,11 +118,13 @@ confirm that a new binary still accepts the chain the node already holds.
 - `--check-reemission-rules` applies the re-emission spending rules, which come
   from the chain spec and are off by default. Pass it when the node runs with
   them on, as a mining node always does.
-- `--script-sharing` sets how box scripts are read. `on`, the default, shares one
-  parsed script between the boxes that carry it, as the node does. `off` parses
-  every script. `verify` parses every script and compares it with the shared
-  one; the report then gains a `script_sharing` section, and any difference
-  makes the command exit non-zero.
+- `--script-sharing` sets how box scripts are read. `on`, the default, shares
+  parsed scripts between boxes with identical script bytes, as the node does.
+  For eligible version-zero scripts it also reuses a parsed expression when
+  only the segregated constant values change. Each box keeps its own values.
+  `off` parses every script. `verify` parses every script and compares the
+  result with what sharing would have returned. The report then gains a
+  `script_sharing` section, and any difference makes the command exit non-zero.
 
 - It needs the file index. Finish the [upgrade](storage-upgrade.md) first.
   Use `--indexer-db` with the same value as `[indexer] db_filename`

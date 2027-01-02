@@ -7,7 +7,10 @@
 //! A shared script skips the parse, the acceptance gates and the canonical
 //! re-serialization, and allocates nothing for the tree or its bytes.
 //!
-//! Sharing is exact. A script is kept only when its parse depended on
+//! On an exact miss, eligible scripts may reuse a parsed expression with
+//! freshly read constants of the same types (see [`template`]).
+//!
+//! A script is kept only when its parse depended on
 //! nothing but its own bytes and the reader's settings, so that equal leading
 //! bytes under equal settings give an equal parse:
 //!
@@ -21,6 +24,8 @@
 //! What a parse leaves on the reader besides the position (the group elements
 //! it recorded and the variable ids it bound) is kept with the script and put
 //! back on the reader each time it is shared.
+
+mod template;
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
@@ -125,7 +130,17 @@ fn read_box_script_in(
         // Never kept (see `is_p2pk`), so not looked up either.
         return parse_box_script(r).map(|(script, _)| script);
     }
-    let shared = kept.lookup(&settings, rest);
+    let mut shared = kept.lookup(&settings, rest);
+    let mut pool = None;
+    if shared.is_none() {
+        pool = template::Pool::read(kept, &settings, rest);
+        if let Some(pool) = &mut pool {
+            shared = pool.instantiate(kept, settings, rest);
+            if let (ScriptSharing::On, Some(instance)) = (mode, &shared) {
+                pool.keep_instance(kept, instance);
+            }
+        }
+    }
     if mode == ScriptSharing::On {
         if let Some(shared) = shared {
             shared.put_on(r, start);
@@ -182,7 +197,10 @@ fn read_box_script_in(
     if let Some(shared) = shared {
         compare(&shared, &script, &before, r, start);
     } else if let Some(parsed) = parsed {
-        kept.keep(settings, parsed);
+        let script = kept.keep(settings, parsed);
+        if let Some(pool) = pool {
+            pool.remember(kept, &script);
+        }
     }
     Ok(script)
 }
@@ -456,6 +474,10 @@ fn compare(shared: &Shared, script: &BoxScript, before: &Before, r: &VlqReader, 
         "the parsed tree differs"
     } else if script.canonical_bytes != shared.canonical_bytes {
         "the canonical bytes differ"
+    } else if script.tree.has_deserialize.get() != shared.tree.has_deserialize.get()
+        || script.tree.read_types.get() != shared.tree.read_types.get()
+    {
+        "the reader metadata differs"
     } else if group_elements != &shared.group_elements[..] {
         "the recorded group elements differ"
     } else if r.val_bindings() != expected_bound.as_ref() {
@@ -534,6 +556,7 @@ struct Kept {
     /// Keyed per process, so no peer can choose scripts that collide.
     hasher: RandomState,
     parts: [RwLock<Part>; PARTS],
+    templates: template::Templates,
 }
 
 fn kept() -> &'static Kept {
@@ -546,6 +569,7 @@ impl Kept {
         Self {
             hasher: RandomState::new(),
             parts: std::array::from_fn(|_| RwLock::new(Part::default())),
+            templates: template::Templates::new(),
         }
     }
 
@@ -580,11 +604,28 @@ impl Kept {
     }
 
     /// Keep a parsed script for the boxes that follow.
-    fn keep(&self, settings: Settings, parsed: Parsed) {
-        if parsed.bytes.len() > PART_BYTES {
+    fn keep(&self, settings: Settings, parsed: Parsed) -> Arc<Shared> {
+        let script = Arc::new(Shared {
+            settings,
+            bytes: parsed.bytes,
+            tree: parsed.tree,
+            canonical_bytes: parsed.canonical_bytes,
+            group_elements: parsed.group_elements,
+            bound: parsed.bound,
+            bound_types: parsed.bound_types,
+            binding_writes: parsed.binding_writes,
+            used: AtomicBool::new(false),
+        });
+        self.keep_shared(&script);
+        script
+    }
+
+    fn keep_shared(&self, script: &Arc<Shared>) {
+        let settings = script.settings;
+        if !(PREFIX_BYTES..=PART_BYTES).contains(&script.bytes.len()) {
             return;
         }
-        let hash = self.hash(&settings, &parsed.bytes[..PREFIX_BYTES]);
+        let hash = self.hash(&settings, &script.bytes[..PREFIX_BYTES]);
         let mut part = self
             .part(hash)
             .write()
@@ -593,7 +634,7 @@ impl Kept {
         let same_prefix = part.by_prefix.entry(hash).or_default();
         if same_prefix
             .iter()
-            .any(|shared| shared.settings == settings && shared.bytes == parsed.bytes)
+            .any(|shared| shared.settings == settings && shared.bytes == script.bytes)
         {
             return;
         }
@@ -613,19 +654,8 @@ impl Kept {
             part.bytes -= removed.bytes.len();
         }
         part.scripts += 1;
-        part.bytes += parsed.bytes.len();
-        same_prefix.push(Arc::new(Shared {
-            settings,
-            bytes: parsed.bytes,
-            tree: parsed.tree,
-            canonical_bytes: parsed.canonical_bytes,
-            group_elements: parsed.group_elements,
-            bound: parsed.bound,
-            bound_types: parsed.bound_types,
-            binding_writes: parsed.binding_writes,
-            // Not until a box after this one shares it.
-            used: AtomicBool::new(false),
-        }));
+        part.bytes += script.bytes.len();
+        same_prefix.push(Arc::clone(script));
         // Make room: scripts not used since the last pass go first, and every
         // script passed over loses its mark, so a second pass always finishes.
         let newest = same_prefix.last().map(Arc::as_ptr);
@@ -729,6 +759,176 @@ mod tests {
             bound_types: None,
             binding_writes: 0,
         }
+    }
+
+    // A v0 mining reward contract. The delay and public key are the two
+    // constants. The expression compares HEIGHT with SELF's creation height.
+    fn reward(delay: i32, key: &[u8; 33]) -> Vec<u8> {
+        let mut script = ergo_primitives::writer::VlqWriter::new();
+        script.put_bytes(&[0x10, 0x02, 0x04]);
+        script.put_i32(delay);
+        script.put_bytes(&[0x08, 0xcd]);
+        script.put_bytes(key);
+        script.put_bytes(&hex::decode("ea02d192a39a8cc7a70173007301").unwrap());
+        script.result()
+    }
+
+    fn template_hit(kept: &Kept, script: &[u8], settings: Settings) -> bool {
+        template::Pool::read(kept, &settings, script)
+            .and_then(|mut pool| pool.instantiate(kept, settings, script))
+            .is_some()
+    }
+
+    fn compare_reads(kept: &Kept, script: &[u8]) -> BoxScript {
+        let candidate = candidate_bytes(1, script);
+        let reader = || {
+            let mut r = at_script(&candidate);
+            r.bind_val(77);
+            r.record_group_element(KEY);
+            r.replace_was_deserialize(true);
+            r
+        };
+        let mut parsing = reader();
+        let exact = read(ScriptSharing::Off, kept, &mut parsing);
+        let mut sharing = reader();
+        let reused = read(ScriptSharing::On, kept, &mut sharing);
+        assert_eq!(reused.bytes.as_ref(), script);
+        assert_eq!(reused.tree, exact.tree);
+        assert_eq!(
+            reused.tree.has_deserialize.get(),
+            exact.tree.has_deserialize.get()
+        );
+        assert_eq!(reused.tree.read_types.get(), exact.tree.read_types.get());
+        assert_eq!(reused.canonical_bytes, exact.canonical_bytes);
+        assert_eq!(sharing.position(), parsing.position());
+        assert_eq!(sharing.group_elements(), parsing.group_elements());
+        assert_eq!(sharing.val_bindings(), parsing.val_bindings());
+        assert_eq!(reader_types(&sharing), reader_types(&parsing));
+        assert_eq!(sharing.binding_writes(), parsing.binding_writes());
+        assert_eq!(sharing.scala_level(), parsing.scala_level());
+        assert_eq!(
+            sharing.replace_was_deserialize(false),
+            parsing.replace_was_deserialize(false)
+        );
+        assert_eq!(sharing.get_u32_exact().unwrap(), 0);
+        reused
+    }
+
+    #[test]
+    fn changing_constants_reuses_the_expression_and_only_the_current_points() {
+        let kept = Kept::new();
+        let a = compare_reads(&kept, &reward(720, &KEY));
+        let mut opposite_key = KEY;
+        opposite_key[0] = 3;
+        let b = reward(1, &opposite_key);
+        // The VLQ shrank by a byte and the new key has the opposite parity.
+        assert_eq!(a.bytes.len(), b.len() + 1);
+        assert!(kept.lookup(&settings(), &b).is_none());
+        assert!(template_hit(&kept, &b, settings()));
+        let compared = script_sharing_report().compared;
+        read(
+            ScriptSharing::Verify,
+            &kept,
+            &mut at_script(&candidate_bytes(1, &b)),
+        );
+        let report = script_sharing_report();
+        assert!(report.compared > compared);
+        assert_eq!(report.differences, 0, "{:?}", report.first_difference);
+
+        let instance = compare_reads(&kept, &b);
+        assert_eq!(a.tree.body, instance.tree.body);
+        assert_ne!(a.tree.constants, instance.tree.constants);
+        let exact = kept.lookup(&settings(), &b).unwrap();
+        assert_eq!(&*exact.group_elements, &[opposite_key]);
+        assert!(Arc::ptr_eq(&exact.tree, &instance.tree));
+        assert_eq!(
+            a.tree.constants[0].1,
+            crate::sigma_value::SigmaValue::Int(720)
+        );
+    }
+
+    #[test]
+    fn pooled_and_inline_points_and_bindings_survive_many_instances() {
+        let kept = Kept::new();
+        // { val v1 = proveDlog(inlineKey); sigmaAnd(v1, placeholder1) }
+        let mut script = vec![0x10, 2, 0x0e, 32];
+        script.extend_from_slice(&[0; 32]);
+        script.extend_from_slice(&[0x08, 0xcd]);
+        script.extend_from_slice(&KEY);
+        script.extend_from_slice(&[0xd8, 1, 0xd6, 1, 0x08, 0xcd]);
+        script.extend_from_slice(&KEY);
+        script.extend_from_slice(&[0xea, 2, 0x72, 1, 0x73, 1]);
+
+        for tag in 0..64 {
+            script[20] = tag;
+            script[38] = 2 + (tag & 1);
+            if tag != 0 {
+                assert!(template_hit(&kept, &script, settings()));
+            }
+            compare_reads(&kept, &script);
+            let exact = kept.lookup(&settings(), &script).unwrap();
+            assert_eq!(&*exact.bound, &[1]);
+            assert_eq!(exact.group_elements[0], script[38..71]);
+            assert_eq!(exact.group_elements[1], KEY);
+        }
+    }
+
+    #[test]
+    fn template_requires_full_body_types_settings_and_canonical_pool() {
+        let kept = Kept::new();
+        let base = reward(720, &KEY);
+        compare_reads(&kept, &base);
+        let changed = reward(719, &KEY);
+        assert!(template_hit(&kept, &changed, settings()));
+        assert!(!template_hit(
+            &kept,
+            &changed,
+            Settings {
+                trusted: true,
+                ..settings()
+            }
+        ));
+        assert!(!template_hit(
+            &kept,
+            &changed,
+            Settings {
+                activated_script_version: Some(3),
+                ..settings()
+            }
+        ));
+
+        let mut wrong_type = changed.clone();
+        wrong_type[2] = 5; // SLong with the same value bytes
+        assert!(!template_hit(&kept, &wrong_type, settings()));
+        let mut wrong_body = changed.clone();
+        *wrong_body.last_mut().unwrap() = 2; // same prefix but missing placeholder
+        assert!(!template_hit(&kept, &wrong_body, settings()));
+        let mut bad_key = changed.clone();
+        bad_key[7] = 5;
+        assert!(!template_hit(&kept, &bad_key, settings()));
+        for script in [&wrong_body, &bad_key] {
+            let bytes = candidate_bytes(1, script);
+            for mode in [ScriptSharing::Off, ScriptSharing::On] {
+                assert!(read_box_script_in(mode, &kept, &mut at_script(&bytes)).is_err());
+            }
+        }
+        for end in 0..changed.len() {
+            assert!(!template_hit(&kept, &changed[..end], settings()));
+        }
+        let mut noncanonical = changed.clone();
+        noncanonical[7] = 0; // identity with a nonzero tail
+        assert!(!template_hit(&kept, &noncanonical, settings()));
+        assert!(compare_reads(&kept, &noncanonical)
+            .canonical_bytes
+            .unwrap()
+            .is_some());
+        let mut overlong = reward(1, &KEY);
+        overlong.splice(3..4, [0x82, 0x00]);
+        assert!(!template_hit(&kept, &overlong, settings()));
+        assert!(compare_reads(&kept, &overlong)
+            .canonical_bytes
+            .unwrap()
+            .is_some());
     }
 
     // ----- happy path -----
