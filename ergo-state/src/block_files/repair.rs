@@ -118,6 +118,15 @@ fn repair_dictionary(
     if hex::encode(meta.dictionary) == BUILTIN_HASH {
         return builtin();
     }
+    // An old store may have just one active file and a damaged prefix.
+    // Retain the original bytes for this case, without preparing a second
+    // dictionary during ordinary operation.
+    let previous = include_bytes!("mainnet-0.20.dict");
+    if hash(previous) == meta.dictionary {
+        return Ok(Arc::new(decode(Dictionary::new(
+            previous.as_slice().into(),
+        ))?));
+    }
     for (&number, info) in infos {
         let path = dir.join(info.stream.name(number));
         let file = File::open(&path).at(&path, "open dictionary copy")?;

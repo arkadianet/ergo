@@ -109,6 +109,12 @@ content. If the catalog has no files, a writer may choose a new dictionary
 when publishing the next file. Change the store hash in that transaction
 and keep the number sequence. With any files present the hash is fixed.
 
+New stores use a 112 KiB dictionary trained on transactions and extensions
+from mainnet versions 1 through 4. Existing stores continue to read and
+append with their original dictionary. Offline repair retains the 0.20
+dictionary in case the only active prefix needs reconstruction. See the
+[measurements and training procedure](storage-format-compression.md).
+
 ### Frames
 
 The first frame starts at the end of the prefix padding. Subsequent frames
@@ -133,9 +139,11 @@ outside the committed data. A frame never crosses a file boundary.
 | 32+52K | Stored payload | `[S]` |
 
 The exact frame length is `32 + 52*K + S`. **Readers accept every size
-within these bounds.** The current writing targets of 64 KiB for stream 1
-and 128 KiB for stream 2 are policy. They may change between frames in
-one file. Neither target is needed for decoding or locating a frame.
+within these bounds.** Writers currently use Zstd level 3, targeting 64 KiB
+for stream 1 and 128 KiB for stream 2. The same targets apply during sync,
+conversion and tip writes. Flush at batch end and after each AD proof.
+Targets are writer policy and may change between frames in one file.
+Neither target is needed for decoding or locating a frame.
 
 Codec 0 requires `S = U`. Codec 1 is exactly one standard Zstd frame using
 the file dictionary. Require the **exact** decoded window size, including

@@ -166,6 +166,57 @@ fn a_damaged_active_frame_cannot_become_its_own_parity_reference() -> Result<()>
 }
 
 #[test]
+fn previous_dictionary_survives_prefix_repair_reopen_and_rollover() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("state.redb");
+    let (db, files) = attach(&path);
+    assert_eq!(files.dictionary.hash(), hash(BUILTIN));
+
+    // Seed an empty store as 0.20 would, before publishing its first file.
+    let previous = include_bytes!("../mainnet-0.20.dict");
+    let mut old = Arc::try_unwrap(files).unwrap();
+    old.dictionary = Arc::new(Dictionary::new(previous.as_slice().into()).unwrap());
+    let tx = crate::begin_write_qr(&db)?;
+    let mut meta = catalog::meta(&tx)?.unwrap();
+    meta.dictionary = old.dictionary.hash();
+    assert_eq!(
+        hex::encode(meta.dictionary),
+        "b1f0a5b28a03848b31a7c81a116de78bad07278c5fa1885ed32f2e16d7556b24"
+    );
+    tx.open_table(STATE_META)?
+        .insert(META, meta.encode().unwrap().as_slice())?;
+    tx.commit()?;
+    let body = &previous[32_768..49_152];
+    apply(&db, &old, &[section(1, 102, 1, body)])?;
+    let file = old.dir.join(Stream::Body.name(1));
+    drop(old);
+
+    let original = std::fs::read(&file).unwrap();
+    let mut damaged = original.clone();
+    damaged[4096] ^= 1;
+    std::fs::write(&file, damaged).unwrap();
+    assert!(BlockFiles::attach(&db, &path).is_err());
+    crate::maintenance::repair_block_files(&path, &db.begin_read()?, || Ok(()))?;
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+
+    let files = BlockFiles::attach(&db, &path)?;
+    assert_eq!(files.dictionary.hash(), meta.dictionary);
+    power::rollover(&db, Stream::Body);
+    apply(&db, &files, &[section(2, 102, 2, body)])?;
+    drop(files);
+    let read = db.begin_read()?;
+    let offline = BlockFiles::offline(&read, &path)?.unwrap();
+    assert_eq!(catalog::meta(&read)?.unwrap().dictionary, meta.dictionary);
+    for id in [1, 2] {
+        assert_eq!(
+            sections::read_with(&read, Some(&offline), &[id; 32])?.unwrap(),
+            body
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn offline_recovery_requires_intact_frames_to_restore_dictionary_and_end_padding() -> Result<()> {
     use crate::maintenance::{inspect_block_files, repair_block_files};
     let dir = tempdir().unwrap();

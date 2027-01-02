@@ -314,3 +314,66 @@ including those for tags 25 and 26, unless the interval starts at
 height 1. In that case discard all remaining removals. Merges preserve
 history in number order and never copy whole boxes, transactions or
 spending proofs.
+
+## Sealed index compression experiment (2027-01-02)
+
+**Keep version 1.** Compressing one page at a time saved 1.28 GB but
+raised warm p95 latency by 38% for run lookups and nearly tripled it
+for directory lookups. Grouping 16 pages saved another 0.19 GB and made
+both lookups slower still. The OS can cache compressed bytes, but each
+read of a compressed page still has to decode its group.
+
+The mainnet snapshot at generation 6,681 covered heights 1 through
+1,950,720. Its 3,810 directories and seven runs occupied 5.31 GB of the
+21.72 GB allocated to block files, index, state tree and state database.
+These allocated sizes cover just the sealed files named in the manifest.
+
+| Layout | Runs (GB) | Directories (GB) | Total (GB) | Saved |
+| --- | ---: | ---: | ---: | ---: |
+| Version 1 | 4.304 | 1.006 | 5.310 | — |
+| Zstd 3, 4 KiB | 3.185 | 0.844 | 4.030 | 24.1% |
+| Zstd 3, 64 KiB | 3.034 | 0.804 | 3.838 | 27.7% |
+
+Warm p50/p95 in microseconds and peak RSS of the read benchmark are
+medians across three processes per row. The reference row uses the
+`perf/lean-node-0200` run reader (`959a7a6a0ede`) in the same harness.
+Directory code was identical. Both prototypes used the merged reader
+(`faeb3b24aba1`).
+
+| Reader | Run hit | Directory hit | Open directory and read | Peak RSS (KiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Lean reference | 13.95/20.11 | 2.90/6.50 | 14.57/18.57 | 5,516 |
+| Merged, version 1 | 11.89/17.31 | 3.04/6.88 | 14.76/20.30 | 5,520 |
+| Zstd 3, 4 KiB | 18.85/23.96 | 9.22/19.23 | 22.35/33.08 | 5,692 |
+| Zstd 3, 64 KiB | 71.40/95.16 | 60.39/115.99 | 90.39/161.49 | 5,936 |
+
+### Measurement method
+
+The prototype checked the original seals and repacked the files in a
+separate directory. It left headers, locators and branch pages directly
+addressable. It grouped consecutive directory record pages or run leaf
+and overflow pages into independent Zstd 1.6.0 level 3 frames of one or 16
+pages. A group that did not shrink stayed literal. Each file had four
+extra `u32` fields in its header and a `u64` byte offset per group plus an
+end offset. Sizes include this table, final page padding and a fresh seal
+over the physical pages.
+
+Sealed reads use positional I/O through the OS page cache. The 4 MiB
+redb cache is for unsealed layers. The prototype read two adjacent offsets
+and the selected group, reused a decoder and bounded scratch buffers,
+then checked the requested page as usual. It retained no decoded pages
+between calls.
+
+For the warm read test, use a release build pinned to one logical CPU
+(Ryzen 9 5950X, Linux). Iterate runs in manifest order. Draw 2,048 record
+ranks per run with replacement and fetch the keys from the original
+files before timing `Run::get`. Then select directory numbers
+`floor(i * 3810 / 128)` for `0 <= i < 128` and draw 32 heights per
+directory. Time `Directory::get` on open directories and separately
+include opening the file and loading its locators. The draws use one
+xorshift64 stream seeded with 42, with successive shifts left 13, right
+7 and left 17, reduced modulo the record count or 512. Check the results
+against the original records. After one warm-up pass, four measured
+passes give 57,344 run hits and 16,384 calls per directory test per
+process. These timings measure storage calls and exclude HTTP and block
+body reads.

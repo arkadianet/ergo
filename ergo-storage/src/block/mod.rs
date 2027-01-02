@@ -84,3 +84,6 @@ pub struct Section {
     pub height: u32,
     pub length: u32,
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod benchmark;
