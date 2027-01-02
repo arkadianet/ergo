@@ -50,8 +50,8 @@ pub const CHUNK_SILENCE_LIMIT: Duration = Duration::from_secs(15 * 60);
 ///
 /// **Eligibility filtering is the caller's responsibility.** This
 /// reducer accepts any peer the caller pairs with a request; the
-/// integration layer must ensure that peer is in the quorum-voter
-/// set for the selected `(height, manifest_id)`.
+/// integration layer chooses suppliers only after verifying the
+/// selected manifest and binds each request to one supplier.
 pub struct ChunkAssembly {
     /// All expected chunk subtree IDs. Order is preserved from the
     /// manifest DFS so the integration layer can fan out in the
@@ -221,22 +221,25 @@ impl ChunkAssembly {
     /// the queue via `next_to_request`). Idempotent if no slots
     /// are stale.
     pub fn check_timeouts(&mut self, now: Instant) -> Vec<Digest32> {
-        if self.consumed {
-            return Vec::new();
-        }
-        let stale: Vec<Digest32> = self
-            .inflight
-            .iter()
-            .filter_map(|(id, req)| {
+        self.take_timed_out_requests(now)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// Return the previous owner alongside each freed ID so the next
+    /// attempt can avoid that socket. Bounded by MAX_INFLIGHT_CHUNKS.
+    pub fn take_timed_out_requests(&mut self, now: Instant) -> Vec<(Digest32, PeerId)> {
+        let mut stale = Vec::new();
+        if !self.consumed {
+            self.inflight.retain(|id, req| {
                 if now.duration_since(req.requested_at) >= CHUNK_REQUEST_TIMEOUT {
-                    Some(*id)
+                    stale.push((*id, req.peer));
+                    false
                 } else {
-                    None
+                    true
                 }
-            })
-            .collect();
-        for id in &stale {
-            self.inflight.remove(id);
+            });
         }
         stale
     }

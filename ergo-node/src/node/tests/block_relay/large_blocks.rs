@@ -228,7 +228,7 @@ impl SlowSync {
                 let (outbound_tx, requests) =
                     crate::peer_loop::outbound::channel(crate::peer_loop::outbound::MAX_MESSAGES);
                 node.registry.peers.get_mut(&addr).unwrap().outbound_tx = outbound_tx;
-                let (received, _) = node.peer_manager.get(&addr).unwrap().byte_counters();
+                let received = node.peer_manager.get(&addr).unwrap().progress_counter();
                 Supplier {
                     addr,
                     requests,

@@ -43,11 +43,8 @@ impl SyncExecutor {
     /// *capable* peer. Called every sync tick; acts only when a section is actually
     /// stuck.
     ///
-    /// Hedge peers come from `block_section_capable_peers` (full archive), not
-    /// the broader `eligible_download_peers`: capability is the hard filter,
-    /// so we never reassign a section to a peer that can't serve it. That set
-    /// prefers non-delivery-degraded archive peers but falls back to degraded
-    /// archive peers rather than route sections to incapable peers.
+    /// Legacy hedges still use the archive set. A verified history anchor
+    /// lets a suffix holder participate at covered heights only.
     pub fn check_hol_hedges(
         &mut self,
         best_full_block_height: u32,
@@ -56,8 +53,23 @@ impl SyncExecutor {
         now: Instant,
     ) -> Vec<Action> {
         let peers = peer_mgr.block_section_capable_peers(now);
+        let suffixes = if coordinator.has_history_ranges() {
+            peer_mgr
+                .eligible_download_peers(now)
+                .into_iter()
+                .filter(|p| !peers.contains(p))
+                .collect()
+        } else {
+            Vec::new()
+        };
         note_dialed_peers(coordinator, peer_mgr);
-        coordinator.check_hol_hedges(best_full_block_height, HOL_HEDGE_THRESHOLD, now, &peers)
+        coordinator.check_hol_hedges_with_suffixes(
+            best_full_block_height,
+            HOL_HEDGE_THRESHOLD,
+            now,
+            &peers,
+            &suffixes,
+        )
     }
 
     /// Handle peer disconnection: cancel requests and re-request from alternatives.
@@ -102,10 +114,9 @@ impl SyncExecutor {
         let peers: Vec<PeerId> = if archive_peers.is_empty() {
             eligible
         } else {
-            // Archive peers first (they're guaranteed to have the
-            // data), then everyone else (best-effort, may still
-            // succeed for Mode 2 / Mode 3 peers that retain enough
-            // history).
+            // Archive mode is the legacy preference. The coordinator
+            // refines it for each section, since even an archive may
+            // serve only a recent suffix of AD proofs.
             let mut combined = archive_peers;
             for p in eligible {
                 if !combined.contains(&p) {

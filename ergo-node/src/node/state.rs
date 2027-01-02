@@ -33,18 +33,21 @@ use super::snapshot_state;
 // ---- Peer registry ----
 
 pub(crate) struct PeerRuntime {
+    pub(super) extensions: super::extensions::PeerExtensions,
     pub(super) sync_version: SyncVersion,
     pub(super) outbound_tx: crate::peer_loop::outbound::Sender,
 }
 
 pub(crate) struct PeerRegistry {
     pub(super) peers: HashMap<PeerId, PeerRuntime>,
+    pub(super) header_work: super::header_ranges::WorkWindow,
 }
 
 impl PeerRegistry {
     pub(super) fn new() -> Self {
         Self {
             peers: HashMap::new(),
+            header_work: Default::default(),
         }
     }
 

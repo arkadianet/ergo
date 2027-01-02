@@ -5,6 +5,7 @@
 
 use std::time::{Duration, Instant};
 
+use ergo_p2p::extensions::ExtensionMessage;
 use ergo_p2p::message;
 use ergo_p2p::peer::{PeerId, Penalty, PenaltyOutcome};
 use ergo_sync::coordinator::Action;
@@ -292,47 +293,6 @@ pub(super) fn flush_actions(state: &mut NodeState, mut actions: Vec<Action>) {
     let mut req_msg_count: u32 = 0;
     let mut req_id_count: u32 = 0;
     let mut batch_peer_set: std::collections::BTreeSet<std::net::SocketAddr> = Default::default();
-    for action in &actions {
-        if let Action::SendToPeer {
-            peer,
-            code,
-            payload,
-        } = action
-        {
-            if *code == message::CODE_REQUEST_MODIFIER {
-                req_msg_count += 1;
-                batch_peer_set.insert(*peer);
-                if let Ok(inv) = message::deserialize_inv(payload) {
-                    req_id_count += inv.ids.len() as u32;
-                    state
-                        .coordinator
-                        .delivery_mut()
-                        .note_sent_at(inv.type_id, &inv.ids, peer, now);
-                }
-            }
-        }
-    }
-    if req_msg_count > 0 {
-        state.req_messages_total += req_msg_count as u64;
-        state.req_ids_total += req_id_count as u64;
-        let n_peers = batch_peer_set.len();
-        if n_peers == 1 {
-            let p = batch_peer_set.iter().next().unwrap();
-            debug!(
-                msgs = req_msg_count,
-                ids = req_id_count,
-                peer = %p,
-                "GetData",
-            );
-        } else if n_peers > 1 {
-            debug!(
-                msgs = req_msg_count,
-                ids = req_id_count,
-                peers = n_peers,
-                "GetData (multi-peer)",
-            );
-        }
-    }
     for action in actions {
         match action {
             #[allow(clippy::collapsible_match)]
@@ -342,15 +302,29 @@ pub(super) fn flush_actions(state: &mut NodeState, mut actions: Vec<Action>) {
                 payload,
             } => {
                 if code == message::CODE_SYNC_INFO
-                    && super::sync_helpers::popow_blocks_sync_info(state)
+                    && (super::sync_helpers::popow_blocks_sync_info(state)
+                        || super::header_ranges::waiting(state, &peer))
                 {
                     continue;
                 }
-                // Negative branch only — the failure path runs all
-                // the recovery work; collapsing into a match guard
-                // would require an explicit empty arm for the
-                // success case.
-                if !send_to_peer(state, &peer, code, payload) {
+                let sent = if code == message::CODE_REQUEST_MODIFIER {
+                    req_msg_count += 1;
+                    batch_peer_set.insert(peer);
+                    let inv = message::deserialize_inv(&payload).ok();
+                    if let Some(inv) = &inv {
+                        req_id_count += inv.ids.len() as u32;
+                        state.coordinator.delivery_mut().note_sent_at(
+                            inv.type_id,
+                            &inv.ids,
+                            &peer,
+                            now,
+                        );
+                    }
+                    send_request(state, peer, inv, payload)
+                } else {
+                    send_to_peer(state, &peer, code, payload)
+                };
+                if !sent {
                     // Channel full → disconnect + flush recovery actions
                     let disc_actions = state.executor.on_peer_disconnected(
                         &peer,
@@ -382,6 +356,56 @@ pub(super) fn flush_actions(state: &mut NodeState, mut actions: Vec<Action>) {
             _ => {} // ValidateHeader, PersistSection, AssembleBlock handled by executor
         }
     }
+    if req_msg_count > 0 {
+        state.req_messages_total += req_msg_count as u64;
+        state.req_ids_total += req_id_count as u64;
+        let n_peers = batch_peer_set.len();
+        if n_peers == 1 {
+            let p = batch_peer_set.iter().next().unwrap();
+            debug!(
+                msgs = req_msg_count,
+                ids = req_id_count,
+                peer = %p,
+                "GetData",
+            );
+        } else if n_peers > 1 {
+            debug!(
+                msgs = req_msg_count,
+                ids = req_id_count,
+                peers = n_peers,
+                "GetData (multi-peer)",
+            );
+        }
+    }
+}
+
+/// Assign tags in FIFO dispatch order, after ordinary delivery registration.
+/// No tag is needed for headers, transactions, or an untracked request.
+fn send_request(
+    state: &mut NodeState,
+    peer: PeerId,
+    inv: Option<ergo_p2p::types::InvData>,
+    payload: Vec<u8>,
+) -> bool {
+    let Some(runtime) = state.registry.peers.get(&peer) else {
+        return false;
+    };
+    if let Some(inv) = inv.filter(|_| runtime.extensions.agreed.section_declines) {
+        if let Some(tag) = state
+            .coordinator
+            .tag_section_request(peer, inv.type_id, &inv.ids)
+        {
+            return runtime
+                .outbound_tx
+                .try_send_extension(ExtensionMessage::GetSections {
+                    tag,
+                    modifier_type: inv.type_id,
+                    ids: inv.ids,
+                })
+                .is_ok();
+        }
+    }
+    send_to_peer(state, &peer, message::CODE_REQUEST_MODIFIER, payload)
 }
 
 pub(super) fn penalize_peer(state: &mut NodeState, peer: PeerId, penalty: Penalty, now: Instant) {
@@ -435,6 +459,7 @@ pub(super) fn cleanup_banned_ip(state: &mut NodeState, ip: std::net::IpAddr, now
 
 pub(super) fn cleanup_disconnected_peer(state: &mut NodeState, peer: &PeerId) {
     state.registry.remove(peer);
+    state.coordinator.forget_extensions(peer);
     state.mempool.on_peer_disconnected(peer);
     state.throttle.forget_peer(peer);
     state.chunks_asked.remove(peer);

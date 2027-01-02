@@ -572,6 +572,7 @@ fn remote_blocks_real_catch_up_flush_announces_only_near_tip() {
     state.registry.peers.insert(
         test_peer(),
         super::super::state::PeerRuntime {
+            extensions: Default::default(),
             sync_version: SyncVersion::V2,
             outbound_tx: tx,
         },
@@ -633,6 +634,7 @@ fn remote_blocks_catch_up_only_tip_window_fits_queue() {
     state.registry.peers.insert(
         test_peer(),
         super::super::state::PeerRuntime {
+            extensions: Default::default(),
             sync_version: SyncVersion::V2,
             outbound_tx: tx,
         },

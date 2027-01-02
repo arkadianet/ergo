@@ -117,23 +117,33 @@ pub(crate) fn decoded_len(payload: &[u8]) -> Option<usize> {
     if !fits(payload.len(), len) {
         return None;
     }
-    let FrameHeaderStatus::Complete(header) =
-        zstd_safe::get_frame_header(&payload[PREFIX..]).ok()?
-    else {
+    checked_frame_header(&payload[PREFIX..], len, MAX_DECODED)?;
+    Some(len)
+}
+
+/// Shared wire requirements for block sections and header pages. Inspect
+/// only the bounded Zstd prefix before admitting any decompression work.
+pub(crate) fn checked_frame_header(frame: &[u8], len: usize, max_window: usize) -> Option<()> {
+    let FrameHeaderStatus::Complete(header) = zstd_safe::get_frame_header(frame).ok()? else {
         return None;
     };
     (header.frameType == FrameType::ZSTD_frame
         && header.dictID == 0
         && header.checksumFlag == 1
         && header.frameContentSize == len as u64
-        && header.windowSize <= MAX_DECODED as u64)
-        .then_some(len)
+        && header.windowSize <= max_window as u64)
+        .then_some(())
 }
 
 /// Called on a bounded worker after charging both input and output.
 pub(crate) fn decode(payload: &[u8]) -> Option<Vec<u8>> {
     let len = decoded_len(payload)?;
-    let compressed = payload.get(PREFIX..)?;
+    let output = decompress_single(payload.get(PREFIX..)?, len)?;
+    eligible(&output).then_some(output)
+}
+
+/// The caller checks the header and bounds `len` before allocating.
+pub(crate) fn decompress_single(compressed: &[u8], len: usize) -> Option<Vec<u8>> {
     if zstd_safe::find_frame_compressed_size(compressed) != Ok(compressed.len()) {
         return None;
     }
@@ -141,7 +151,17 @@ pub(crate) fn decode(payload: &[u8]) -> Option<Vec<u8>> {
     DECOMPRESSORS
         .run(|decoder| decoder.decompress_to_buffer(compressed, &mut output))
         .ok()?;
-    (output.len() == len && eligible(&output)).then_some(output)
+    (output.len() == len).then_some(output)
+}
+
+/// Header pages use a separate prefix and bound their destination by the
+/// savings relative to a plain page. Share the level-1, checksummed pool.
+pub(crate) fn compress_frame(payload: &[u8], max_encoded: usize) -> Option<Vec<u8>> {
+    let mut frame = Vec::with_capacity(max_encoded);
+    COMPRESSORS
+        .run(|c| c.compress_to_buffer(payload, &mut frame))
+        .ok()?;
+    Some(frame)
 }
 
 #[cfg(test)]
@@ -208,6 +228,22 @@ mod tests {
             let decoded = decoders.run(|d| d.decompress(&frame, raw.len())).unwrap();
             assert_eq!(decoded, raw);
         }
+    }
+
+    #[test]
+    fn draft_mainnet_bulk_vector_decodes_to_the_exact_standard_payload() {
+        use crate::framing::{deserialize_frame, MAINNET_MAGIC};
+        // Produced independently with libzstd. Other encoders may choose
+        // different block boundaries and still decode to the same bytes.
+        let wire = hex::decode(concat!(
+            "01000204780000002bc73cfe50",
+            "01010000184628b52ffd644617bd0000506602018020a5028010bb041000fcffd35cfefba319024116980c"
+        ))
+        .unwrap();
+        let (frame, used) = deserialize_frame(&MAINNET_MAGIC, &wire).unwrap().unwrap();
+        assert_eq!(used, wire.len());
+        assert_eq!(frame.code, crate::message::CODE_P2P_EXTENSION);
+        assert_eq!(decode(&frame.payload), Some(reply(102)));
     }
 
     #[test]

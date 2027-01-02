@@ -169,6 +169,8 @@ const ARRIVING_BYTES: u64 = 32 * 1024;
 pub(super) fn handle_sync_tick_at(state: &mut NodeState, now: Instant) {
     let tick_started = Instant::now();
     maybe_emit_gauges(state, now);
+    super::extensions::tick(state, now);
+    super::header_ranges::expire(state, now);
     match state.store.repair_block_files(now) {
         Ok(sections) if !sections.is_empty() => {
             let requests = state.executor.request_block_repair(
@@ -474,6 +476,9 @@ pub(super) fn handle_sync_tick_at(state: &mut NodeState, now: Instant) {
             .filter(|(addr, _)| selected.contains(addr))
             .collect();
         for (peer_id, sv) in peer_list {
+            if super::header_ranges::try_request(state, peer_id, now) {
+                continue;
+            }
             // Step C path: if eligible, send a single-anchor V1 SyncInfo
             // (Scala interprets as `Fork`, returns up to 400 novel IDs).
             // Otherwise fall back to the standard tip-tail payload.
@@ -819,9 +824,8 @@ fn drive_manifest_request(state: &mut NodeState, now: Instant) {
 ///   enumerate expected chunk IDs, create the assembly, stash the
 ///   bytes in `state.pending_manifest_bytes` for the eventual
 ///   reconstruction.
-/// Step 2 — drive: check timeouts (frees stalled slots into the
-///   next-request queue), then send `GetUtxoSnapshotChunk` to
-///   round-robin'd quorum voters for each freshly issuable slot.
+/// Step 2 — drive: track supplier silence, release timed-out slots
+///   and rotate chunk requests across eligible suppliers.
 /// Step 3 — complete: when every chunk has arrived, take chunks +
 ///   manifest bytes and run `reconstruct_tree`. Stash the result
 ///   in `state.reconstructed_tree` for 2i.
@@ -837,6 +841,51 @@ fn drive_chunk_download(state: &mut NodeState, now: Instant) {
     );
 }
 
+/// An authenticated manifest fixes the target before any hints are used.
+/// Keep voters and archive fallback, and also admit an eligible suffix
+/// peer that reports serving this height. The preferred prefix excludes
+/// known gaps unless every supplier reports a gap.
+fn chunk_suppliers(state: &NodeState, now: Instant) -> (Vec<PeerId>, usize, bool) {
+    let mut pool = state.snapshot_bootstrap.voters_for_selected_manifest();
+    let voters = pool.len();
+    let mut known: std::collections::HashSet<_> = pool.iter().copied().collect();
+    let allowed = |p: &PeerId| !state.snapshot_bootstrap.supplier_excluded(p);
+    for peer in state.peer_manager.block_section_capable_peers(now) {
+        if allowed(&peer) && known.insert(peer) {
+            pool.push(peer);
+        }
+    }
+    let BootstrapState::ManifestVerified { height, .. } = state.snapshot_bootstrap.state() else {
+        let len = pool.len();
+        return (pool, len, voters > 0);
+    };
+    let coverage = |peer: &PeerId| {
+        state
+            .registry
+            .peers
+            .get(peer)
+            .and_then(|r| r.extensions.snapshot_coverage(height as u32))
+    };
+    for peer in state.peer_manager.eligible_download_peers(now) {
+        if coverage(&peer) == Some(true) && allowed(&peer) && known.insert(peer) {
+            pool.push(peer);
+        }
+    }
+    // Only voters and peers claiming this snapshot advance the silence
+    // clock. An archive fallback alone may never have held the snapshot.
+    let has_supplier = voters > 0 || pool.iter().any(|p| coverage(p) == Some(true));
+    // Stable sorting leaves voters first among otherwise equal candidates.
+    pool[voters..].sort_by_key(|p| coverage(p) != Some(true));
+    pool.sort_by_key(|p| coverage(p) == Some(false));
+    let preferred = pool.partition_point(|p| coverage(p) != Some(false));
+    let preferred = if preferred == 0 {
+        pool.len()
+    } else {
+        preferred
+    };
+    (pool, preferred, has_supplier)
+}
+
 fn drive_chunk_requests(state: &mut NodeState, now: Instant) {
     if !state.utxo_bootstrap_enabled {
         return;
@@ -846,12 +895,10 @@ fn drive_chunk_requests(state: &mut NodeState, now: Instant) {
     }
 
     // Step 1: lazy init.
-    if state.chunk_assembly.is_none()
-        && matches!(
-            state.snapshot_bootstrap.state(),
-            BootstrapState::ManifestVerified { .. }
-        )
-    {
+    if state.chunk_assembly.is_none() {
+        let BootstrapState::ManifestVerified { .. } = state.snapshot_bootstrap.state() else {
+            return;
+        };
         let Some(bytes) = state.snapshot_bootstrap.take_verified_manifest_bytes() else {
             halt_snapshot_bootstrap(
                 state,
@@ -877,22 +924,17 @@ fn drive_chunk_requests(state: &mut NodeState, now: Instant) {
         state.pending_manifest_bytes = Some(bytes);
     }
 
-    if state.chunk_assembly.is_some()
-        && state.reconstructed_tree.is_none()
-        && state.pending_manifest_bytes.is_none()
-    {
+    if state.reconstructed_tree.is_none() && state.pending_manifest_bytes.is_none() {
         halt_snapshot_bootstrap(state, &"chunk assembly is missing its manifest handoff");
         return;
     }
 
-    let has_supplier = !state
-        .snapshot_bootstrap
-        .voters_for_selected_manifest()
-        .is_empty();
-    if state.chunk_assembly.as_mut().is_some_and(|ca| {
-        ca.count_silence(now, has_supplier);
-        ca.is_stalled()
-    }) {
+    let (pool, preferred, has_supplier) = chunk_suppliers(state, now);
+    let Some(ca) = state.chunk_assembly.as_mut() else {
+        return;
+    };
+    ca.count_silence(now, has_supplier);
+    if ca.is_stalled() {
         warn!("Mode 2: no peer sends the chunks of this snapshot; looking for another one");
         state.chunk_assembly = None;
         state.pending_manifest_bytes = None;
@@ -900,50 +942,34 @@ fn drive_chunk_requests(state: &mut NodeState, now: Instant) {
         return;
     }
 
-    // Steps 2 + 3: drive the assembly (split borrows below).
-    let Some(to_request) = state.chunk_assembly.as_mut().map(|ca| {
-        let stale = ca.check_timeouts(now);
-        if !stale.is_empty() {
-            info!(
-                count = stale.len(),
-                "Mode 2: chunk-request slots timed out, re-queued",
-            );
-        }
-        ca.next_to_request()
-    }) else {
-        return;
-    };
+    // Step 2: drive the assembly.
+    let stale = ca.take_timed_out_requests(now);
+    if !stale.is_empty() {
+        info!(
+            count = stale.len(),
+            "Mode 2: chunk-request slots timed out, re-queued",
+        );
+    }
+    let to_request = ca.next_to_request();
 
     if !to_request.is_empty() {
-        // Build the chunk-serving peer pool: voters from the manifest
-        // quorum FIRST (they self-attested to having this snapshot
-        // indexed), then any other connected archive peer as fallback.
-        // Chunks are hash-authenticated via the manifest commitment
-        // (`on_chunk_received` recomputes the subtree label and drops
-        // anything not in the expected set), so trust is irrelevant
-        // for the chunk wire — broadening the pool just spreads load
-        // and survives voter churn during the ~5-15 min download.
-        // Restricting to voters alone deadlocks if voters disconnect:
-        // `try_send` returns false silently, the slot never gets
-        // `mark_requested`, and `next_to_request` re-offers the same
-        // chunk indefinitely.
-        let voters = state.snapshot_bootstrap.voters_for_selected_manifest();
-        let voter_set: std::collections::HashSet<PeerId> = voters.iter().copied().collect();
-        let mut pool: Vec<PeerId> = voters;
-        for p in state.peer_manager.block_section_capable_peers(now) {
-            if !voter_set.contains(&p) && !state.snapshot_bootstrap.supplier_excluded(&p) {
-                pool.push(p);
-            }
-        }
         if pool.is_empty() {
             return;
         }
         let mut sent = 0usize;
         for (i, subtree_id) in to_request.iter().enumerate() {
-            // Rotate through the pool; on a re-queue this hands the
-            // chunk to a different peer than the one that just timed
-            // out, which is the entire point.
-            let peer = pool[i % pool.len()];
+            // A failed claim must not monopolize the final chunk. On a
+            // timeout, move past the previous owner even if this requires
+            // falling back to a peer with an old negative hint.
+            let last = stale
+                .iter()
+                .find(|(id, _)| id == subtree_id)
+                .and_then(|(_, peer)| pool.iter().position(|p| p == peer));
+            let peer = match last {
+                Some(index) if preferred > 1 => pool[(index + 1) % preferred],
+                Some(index) => pool[(index + 1) % pool.len()],
+                None => pool[i % preferred],
+            };
             let payload = message::serialize_get_utxo_chunk(subtree_id.as_bytes());
             if send_to_peer(state, &peer, message::CODE_GET_UTXO_CHUNK, payload) {
                 super::messaging::note_chunk_asked(state, peer);
@@ -2629,6 +2655,143 @@ mod tests {
     }
 
     #[test]
+    fn verified_snapshot_prefers_coverage_but_retries_a_silent_supplier_elsewhere() {
+        use crate::node::extensions::receive_history;
+        use crate::node::tests::{connect_test_peer, make_state};
+        use ergo_p2p::extensions::{HistoryRange, HistoryRanges};
+        use ergo_sync::snapshot_bootstrap::{ChunkAssembly, CHUNK_REQUEST_TIMEOUT};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = make_state(&dir.path().join("state.redb"));
+        let now = std::time::Instant::now();
+        let voter = synthetic_voter(1);
+        let suffix = ([10, 1, 0, 1], 9030).into();
+        let mut old = connect_test_peer(&mut state, voter, now);
+        let mut fresh = connect_test_peer(&mut state, suffix, now);
+        let store = state.store.as_utxo_mut().unwrap();
+        store.initialize_genesis(&[]).unwrap();
+        let anchor_id =
+            ergo_state::test_helpers::recovery_header(store, [0; 32], 1, 257, true, true);
+        let one = HistoryRange::Inclusive { low: 1, high: 1 };
+        for (peer, snapshots) in [(voter, HistoryRange::Empty), (suffix, one)] {
+            state
+                .registry
+                .peers
+                .get_mut(&peer)
+                .unwrap()
+                .extensions
+                .agreed
+                .history_ranges = true;
+            receive_history(
+                &mut state,
+                peer,
+                HistoryRanges {
+                    anchor_height: 1,
+                    anchor_id,
+                    ranges: [one, one, one, one, snapshots],
+                },
+                now,
+            );
+        }
+        assert!(state.snapshot_bootstrap.distinct_votes().is_empty());
+        state.utxo_bootstrap_enabled = true;
+        state.snapshot_bootstrap = verified_bootstrap(1, [0xAA; 32], 1);
+        for p in [2, 3] {
+            state
+                .snapshot_bootstrap
+                .on_peer_disconnect(&synthetic_voter(p));
+        }
+        let chunk = ergo_primitives::digest::Digest32::from_bytes([0xBB; 32]);
+        state.chunk_assembly = Some(ChunkAssembly::new(vec![chunk]));
+        state.pending_manifest_bytes = Some(vec![]);
+        super::drive_chunk_download(&mut state, now);
+        assert_eq!(
+            fresh.try_recv().unwrap().code,
+            ergo_p2p::message::CODE_GET_UTXO_CHUNK
+        );
+        assert!(old.try_recv().is_err());
+        super::drive_chunk_download(&mut state, now + CHUNK_REQUEST_TIMEOUT);
+        assert_eq!(
+            old.try_recv().unwrap().code,
+            ergo_p2p::message::CODE_GET_UTXO_CHUNK
+        );
+        assert!(fresh.try_recv().is_err());
+        assert_eq!(
+            state.snapshot_bootstrap.voters_for_selected_manifest(),
+            [voter]
+        );
+    }
+
+    #[test]
+    fn silent_covered_non_voter_stalls_download_after_voters_disconnect() {
+        use crate::node::extensions::receive_history;
+        use crate::node::tests::{connect_test_peer, make_state};
+        use ergo_p2p::extensions::{HistoryRange, HistoryRanges};
+        use ergo_sync::snapshot_bootstrap::{ChunkAssembly, CHUNK_SILENCE_LIMIT};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = make_state(&dir.path().join("state.redb"));
+        let now = Instant::now();
+        let suffix = ([10, 1, 0, 1], 9030).into();
+        let mut requests = connect_test_peer(&mut state, suffix, now);
+        state
+            .registry
+            .peers
+            .get_mut(&suffix)
+            .unwrap()
+            .extensions
+            .agreed
+            .history_ranges = true;
+        let store = state.store.as_utxo_mut().unwrap();
+        store.initialize_genesis(&[]).unwrap();
+        let hint = HistoryRanges {
+            anchor_height: 1,
+            anchor_id: ergo_state::test_helpers::recovery_header(
+                store, [0; 32], 1, 257, true, true,
+            ),
+            ranges: [HistoryRange::Inclusive { low: 1, high: 1 }; 5],
+        };
+        state.utxo_bootstrap_enabled = true;
+        state.snapshot_bootstrap = verified_bootstrap(1, [0xAA; 32], 1);
+        for p in 1..=3 {
+            state
+                .snapshot_bootstrap
+                .on_peer_disconnect(&synthetic_voter(p));
+        }
+        let chunk = ergo_primitives::digest::Digest32::from_bytes([0xBB; 32]);
+        state.chunk_assembly = Some(ChunkAssembly::new(vec![chunk]));
+        state.pending_manifest_bytes = Some(vec![]);
+
+        // A connected peer with no coverage claim does not start the clock.
+        super::drive_chunk_download(&mut state, now);
+        let start = now + CHUNK_SILENCE_LIMIT;
+        super::drive_chunk_download(&mut state, start);
+        assert!(state.chunk_assembly.is_some());
+        assert!(requests.try_recv().is_err());
+
+        // Keep the claim fresh, but never answer a chunk request.
+        for secs in (0..CHUNK_SILENCE_LIMIT.as_secs()).step_by(120) {
+            let at = start + Duration::from_secs(secs);
+            receive_history(&mut state, suffix, hint, at);
+            super::drive_chunk_download(&mut state, at);
+            assert_eq!(
+                requests.try_recv().unwrap().code,
+                ergo_p2p::message::CODE_GET_UTXO_CHUNK
+            );
+        }
+        let deadline = start + CHUNK_SILENCE_LIMIT;
+        super::drive_chunk_download(&mut state, deadline - Duration::from_millis(1));
+        assert!(state.chunk_assembly.is_some());
+        super::drive_chunk_download(&mut state, deadline);
+        assert!(state.chunk_assembly.is_none());
+        assert!(state.pending_manifest_bytes.is_none());
+        // No votes remain. Discovery can start again with a fresh peer.
+        assert_eq!(state.snapshot_bootstrap.state(), BootstrapState::Idle);
+        assert!(state.snapshot_bootstrap.should_query(&synthetic_voter(4)));
+    }
+
+    #[test]
     fn drive_chunk_download_excluded_supplier_skips_archive_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = crate::node::tests::make_state(&dir.path().join("state.redb"));
@@ -2660,6 +2823,7 @@ mod tests {
         state.registry.peers.insert(
             bad_server,
             crate::node::PeerRuntime {
+                extensions: Default::default(),
                 sync_version: ergo_p2p::peer::SyncVersion::V2,
                 outbound_tx: tx,
             },
@@ -2716,6 +2880,7 @@ mod tests {
         state.registry.peers.insert(
             peer,
             crate::node::PeerRuntime {
+                extensions: Default::default(),
                 sync_version: ergo_p2p::peer::SyncVersion::V2,
                 outbound_tx: tx,
             },
@@ -2775,6 +2940,7 @@ mod tests {
         state.registry.peers.insert(
             replacement,
             crate::node::PeerRuntime {
+                extensions: Default::default(),
                 sync_version: ergo_p2p::peer::SyncVersion::V2,
                 outbound_tx: tx,
             },

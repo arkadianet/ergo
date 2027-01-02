@@ -15,6 +15,7 @@ fn penalty_ban_cleans_registry_peer() {
     state.registry.peers.insert(
         peer,
         PeerRuntime {
+            extensions: Default::default(),
             sync_version: SyncVersion::V2,
             outbound_tx: tx,
         },

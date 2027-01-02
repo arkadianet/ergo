@@ -8,7 +8,10 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use ergo_p2p::extensions::{MAX_HEADER_BYTES, MAX_HEADER_COUNT};
 use ergo_p2p::peer::{PeerId, Penalty};
+use ergo_primitives::reader::VlqReader;
+use ergo_ser::header::{read_header, serialize_header};
 use ergo_ser::modifier_id::ExpectedSections;
 use ergo_state::{ChainStateRead, HeaderSectionStore};
 use ergo_validation::header::HeaderValidationError;
@@ -19,6 +22,60 @@ use crate::coordinator::{Action, SyncCoordinator};
 use crate::header_proc::{self, HeaderProcessError, ProcessedHeader};
 
 use super::{SyncExecutor, LAST_HEADERS_WINDOW};
+
+/// Outcome of a solicited range. Only a complete, nonempty page can drive
+/// another request directly. The caller resumes from the store's selected
+/// tip, which may have advanced further while draining earlier orphans.
+#[derive(Default)]
+pub struct HeaderRangeResult {
+    /// Headers validated and persisted from this page, excluding orphans.
+    pub accepted: usize,
+    pub complete: bool,
+    /// Ordinary section requests, orphan recovery and peer penalties.
+    pub actions: Vec<Action>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchKind {
+    Modifiers,
+    Contiguous,
+}
+
+type HeaderInput = (PeerId, [u8; 32], Vec<u8>);
+
+/// Check the whole page before spending any proof-of-work budget. Unlike
+/// independent code-33 modifiers, a range has a canonical encoding and a
+/// required wire order. Its IDs are implicit in the bytes.
+fn checked_successors(
+    peer: PeerId,
+    mut parent: [u8; 32],
+    mut height: u32,
+    headers: Vec<Vec<u8>>,
+) -> Option<Vec<HeaderInput>> {
+    if headers.len() > usize::from(MAX_HEADER_COUNT) {
+        return None;
+    }
+    let mut seen = HashSet::with_capacity(headers.len() + 1);
+    seen.insert(parent);
+    let mut inputs = Vec::with_capacity(headers.len());
+    for bytes in headers {
+        if !(1..=MAX_HEADER_BYTES).contains(&bytes.len()) {
+            return None;
+        }
+        let header = read_header(&mut VlqReader::new(&bytes)).ok()?;
+        height = height.checked_add(1)?;
+        if header.parent_id.as_bytes() != &parent || header.height != height {
+            return None;
+        }
+        let (canonical, id) = serialize_header(&header).ok()?;
+        if bytes != canonical || !seen.insert(*id.as_bytes()) {
+            return None;
+        }
+        parent = *id.as_bytes();
+        inputs.push((peer, parent, bytes));
+    }
+    Some(inputs)
+}
 
 /// Cap on total buffered orphan headers. Sized for Step D's
 /// anchor-spacing scheduler: with `ANCHOR_SPACING = 4_000` and
@@ -410,6 +467,36 @@ impl SyncExecutor {
         }
     }
 
+    /// Import one (4,1) reply after the node matched the socket, tag and
+    /// request limit. The tag owns the page, so no individual header needs
+    /// a fabricated legacy request. A normal sync or reorg that won the
+    /// race makes this page stale before any PoW work.
+    pub fn import_header_range(
+        &mut self,
+        peer: PeerId,
+        after: [u8; 32],
+        headers: Vec<Vec<u8>>,
+        store: &mut ergo_state::StateBackendKind,
+        coordinator: &mut SyncCoordinator,
+        now: Instant,
+    ) -> HeaderRangeResult {
+        let chain = store.chain_state_meta();
+        if headers.is_empty() || chain.best_header_height == 0 || chain.best_header_id != after {
+            return HeaderRangeResult::default();
+        }
+        let Some(inputs) = checked_successors(peer, after, chain.best_header_height, headers)
+        else {
+            return HeaderRangeResult {
+                actions: vec![Action::Penalize {
+                    peer,
+                    penalty: Penalty::Misbehavior,
+                }],
+                ..Default::default()
+            };
+        };
+        self.validate_batch(BatchKind::Contiguous, inputs, store, coordinator, now)
+    }
+
     /// Batch-validate a set of headers using two-phase processing:
     /// Phase 1 (rayon parallel): parse + PoW verify
     /// Phase 2 (sequential): chain linkage + atomic persist
@@ -434,6 +521,19 @@ impl SyncExecutor {
             );
         }
 
+        self.validate_batch(BatchKind::Modifiers, headers, store, coordinator, now)
+            .actions
+    }
+
+    fn validate_batch(
+        &mut self,
+        kind: BatchKind,
+        headers: Vec<HeaderInput>,
+        store: &mut ergo_state::StateBackendKind,
+        coordinator: &mut SyncCoordinator,
+        now: Instant,
+    ) -> HeaderRangeResult {
+        let contiguous = kind == BatchKind::Contiguous;
         // Phase 1: parallel pre-validation (parse + PoW)
         let config = self.chain_config.clone();
         let checkpoint = self.header_checkpoint;
@@ -471,12 +571,16 @@ impl SyncExecutor {
         // ends up in the orphan buffer whose own drain can't resolve
         // self-contained chains — progress stalls hard. Parse/PoW errors
         // bubble to the end (u32::MAX) so they don't contaminate ordering.
-        pre_validated.sort_by_key(|(_, _, _, result)| {
-            result
-                .as_ref()
-                .map(|pre| pre.header().height)
-                .unwrap_or(u32::MAX)
-        });
+        // Ranges are already ordered. Keep a failed PoW in its original
+        // position, so the whole suffix can be dropped on the first error.
+        if !contiguous {
+            pre_validated.sort_by_key(|(_, _, _, result)| {
+                result
+                    .as_ref()
+                    .map(|pre| pre.header().height)
+                    .unwrap_or(u32::MAX)
+            });
+        }
 
         // Phase 2: sequential finalization (chain linkage + deferred persist)
         // Batch mode: store writes go to in-memory buffer, flushed to one
@@ -486,6 +590,8 @@ impl SyncExecutor {
         store.begin_header_batch();
         let t_fin = Instant::now();
         let mut actions = Vec::new();
+        let mut accepted = 0;
+        let mut complete = false;
         // A block that another one in this batch builds on is always kept.
         let batch_parents: HashSet<[u8; 32]> = pre_validated
             .iter()
@@ -496,7 +602,8 @@ impl SyncExecutor {
                 Ok(pre) => {
                     let header_id = *pre.header_id();
                     let header_height = pre.height();
-                    let pre_for_buffer = pre.clone();
+                    // Only independent modifiers can outlive a missing parent.
+                    let pre_for_buffer = (!contiguous).then(|| pre.clone());
                     let height_limit = self
                         .height_limit(coordinator, &peer, &header_id)
                         .filter(|_| !batch_parents.contains(&header_id));
@@ -510,6 +617,10 @@ impl SyncExecutor {
                         height_limit,
                     ) {
                         Ok(processed) => {
+                            if contiguous {
+                                coordinator.note_validated_range_header(&header_id, now);
+                            }
+                            accepted += 1;
                             let expected = ExpectedSections::from_header(
                                 &processed.header_id,
                                 &processed.transactions_root,
@@ -527,12 +638,25 @@ impl SyncExecutor {
                             );
                             actions.extend(followup);
                             self.push_validated_header(&processed, &bytes, store);
+                            if contiguous {
+                                if !processed.is_new_best {
+                                    break;
+                                }
+                                complete = accepted as u64 == batch_len;
+                            }
                         }
+                        Err(
+                            HeaderProcessError::AlreadyKnown { .. }
+                            | HeaderProcessError::HeightFull { .. },
+                        ) if contiguous => break,
                         Err(HeaderProcessError::AlreadyKnown { .. }) => {}
                         Err(HeaderProcessError::HeightFull { height, stored }) => {
                             leave_out_header(coordinator, peer, &header_id, height, stored);
                         }
                         Err(HeaderProcessError::ParentNotFound { .. }) => {
+                            let Some(pre_for_buffer) = pre_for_buffer else {
+                                break;
+                            };
                             self.buffer_or_defer_orphan_header(
                                 peer,
                                 pre_for_buffer,
@@ -548,8 +672,11 @@ impl SyncExecutor {
                             missing_id,
                             ..
                         }) => {
-                            // Local context gap, not peer misbehavior; the
-                            // orphan drain below asks for the ancestor.
+                            // A sparse local context gap ends a page without
+                            // penalty. Legacy sync can recover the ancestor.
+                            let Some(pre_for_buffer) = pre_for_buffer else {
+                                break;
+                            };
                             self.buffer_context_blocked_header(
                                 peer,
                                 pre_for_buffer,
@@ -563,21 +690,27 @@ impl SyncExecutor {
                         Err(e) => {
                             report_header_failure(store, peer, "finalize_header_batch", &e);
                             refuse_local_header_failure(&e);
-                            coordinator.forget_received_modifier(&modifier_id);
                             actions.push(Action::Penalize {
                                 peer,
                                 penalty: Penalty::Misbehavior,
                             });
+                            if contiguous {
+                                break;
+                            }
+                            coordinator.forget_received_modifier(&modifier_id);
                         }
                     }
                 }
                 Err(e) => {
                     report_header_failure(store, peer, "pre_validate_header_batch", &e);
-                    coordinator.forget_received_modifier(&modifier_id);
                     actions.push(Action::Penalize {
                         peer,
                         penalty: Penalty::Misbehavior,
                     });
+                    if contiguous {
+                        break;
+                    }
+                    coordinator.forget_received_modifier(&modifier_id);
                 }
             }
         }
@@ -602,8 +735,14 @@ impl SyncExecutor {
         }
 
         // Single orphan drain covers all newly stored headers
-        actions.extend(self.drain_orphans(store, coordinator, now));
-        actions
+        if !contiguous || accepted > 0 {
+            actions.extend(self.drain_orphans(store, coordinator, now));
+        }
+        HeaderRangeResult {
+            accepted,
+            complete,
+            actions,
+        }
     }
 
     /// Try to process buffered orphan headers — single pass, no PoW.

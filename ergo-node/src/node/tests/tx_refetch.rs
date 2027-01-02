@@ -145,6 +145,7 @@ fn connect(node: &mut NodeState, n: u8, now: Instant) -> impl Sized {
     node.registry.peers.insert(
         addr,
         PeerRuntime {
+            extensions: Default::default(),
             sync_version: SyncVersion::V2,
             outbound_tx,
         },

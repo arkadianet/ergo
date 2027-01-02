@@ -62,6 +62,12 @@ node_name = "my-ergo-node"
 # Set true on both peers to compress bulk block replies with Zstd.
 # Set false (the default) to disable both sending and receiving. Restart to apply.
 # block_compression = false
+# Request explicit replies for missing, pruned or busy block sections.
+# section_declines = false
+# Exchange per-type height hints for block sections and snapshots.
+# history_ranges = false
+# Exchange contiguous header pages with optional Zstd. Restart to apply.
+# header_ranges = false
 
 # Current defaults: target 96 outbound peers, 256 inbound budget
 # (independent `max_inbound` key), 384 total-connection ceiling.

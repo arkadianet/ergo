@@ -2304,26 +2304,35 @@ fn peers_allow_local_defaults_off_and_parses_when_set() {
 }
 
 #[test]
-fn block_compression_requires_explicit_opt_in() {
-    let path = default_toml();
+fn p2p_extensions_require_independent_opt_in() {
+    let defaults = NodeConfig::load(minimal_cli(Some(&default_toml()))).unwrap();
     assert!(
-        !NodeConfig::load(minimal_cli(Some(&path)))
-            .unwrap()
-            .block_compression
+        !defaults.block_compression
+            && !defaults.section_declines
+            && !defaults.history_ranges
+            && !defaults.header_ranges
     );
-    for enabled in [true, false] {
-        let config = format!(
+    for mask in 0..16 {
+        let (compression, declines, history, headers) =
+            (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0);
+        let path = write_toml(&format!(
             r#"[peers]
 known = ["127.0.0.1:9030"]
-block_compression = {enabled}
+block_compression = {compression}
+section_declines = {declines}
+history_ranges = {history}
+header_ranges = {headers}
 "#
-        );
-        let path = write_toml(&config);
+        ));
+        let cfg = NodeConfig::load(minimal_cli(Some(&path))).unwrap();
         assert_eq!(
-            NodeConfig::load(minimal_cli(Some(&path)))
-                .unwrap()
-                .block_compression,
-            enabled
+            (
+                cfg.block_compression,
+                cfg.section_declines,
+                cfg.history_ranges,
+                cfg.header_ranges
+            ),
+            (compression, declines, history, headers)
         );
     }
 }

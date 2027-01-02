@@ -76,6 +76,65 @@ at that point. The oracle records both states separately. Reproduction and
 the exact production storage/serving seams are documented in
 [the pinned oracle archive](https://github.com/arkadianet/ergo/tree/ba2ac17932c8ca818594f110b5b25e9c07ac6dba/scripts/jvm_section_oracle/README.md).
 
+### Optional section requests and history ranges
+
+The [draft P2P EIP](eip-draft-p2p-extensions.md) specifies four independent
+offers under byte 120. All default off. Enable `section_declines` under
+`[peers]` for tagged section requests and explicit per-item declines.
+Enable `history_ranges` to exchange per-type availability on a shared
+chain. Restart to apply either setting. These two offers together with
+`block_compression` cost 16 bytes per PeerSpec. Adding `header_ranges`
+brings the total to 18 bytes. A Scala 6.0.9 peer
+continues to use standard messages. A compression-only peer keeps
+standard requests and its existing choice of reply encoding.
+
+The Scala 6.0.9 serializers at `cf631e4c` parsed Rust handshakes for
+all 16 combinations of these settings. They preserved the standard
+features on both sides of the [extension offer](eip-draft-p2p-extensions.md#legacy-handshake).
+Standard 22 and 33 payloads for types 102, 104 and 108 round-tripped
+byte for byte. Scala's header serializer also reproduced the draft's
+[400 mainnet headers](eip-draft-p2p-extensions.md#validated-mainnet-page)
+byte for byte with the same parent links and final header ID.
+
+### Optional contiguous header sync
+
+Set `header_ranges = true` under `[peers]` and restart to offer
+[(4, 1)](eip-draft-p2p-extensions.md#4-1-contiguous-header-pages).
+With a validated tip and mutual agreement the downloader asks for up to
+400 direct successors. The supplier can send either a plain page or one
+checksummed Zstd frame. This works independently of `block_compression`.
+Normal sync handles discovery, forks, empty or short replies and timeouts.
+The page path accepts one request per socket and up to eight globally.
+It charges validation work across peers and keeps unlinked headers out
+of the orphan buffer.
+
+The [loopback benchmark](../ergo-node/tests/it/header_ranges.rs) times two
+headers-only nodes from handshake exchange until the downloader reports
+the selected tip in SyncInfo. Each run starts from mainnet height 1, adds
+1,999 headers, then reopens the database to check the exact height-2,000
+header. The relay independently delays each direction by 55 ms without
+limiting bandwidth. The counters include framed traffic in both directions
+up to the completion signal and exclude the handshakes and that signal.
+
+```sh
+cargo test --locked -p ergo-node --test it header_ranges::header_range_rtt -- --ignored --nocapture
+```
+
+Three invocations on one host gave nine trials per mode, alternating
+the order within each invocation. The table reports medians and the full
+observed elapsed-time range. The standard run had all extensions off.
+Only `header_ranges` changed for the second mode.
+
+| Mode | Headers/s | Elapsed (ms) | Min–max (ms) | Framed bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Standard | 1,581 | 1,264.0 | 1,252.1–1,446.1 | 838,502 |
+| (4, 1) | 2,839 | 704.2 | 675.6–924.7 | 496,223 |
+
+Every upgraded trial used five compressed pages and zero code-33
+batches. This measures the combined effect of fewer round trips, omitted
+IDs and compression on a single link with 110 ms RTT. Different CPU
+load, link conditions and peer counts may change the result.
+
 ### Optional block reply compression
 
 Set `block_compression = true` under `[peers]` on both ends and restart to
@@ -118,9 +177,9 @@ negotiation counts as misbehavior.
 Code 33 remains valid on every connection. Senders use it for Scala 6.0.9,
 older or disabled peers, single sections, unsupported types, out-of-range
 sizes, insufficient savings, and when both encoder workers are busy.
-Requests are unchanged. The receiver checks the outer checksum, admits
-the decoded allocation, and restores code 33 before the normal throttle,
-parser and section checks.
+Compression alone leaves requests unchanged. The receiver checks the
+outer checksum, admits the decoded allocation, and restores code 33
+before the normal throttle, parser and section checks.
 Queue and serving limits continue to use uncompressed sizes.
 
 ### Sync and API behavior

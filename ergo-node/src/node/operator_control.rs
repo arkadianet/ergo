@@ -81,6 +81,7 @@ mod tests {
         state.registry.peers.insert(
             peer,
             crate::node::PeerRuntime {
+                extensions: Default::default(),
                 sync_version: ergo_p2p::peer::SyncVersion::V2,
                 outbound_tx,
             },

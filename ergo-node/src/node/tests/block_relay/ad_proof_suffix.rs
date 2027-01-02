@@ -447,3 +447,111 @@ fn rest_serves_the_applied_tip_while_its_sections_wait_for_commit() {
         serde_json::to_value(after).unwrap()
     );
 }
+
+/// A digest verifier needs all three sections. Its first supplier is a
+/// UTXO archive whose proof policy changed after the header was mined.
+/// The other peer knows only legacy 22/33. No timeout tick runs here.
+#[test]
+fn digest_reroutes_only_the_missing_archive_proof_and_applies_the_block() {
+    use ergo_p2p::extensions::{DeclineReason, ExtensionMessage};
+    use ergo_p2p::types::ModifiersData;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut archive, handle) = named_devnet_node(dir.path(), "archive");
+    let mut digest = digest_peer(&mut archive, dir.path());
+    digest.coordinator.set_requires_proofs(true);
+    digest
+        .coordinator
+        .sync_state_mut()
+        .mark_headers_chain_synced();
+    let block = mine_and_apply(&mut archive, &handle);
+    let id = ad_proof_section(&archive, block);
+    let proof = archive.store.get_block_section(&id).unwrap().unwrap();
+    set_suffix(&mut archive, None);
+    handle_sync_tick_at(&mut archive, Instant::now());
+    assert!(!has_ad_proof(&archive, block));
+
+    let now = Instant::now();
+    let first = test_peer();
+    let other = SocketAddr::from(([10, 0, 0, 2], 9030));
+    let mut requests = connect_test_peer(&mut digest, first, now);
+    let mut fallback = connect_test_peer(&mut digest, other, now);
+    let mut replies = connect_test_peer(&mut archive, first, now);
+    for node in [&mut archive, &mut digest] {
+        node.registry
+            .peers
+            .get_mut(&first)
+            .unwrap()
+            .extensions
+            .agreed
+            .section_declines = true;
+    }
+    let actions = digest.executor.execute(
+        Action::ValidateHeader {
+            peer: first,
+            modifier_id: block,
+            header_bytes: archive.store.get_header(&block).unwrap().unwrap(),
+        },
+        &mut digest.store,
+        &mut digest.coordinator,
+        now,
+    );
+    flush_actions(&mut digest, actions);
+    let mut asked = Vec::new();
+    while let Ok(frame) = requests.try_recv() {
+        assert_eq!(frame.code, message::CODE_P2P_EXTENSION);
+        let ExtensionMessage::GetSections { modifier_type, .. } =
+            ExtensionMessage::decode(&frame.payload).unwrap()
+        else {
+            panic!("expected tagged section request")
+        };
+        asked.push(modifier_type);
+        let actions = handle_message(&mut archive, first, frame.code, &frame.payload, now);
+        flush_actions(&mut archive, actions);
+    }
+    asked.sort();
+    assert_eq!(asked, [102, 104, 108]);
+    let mut hits = Vec::new();
+    let mut misses = 0;
+    while let Ok(frame) = replies.try_recv() {
+        if frame.code == message::CODE_MODIFIER {
+            hits.push(
+                message::deserialize_modifiers(&frame.payload)
+                    .unwrap()
+                    .type_id,
+            );
+        } else {
+            let ExtensionMessage::Decline { reasons, .. } =
+                ExtensionMessage::decode(&frame.payload).unwrap()
+            else {
+                panic!("expected decline")
+            };
+            assert_eq!(reasons, [DeclineReason::NotFound as u8]);
+            misses += 1;
+        }
+        let actions = handle_message(&mut digest, first, frame.code, &frame.payload, now);
+        flush_actions(&mut digest, actions);
+    }
+    hits.sort();
+    assert_eq!((hits, misses), (vec![102, 108], 1));
+    let retry = fallback.try_recv().expect("same-turn retry on legacy peer");
+    assert_eq!(retry.code, message::CODE_REQUEST_MODIFIER);
+    let inv = message::deserialize_inv(&retry.payload).unwrap();
+    assert_eq!((inv.type_id, inv.ids), (104, vec![id]));
+    assert!(fallback.try_recv().is_err());
+    assert_eq!(
+        digest.peer_manager.get(&first).unwrap().score.raw_score(),
+        0
+    );
+
+    let answer = message::serialize_modifiers(&ModifiersData {
+        type_id: 104,
+        modifiers: vec![(id, proof)],
+    })
+    .unwrap();
+    let actions = handle_message(&mut digest, other, message::CODE_MODIFIER, &answer, now);
+    flush_actions(&mut digest, actions);
+    drain_prepared(&mut digest);
+    assert_eq!(digest.store.chain_state_meta().best_full_block_id, block);
+    assert!(has_ad_proof(&digest, block));
+}

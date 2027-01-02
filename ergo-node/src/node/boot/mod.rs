@@ -872,13 +872,18 @@ async fn run_inner_with_backend(
         },
     };
 
-    if config.block_compression {
+    let offers = ergo_p2p::extensions::Extensions {
+        block_compression: config.block_compression,
+        section_declines: config.section_declines,
+        history_ranges: config.history_ranges,
+        header_ranges: config.header_ranges,
+    }
+    .offers();
+    if !offers.is_empty() {
         our_handshake
             .peer_spec
             .features
-            .push(PeerFeature::P2pExtensions(vec![
-                ergo_p2p::block_compression::V1,
-            ]));
+            .push(PeerFeature::P2pExtensions(offers));
     }
 
     // 8. Event channel

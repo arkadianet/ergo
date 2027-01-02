@@ -491,7 +491,8 @@ impl SyncCoordinator {
             return actions;
         }
 
-        // Register and send request
+        // A fresh Inv names these exact IDs. It is stronger evidence of
+        // availability than a previous coarse range or its older anchor.
         let candidate_count = needed.len() as u64;
         let registered = self.delivery.request(peer, inv.type_id, &needed, now);
         if is_header_inv {
@@ -658,6 +659,15 @@ impl SyncCoordinator {
         }
 
         actions
+    }
+
+    /// A matched range replaces any race with an ordinary header request.
+    /// Only validated headers settle the original timer. Preserve the
+    /// separate sender allowance for the legacy reply still in transit.
+    pub(crate) fn note_validated_range_header(&mut self, header_id: &[u8; 32], now: Instant) {
+        self.delivery
+            .mark_received(ModifierTypeId::Header.as_byte(), header_id);
+        self.last_modifier_got_time = Some(now);
     }
 
     /// Called after a header has been validated and persisted.
@@ -963,6 +973,11 @@ impl SyncCoordinator {
             return actions;
         }
         for (type_id, section_id) in section_requests {
+            // Leave known gaps for the bucketed refill, which can choose a
+            // different supplier for just this type and height.
+            if self.section_coverage(&peer, type_id, &section_id) == Some(false) {
+                continue;
+            }
             if type_id == ModifierTypeId::BlockTransactions.as_byte()
                 && !self.section_copies.may_supply(&section_id, &peer)
             {
@@ -1181,6 +1196,7 @@ impl SyncCoordinator {
         // is gone its last-observed status is no longer relevant for
         // `/peers/syncInfo` (which lists current peers).
         self.peer_sync.remove(peer);
+        self.forget_extensions(peer);
         self.tip_work_checks.remove(peer);
         self.tx_sources.forget_peer(peer);
         self.side_headers.forget_peer(peer);

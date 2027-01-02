@@ -424,7 +424,8 @@ impl SyncCoordinator {
                 if matches!(
                     self.delivery.status(type_id, &id),
                     ModifierStatus::Requested | ModifierStatus::Received
-                ) || chain.has_block_section(&id)
+                ) || self.delivery.decline_backoff(type_id, &id, now)
+                    || chain.has_block_section(&id)
                 {
                     continue;
                 }
@@ -595,7 +596,9 @@ impl SyncCoordinator {
                 ) {
                     continue;
                 }
-                if chain.has_block_section(&section_id) {
+                if self.delivery.decline_backoff(type_id, &section_id, now)
+                    || chain.has_block_section(&section_id)
+                {
                     continue;
                 }
                 // Mode 3 request-side gate (matches the
@@ -715,14 +718,7 @@ impl SyncCoordinator {
         if !ad_proofs_ids.is_empty() {
             by_type.insert(ModifierTypeId::ADProofs.as_byte(), ad_proofs_ids);
         }
-        let delivery = &self.delivery;
-        let buckets = ergo_p2p::partition::distribute(
-            &capacity_filtered,
-            &by_type,
-            self.download_round,
-            cfg,
-            |peer, type_id| delivery.section_room(peer, type_id),
-        );
+        let buckets = self.section_buckets(&capacity_filtered, &by_type, cfg, now);
         self.download_round = self.download_round.wrapping_add(1);
 
         // Step 5: register with DeliveryTracker per-peer, emit one
@@ -768,6 +764,19 @@ impl SyncCoordinator {
         now: Instant,
         peers: &[PeerId],
     ) -> Vec<Action> {
+        self.check_hol_hedges_with_suffixes(best_full_block_height, hol_threshold, now, peers, &[])
+    }
+
+    /// A non-archive can participate in a hedge only for an explicitly
+    /// covered section. An optional hedge never targets a known gap.
+    pub(crate) fn check_hol_hedges_with_suffixes(
+        &mut self,
+        best_full_block_height: u32,
+        hol_threshold: Duration,
+        now: Instant,
+        peers: &[PeerId],
+        suffixes: &[PeerId],
+    ) -> Vec<Action> {
         /// Blocks next in line, which hold up all others.
         const NEXT_BLOCKS: usize = 4;
         let read_to = self.read_to(now);
@@ -809,6 +818,16 @@ impl SyncCoordinator {
             {
                 continue;
             }
+            let capable =
+                || {
+                    peers
+                        .iter()
+                        .filter(|p| self.section_coverage(p, type_id, &section_id) != Some(false))
+                        .chain(suffixes.iter().filter(|p| {
+                            self.section_coverage(p, type_id, &section_id) == Some(true)
+                        }))
+                        .copied()
+                };
             match self.delivery.status(type_id, &section_id) {
                 ModifierStatus::Requested => {
                     let Some(waiting) = self.delivery.waiting(type_id, &section_id, read_to) else {
@@ -819,14 +838,12 @@ impl SyncCoordinator {
                     if !stuck {
                         continue;
                     }
-                    let Some(new_peer) = peers
-                        .iter()
-                        .copied()
+                    let Some(new_peer) = capable()
                         .filter(|p| {
                             *p != waiting.peer && self.delivery.may_ask(type_id, &section_id, p)
                         })
                         .filter(|p| self.section_copies.may_supply(&section_id, p))
-                        .min_by_key(|p| self.copy_source_rank(type_id, &section_id, p))
+                        .min_by_key(|p| self.copy_source_rank(type_id, &section_id, p, now))
                     else {
                         continue;
                     };
@@ -839,12 +856,10 @@ impl SyncCoordinator {
                     }
                 }
                 ModifierStatus::Failed => {
-                    let Some(peer) = peers
-                        .iter()
-                        .copied()
+                    let Some(peer) = capable()
                         .filter(|p| self.delivery.may_ask(type_id, &section_id, p))
                         .filter(|p| self.section_copies.may_supply(&section_id, p))
-                        .min_by_key(|p| self.copy_source_rank(type_id, &section_id, p))
+                        .min_by_key(|p| self.copy_source_rank(type_id, &section_id, p, now))
                     else {
                         continue;
                     };
@@ -908,15 +923,10 @@ impl SyncCoordinator {
                         .is_some_and(|(_, header_id)| !self.side_headers.contains(&header_id))
             })
             .collect();
-        let heights: HashMap<[u8; 32], u32> = self
-            .sync_state
-            .pending_blocks_iter()
-            .map(|b| (b.header_id, b.height))
-            .collect();
         ids.sort_by_key(|(_, id)| {
             self.assembly
                 .identify_section(id)
-                .and_then(|(_, header_id)| heights.get(&header_id).copied())
+                .and_then(|(_, header_id)| self.sync_state.pending_height(&header_id))
         });
 
         for (type_id, id) in ids {
@@ -965,14 +975,7 @@ impl SyncCoordinator {
             }
 
             let cfg = ergo_p2p::partition::BucketConfig { max_per_bucket };
-            let delivery = &self.delivery;
-            let buckets = ergo_p2p::partition::distribute(
-                peers,
-                &by_type,
-                self.download_round,
-                cfg,
-                |peer, type_id| delivery.section_room(peer, type_id),
-            );
+            let buckets = self.section_buckets(peers, &by_type, cfg, now);
             self.download_round = self.download_round.wrapping_add(1);
 
             for ((peer, type_id), bucket_ids) in buckets {
@@ -1017,7 +1020,8 @@ impl SyncCoordinator {
         type_id: u8,
         section_id: &[u8; 32],
         peer: &PeerId,
-    ) -> (bool, bool, bool, usize) {
+        now: Instant,
+    ) -> (bool, bool, bool, bool, u8, usize) {
         let tracked = type_id == ModifierTypeId::BlockTransactions.as_byte()
             && self.section_copies.is_tracked(section_id);
         let announced = self
@@ -1028,6 +1032,8 @@ impl SyncCoordinator {
             self.delivery.asked_recently(type_id, section_id, peer),
             tracked && !self.section_copies.is_dialed(peer),
             !announced,
+            self.delivery.recently_declined(peer, type_id, now),
+            super::section_peers::rank(self.section_coverage(peer, type_id, section_id)),
             self.delivery.inflight_count(peer),
         )
     }
@@ -1067,7 +1073,7 @@ impl SyncCoordinator {
                 .copied()
                 .filter(|p| self.delivery.may_ask(type_id, &id, p))
                 .filter(|p| !is_tx || self.section_copies.may_supply(&id, p))
-                .min_by_key(|p| self.copy_source_rank(type_id, &id, p))
+                .min_by_key(|p| self.copy_source_rank(type_id, &id, p, now))
             else {
                 continue;
             };

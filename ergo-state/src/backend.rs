@@ -365,6 +365,39 @@ pub enum StateBackendKind {
 /// A section verified against the header of a local submission.
 pub type SectionRef<'a> = (&'a [u8; 32], &'a [u8], u8);
 
+/// Result of the existing serving checks. Only an indexed section known
+/// to be below the serving floor can be classified as pruned.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SectionLookup {
+    Found(Vec<u8>),
+    NotFound,
+    Pruned,
+}
+
+impl SectionLookup {
+    pub(crate) fn read(
+        sentinel: u32,
+        height: impl FnOnce() -> Result<Option<u32>, StateError>,
+        bytes: impl FnOnce() -> Result<Option<Vec<u8>>, StateError>,
+    ) -> Result<Self, StateError> {
+        if sentinel > 1 {
+            match height()? {
+                None => return Ok(Self::NotFound),
+                Some(h) if h < sentinel => return Ok(Self::Pruned),
+                _ => {}
+            }
+        }
+        Ok(bytes()?.map_or(Self::NotFound, Self::Found))
+    }
+
+    pub(crate) fn into_bytes(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Found(bytes) => Some(bytes),
+            Self::NotFound | Self::Pruned => None,
+        }
+    }
+}
+
 impl StateBackendKind {
     fn block_files(&self) -> &crate::block_files::BlockFiles {
         match self {
@@ -477,14 +510,24 @@ impl StateBackendKind {
         id: &[u8; 32],
         sentinel: u32,
     ) -> Result<Option<Vec<u8>>, StateError> {
+        self.lookup_section_for_serving(id, sentinel)
+            .map(SectionLookup::into_bytes)
+    }
+
+    /// Like [`Self::read_section_for_serving`], preserving a known
+    /// pruning decision without an extra lookup on a miss.
+    pub fn lookup_section_for_serving(
+        &self,
+        id: &[u8; 32],
+        sentinel: u32,
+    ) -> Result<SectionLookup, StateError> {
         match self {
-            Self::Utxo(s) => s.read_section_for_serving(id, sentinel),
-            Self::Digest(d) => {
-                if sentinel > 1 && d.get_section_height(id)?.is_none_or(|h| h < sentinel) {
-                    return Ok(None);
-                }
-                d.get_block_section(id)
-            }
+            Self::Utxo(s) => s.lookup_section_for_serving(id, sentinel),
+            Self::Digest(d) => SectionLookup::read(
+                sentinel,
+                || d.get_section_height(id),
+                || d.get_block_section(id),
+            ),
         }
     }
 
@@ -833,6 +876,22 @@ mod tests {
     }
 
     // ----- happy path -----
+
+    #[test]
+    fn a_decline_never_needs_a_second_probe() {
+        assert_eq!(
+            SectionLookup::read(1, || panic!("archive height probe"), || Ok(None)).unwrap(),
+            SectionLookup::NotFound
+        );
+        for (height, expected) in [
+            (None, SectionLookup::NotFound),
+            (Some(9), SectionLookup::Pruned),
+        ] {
+            let result =
+                SectionLookup::read(10, || Ok(height), || panic!("ineligible section read"));
+            assert_eq!(result.unwrap(), expected);
+        }
+    }
 
     #[test]
     fn session_marks_both_backends_dispatch_height_filter() {

@@ -279,7 +279,7 @@ impl StateStore {
         // Recover chain state from chain_state_meta. If absent (pre-Phase-7
         // database or first open), derive from committed UTXO state so that
         // best_full_block pointers match the actual committed height.
-        let chain_state = {
+        let (chain_state, ad_proof_removal) = {
             let read_txn = db.begin_read()?;
             let from_table = match read_txn.open_table(CHAIN_STATE_META) {
                 Ok(table) => match table.get("chain_state")? {
@@ -298,7 +298,7 @@ impl StateStore {
                 Err(redb::TableError::TableDoesNotExist(_)) => None,
                 Err(e) => return Err(e.into()),
             };
-            match from_table {
+            let chain_state = match from_table {
                 Some(cs) => {
                     if cs.best_full_block_height != height {
                         return Err(StateError::DbCorruption {
@@ -335,7 +335,8 @@ impl StateStore {
                     }
                 }
                 None => ChainState::empty(),
-            }
+            };
+            (chain_state, ad_proofs::AdProofRemoval::load(&read_txn)?)
         };
 
         let mode2_trust_first_epoch = {
@@ -406,7 +407,7 @@ impl StateStore {
             durable_to: 0,
             ad_proofs_apply_policy: super::AdProofsApplyPolicy::Regenerate,
             ad_proofs_suffix_length: Some(super::ad_proofs::DEFAULT_AD_PROOFS_SUFFIX_LENGTH),
-            ad_proof_removal: Default::default(),
+            ad_proof_removal,
             copy_removal: Default::default(),
             pruned_removal: Default::default(),
             deferred_commits: Default::default(),

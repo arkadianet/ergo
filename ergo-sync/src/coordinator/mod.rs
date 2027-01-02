@@ -23,6 +23,7 @@ mod chain_view;
 mod events;
 mod scheduling;
 pub mod section_copies;
+mod section_peers;
 mod section_verify;
 mod side_headers;
 mod transactions;
@@ -223,6 +224,8 @@ pub struct PeerSyncSnapshot {
 
 pub struct SyncCoordinator {
     delivery: DeliveryTracker,
+    /// Latest anchor-checked hint for each connected peer.
+    history_ranges: std::collections::HashMap<PeerId, ergo_p2p::extensions::HistoryRanges>,
     assembly: AssemblyTracker,
     sync_state: SyncState,
     /// Monotonic per-call counter for `request_missing_sections_bucketed`.
@@ -316,6 +319,7 @@ impl SyncCoordinator {
     ) -> Self {
         Self {
             delivery: DeliveryTracker::new(),
+            history_ranges: Default::default(),
             assembly: AssemblyTracker::new(),
             sync_state: SyncState::new_with_window(best_full_block_height, download_window),
             download_round: 0,
@@ -350,6 +354,7 @@ impl SyncCoordinator {
     ) -> Self {
         Self {
             delivery: DeliveryTracker::new(),
+            history_ranges: Default::default(),
             assembly: AssemblyTracker::new(),
             sync_state: SyncState::with_timing(
                 best_full_block_height,

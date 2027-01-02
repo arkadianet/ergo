@@ -381,7 +381,10 @@ async fn scala_609_vectors_stay_standard_in_both_directions() {
     let scala = deserialize_handshake(&wire).unwrap();
     assert_eq!(serialize_handshake(&scala), wire);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (conn, mut reference) = pair(&listener, handshake(&[V1]), scala).await;
+    let (conn, mut reference) =
+        pair(&listener, handshake(&[V1, [2, 1], [3, 1], [4, 1]]), scala).await;
+    assert_eq!(conn.extensions(), Default::default());
+    assert_eq!(reference.extensions(), Default::default());
     let mut peer = Peer::start(conn);
     for (kind, prefix) in [
         (102, "010002042100001846fb9788b66602"),
@@ -457,5 +460,162 @@ async fn invalid_envelopes_never_enter_the_event_queue_and_release_admission() {
         };
         assert_eq!(got, penalty);
         peer.close().await;
+    }
+}
+
+/// A real node serves the same partial batch to legacy, Zstd-only, control-
+/// only and fully upgraded peers. An old mainnet header enables an anchored
+/// advertisement without making this node believe it is caught up.
+#[tokio::test]
+async fn mixed_section_requests_and_history_on_live_sockets() {
+    use ergo_p2p::extensions::{ExtensionMessage, Extensions, HistoryRange};
+    use ergo_p2p::types::InvData;
+    use ergo_state::store::StateStore;
+
+    let all = Extensions {
+        block_compression: true,
+        section_declines: true,
+        history_ranges: true,
+        header_ranges: false,
+    };
+    let original = reply(102);
+    for offers in [vec![], vec![V1], vec![[2, 1]], vec![[3, 1]], all.offers()] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::common::make_test_config(dir.path().to_owned());
+        config.known_peers = vec![listener.local_addr().unwrap()];
+        config.block_compression = true;
+        config.section_declines = true;
+        config.history_ranges = true;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../test-vectors/mainnet/headers_1_10.json"
+        ))
+        .unwrap();
+        let id = hex::decode(rows[0]["id"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        {
+            let mut store = StateStore::open(&dir.path().join("state.redb")).unwrap();
+            store
+                .initialize_genesis(&ergo_node::genesis::mainnet_genesis_boxes())
+                .unwrap();
+            let bytes = hex::decode(rows[0]["bytes"].as_str().unwrap()).unwrap();
+            let header =
+                ergo_ser::header::read_header(&mut ergo_primitives::reader::VlqReader::new(&bytes))
+                    .unwrap();
+            store
+                .store_validated_header(
+                    &id,
+                    &bytes,
+                    &ergo_state::chain::HeaderMeta {
+                        parent_id: *header.parent_id.as_bytes(),
+                        height: 1,
+                        cumulative_score: vec![1],
+                        pow_validity: 1,
+                        timestamp: header.timestamp,
+                    },
+                    Some((1, vec![1])),
+                )
+                .unwrap();
+            for (section, data) in message::deserialize_modifiers(&original.payload)
+                .unwrap()
+                .modifiers
+            {
+                store
+                    .store_block_section_typed(&section, &data, 102)
+                    .unwrap();
+            }
+            store.shutdown_cleanly().unwrap();
+        }
+        let node = crate::common::spawn_node(config).await;
+        let mut remote = handshake(&offers);
+        remote.peer_spec.features.push(PeerFeature::SessionId {
+            magic: MAINNET_MAGIC,
+            session_id: 42,
+        });
+        let (stream, addr) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+        let (tx, mut events) = mpsc::channel(2);
+        peer_loop::accept_task(addr, stream, MAINNET_MAGIC, remote, tx).await;
+        let Some(PeerEvent::HandshakeComplete {
+            mut conn,
+            peer_spec,
+            ..
+        }) = events.recv().await
+        else {
+            panic!("node failed handshake")
+        };
+        assert!(peer_spec
+            .features
+            .contains(&PeerFeature::P2pExtensions(all.offers())));
+        assert_eq!(conn.extensions().offers(), offers);
+        let agreed = conn.extensions();
+        let ids = vec![[1; 32], [99; 32], [2; 32]];
+        if agreed.section_declines {
+            let get = ExtensionMessage::GetSections {
+                tag: 7,
+                modifier_type: 102,
+                ids,
+            };
+            conn.send(CODE_P2P_EXTENSION, get.encode().unwrap())
+                .await
+                .unwrap();
+        } else {
+            conn.send(
+                message::CODE_REQUEST_MODIFIER,
+                message::serialize_inv(&InvData { type_id: 102, ids }).unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+
+        let budget = ReadBudget::new(PER_READER_MAX);
+        let mut history = false;
+        let mut declined = false;
+        timeout(WAIT, async {
+            loop {
+                let admitted = conn.read_admitted_frame(&budget).await.unwrap();
+                let wire = admitted.wire_len();
+                let (frame, _permit) = admitted.into_message().await.unwrap();
+                match frame.code {
+                    CODE_P2P_EXTENSION => match ExtensionMessage::decode(&frame.payload).unwrap() {
+                        ExtensionMessage::History(hint) => {
+                            assert!(!history && agreed.history_ranges);
+                            assert_eq!((hint.anchor_height, hint.anchor_id), (1, id));
+                            assert_eq!(
+                                hint.range_for(101),
+                                HistoryRange::Inclusive { low: 1, high: 1 }
+                            );
+                            assert_eq!(hint.range_for(104), HistoryRange::Empty);
+                            history = true;
+                        }
+                        ExtensionMessage::Decline { tag, reasons } => {
+                            assert!(!declined && agreed.section_declines);
+                            assert_eq!((tag, reasons), (7, vec![4])); // position 1, NotFound
+                            declined = true;
+                        }
+                        other => panic!("unexpected control: {other:?}"),
+                    },
+                    CODE_MODIFIER => {
+                        assert_eq!(frame.payload, original.payload);
+                        assert_eq!(
+                            wire < wire_len(frame.payload.len()),
+                            agreed.block_compression
+                        );
+                        break;
+                    }
+                    message::CODE_GET_PEERS | message::CODE_SYNC_INFO => {}
+                    code => panic!("unexpected message {code}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            (history, declined),
+            (agreed.history_ranges, agreed.section_declines)
+        );
+        drop(conn);
+        node.shutdown().await.unwrap();
     }
 }

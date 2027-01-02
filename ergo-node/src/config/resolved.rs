@@ -107,6 +107,12 @@ pub struct NodeConfig {
     pub allow_local: bool,
     /// Offer Zstd v1 for bulk block replies on new connections.
     pub block_compression: bool,
+    /// Offer tagged block-section requests and per-item declines.
+    pub section_declines: bool,
+    /// Exchange advisory per-type history ranges on new connections.
+    pub history_ranges: bool,
+    /// Fetch and serve bounded pages of consecutive headers after a validated tip.
+    pub header_ranges: bool,
     /// Address to bind our inbound TCP listener on. `None` → outbound
     /// only (no inbound listener spawned). When present, the node
     /// accepts inbound peers up to `peer_limits.max_inbound()`.

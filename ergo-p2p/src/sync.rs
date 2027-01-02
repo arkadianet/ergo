@@ -116,6 +116,10 @@ pub struct SyncState {
     /// Headers we know about but haven't downloaded blocks for yet.
     /// Ordered by height (front = lowest).
     pending_blocks: VecDeque<PendingBlock>,
+    /// Mirrors the queue for constant-time section scheduling. Looking up
+    /// each advertised ID by scanning the download window would let one
+    /// batch trigger hundreds of full scans.
+    pending_heights: HashMap<[u8; 32], u32>,
     /// Best header height we're aware of (from any peer).
     best_known_header_height: u32,
     /// Our best validated full block height (from the state store).
@@ -204,6 +208,7 @@ impl SyncState {
     ) -> Self {
         Self {
             pending_blocks: VecDeque::new(),
+            pending_heights: HashMap::new(),
             best_known_header_height: best_full_block_height,
             best_full_block_height,
             last_sync_sent: HashMap::new(),
@@ -247,7 +252,7 @@ impl SyncState {
         self.best_full_block_height = height;
         // Prune all pending blocks at or below the new height.
         // Uses retain instead of front-popping to handle any insertion order.
-        self.pending_blocks.retain(|b| b.height > height);
+        self.retain_pending_blocks(|b| b.height > height);
     }
 
     /// Update best known header height (from validated headers).
@@ -268,9 +273,12 @@ impl SyncState {
 
     /// A competing chain can need blocks below the current applied tip.
     pub fn add_fork_pending_block(&mut self, height: u32, header_id: [u8; 32]) {
-        if self.pending_blocks.iter().any(|b| b.header_id == header_id) {
+        let std::collections::hash_map::Entry::Vacant(entry) =
+            self.pending_heights.entry(header_id)
+        else {
             return;
-        }
+        };
+        entry.insert(height);
         // Insert in sorted position by height.
         let pos = self.pending_blocks.partition_point(|b| b.height < height);
         self.pending_blocks
@@ -279,7 +287,17 @@ impl SyncState {
 
     /// Retain only pending blocks accepted by `keep`.
     pub fn retain_pending_blocks(&mut self, mut keep: impl FnMut(&PendingBlock) -> bool) {
-        self.pending_blocks.retain(|b| keep(b));
+        self.pending_blocks.retain(|b| {
+            if keep(b) {
+                return true;
+            }
+            self.pending_heights.remove(&b.header_id);
+            false
+        });
+    }
+
+    pub fn pending_height(&self, header_id: &[u8; 32]) -> Option<u32> {
+        self.pending_heights.get(header_id).copied()
     }
 
     /// Iterate all pending blocks (not filtered by window). Used by the HOL
@@ -650,6 +668,10 @@ mod tests {
         // Apply block 101
         state.set_best_full_block(101);
         assert_eq!(state.pending_count(), 1);
+        assert_eq!(state.pending_height(&mk_id(1)), None);
+        assert_eq!(state.pending_height(&mk_id(2)), Some(102));
+        state.retain_pending_blocks(|_| false);
+        assert_eq!(state.pending_height(&mk_id(2)), None);
     }
 
     #[test]

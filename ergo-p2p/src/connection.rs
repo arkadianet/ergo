@@ -17,6 +17,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::block_compression;
+use crate::extensions::{self, Extensions};
 use crate::framing::{self, FrameError, FrameHeader, MessageFrame, HEADER_LENGTH};
 use crate::handshake::Handshake;
 use crate::message::{CODE_MODIFIER, CODE_P2P_EXTENSION};
@@ -253,6 +254,7 @@ struct FrameAdmission {
     slot: Option<OwnedSemaphorePermit>,
     claim: Option<IpClaim>,
     waiting_since: Option<tokio::time::Instant>,
+    progress_counted: usize,
 }
 
 /// A complete, checksum-verified frame. Keep the reader slot until the
@@ -279,7 +281,7 @@ impl AdmittedFrame {
             frame,
             mut admission,
         } = self;
-        if frame.code != CODE_P2P_EXTENSION {
+        if frame.code != CODE_P2P_EXTENSION || !frame.payload.starts_with(&block_compression::V1) {
             return Ok((frame, admission.bytes));
         }
 
@@ -361,7 +363,8 @@ pub struct Connection {
     admission: FrameAdmission,
     /// Counts bytes as they arrive, those of an unfinished frame included.
     received: Option<Arc<AtomicU64>>,
-    block_compression: bool,
+    progress: Option<Arc<AtomicU64>>,
+    extensions: Extensions,
 }
 
 /// Failures produced by [`Connection::read_message`] /
@@ -400,6 +403,9 @@ pub enum ConnectionError {
     /// An unnegotiated code is a protocol mismatch. Close without scoring.
     #[error("unnegotiated P2P extension")]
     UnnegotiatedExtension,
+    /// Malformed or oversized control envelope.
+    #[error("invalid P2P extension envelope")]
+    InvalidExtension,
     /// An invalid envelope on a connection that agreed to compression.
     #[error("invalid compressed modifier")]
     InvalidCompressedModifier,
@@ -440,14 +446,23 @@ impl Connection {
         remote: &Handshake,
     ) -> Self {
         let mut conn = Self::with_buf(stream, magic, initial_data);
-        conn.block_compression = local.offers_extension(block_compression::V1)
-            && remote.offers_extension(block_compression::V1);
+        conn.extensions = Extensions::negotiated(local, remote);
         conn
     }
 
     /// Whether both ends of this connection offered block compression v1.
     pub fn block_compression(&self) -> bool {
-        self.block_compression
+        self.extensions.block_compression
+    }
+
+    /// Exact pair intersection for this socket.
+    pub fn extensions(&self) -> Extensions {
+        self.extensions
+    }
+
+    /// Track progress on modifier replies separately from raw byte totals.
+    pub fn count_progress(&mut self, counter: Arc<AtomicU64>) {
+        self.progress = Some(counter);
     }
 
     fn with_buf(stream: TcpStream, magic: [u8; 4], read_buf: Vec<u8>) -> Self {
@@ -463,7 +478,8 @@ impl Connection {
             peer_ip,
             admission: FrameAdmission::default(),
             received: None,
-            block_compression: false,
+            progress: None,
+            extensions: Extensions::default(),
         }
     }
 
@@ -528,13 +544,14 @@ impl Connection {
             match framing::parse_frame_header(&self.magic, &self.read_buf[self.read_pos..]) {
                 Ok(Some(header)) => {
                     if header.code == CODE_P2P_EXTENSION {
-                        if !self.block_compression {
+                        let cap = self.extensions.max_payload();
+                        if cap == 0 {
                             self.discard_frame();
                             return Err(ConnectionError::UnnegotiatedExtension);
                         }
-                        if !block_compression::encoded_size_ok(header.payload_len) {
+                        if !(2..=cap).contains(&header.payload_len) {
                             self.discard_frame();
-                            return Err(ConnectionError::InvalidCompressedModifier);
+                            return Err(ConnectionError::InvalidExtension);
                         }
                     }
                     // Reject an oversized declaration before the body is
@@ -632,6 +649,42 @@ impl Connection {
         self.read_body(Some(budget)).await
     }
 
+    /// Peek the negotiated pair and operation before any large body read.
+    /// These bytes stay in the wire buffer across cancellation. Even when
+    /// fragmented this phase only needs six bytes past the normal header
+    /// for the checksum and pair, then at most one more for the operation.
+    async fn extension_prefix(&mut self, len: usize) -> Result<[u8; 2], ConnectionError> {
+        const OFFSET: usize = HEADER_LENGTH + framing::CHECKSUM_LENGTH;
+        let want = framing::wire_len(len);
+        loop {
+            let got = self.buffered_bytes();
+            if got >= OFFSET + 2 {
+                let start = self.read_pos + OFFSET;
+                let pair = [self.read_buf[start], self.read_buf[start + 1]];
+                if !self.extensions.supports(pair) {
+                    return Err(ConnectionError::UnnegotiatedExtension);
+                }
+                if len < 3 {
+                    return Err(ConnectionError::InvalidExtension);
+                }
+                if got >= OFFSET + 3 {
+                    if !extensions::valid_length(pair, self.read_buf[start + 2], len) {
+                        return Err(ConnectionError::InvalidExtension);
+                    }
+                    return Ok(pair);
+                }
+            }
+            self.compact();
+            let timeout = if got == HEADER_LENGTH {
+                self.first_body_timeout
+            } else {
+                self.body_idle_timeout
+            };
+            self.fill_before_deadline(want.min(OFFSET + 3) - got, timeout, got, want)
+                .await?;
+        }
+    }
+
     async fn read_body(
         &mut self,
         budget: Option<&ReadBudget>,
@@ -641,6 +694,17 @@ impl Connection {
         // admission decision, and the body loop never re-parses.
         let header = self.read_frame_header().await?;
         let want = framing::wire_len(header.payload_len);
+        let compressed = if header.code == CODE_P2P_EXTENSION {
+            match self.extension_prefix(header.payload_len).await {
+                Ok(pair) => pair == block_compression::V1,
+                Err(e) => {
+                    self.discard_frame();
+                    return Err(e);
+                }
+            }
+        } else {
+            false
+        };
         // Checked before the frame is admitted only, so that a chunk already
         // on its way is not cut off when the download ends.
         if header.payload_len > MAX_PAYLOAD_SIZE
@@ -670,9 +734,7 @@ impl Connection {
             } else {
                 self.admission.budget = Some(budget.bytes.clone());
             }
-            if (want > READ_BUF_SIZE || header.code == CODE_P2P_EXTENSION)
-                && self.admission.slot.is_none()
-            {
+            if (want > READ_BUF_SIZE || compressed) && self.admission.slot.is_none() {
                 self.begin_internal_wait();
                 if budget.per_address_cap && self.admission.claim.is_none() {
                     if let Some(ip) = self.peer_ip {
@@ -702,6 +764,15 @@ impl Connection {
         }
 
         loop {
+            // A read may include the next frame, and a cancelled body can
+            // be polled again. Count this frame's modifier bytes just once.
+            if header.code == CODE_MODIFIER || compressed {
+                if let Some(counter) = &self.progress {
+                    let here = want.min(self.buffered_bytes());
+                    let previous = std::mem::replace(&mut self.admission.progress_counted, here);
+                    counter.fetch_add((here - previous) as u64, Ordering::Relaxed);
+                }
+            }
             match framing::verified_payload(header, &self.read_buf[self.read_pos..]) {
                 Ok(Some(payload)) => {
                     let payload = if want > READ_BUF_SIZE
@@ -2184,10 +2255,178 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn control_caps_are_checked_on_header_and_prefix_before_body_admission() {
+        let budget = ReadBudget::new(PER_READER_MAX);
+        budget.accept_large_chunks(true);
+        let (_tx, mut rx) = connected_pair().await;
+        let all = Extensions {
+            block_compression: true,
+            section_declines: true,
+            history_ranges: true,
+            header_ranges: true,
+        };
+        let ranges = Extensions {
+            history_ranges: true,
+            ..Default::default()
+        };
+        let declines = Extensions {
+            section_declines: true,
+            ..Default::default()
+        };
+        let headers = Extensions {
+            header_ranges: true,
+            ..Default::default()
+        };
+        for (agreement, len, prefix, negotiated) in [
+            (Extensions::default(), 78u32, &[][..], false),
+            (ranges, 79, &[], true),
+            (declines, 12811, &[], true),
+            (headers, 400_410, &[], true),
+            (headers, 400_409, &[4, 1, 2], true),
+            (headers, 42, &[4, 1, 0], true),
+            (headers, 8, &[4, 1, 1], true),
+            (headers, 11, &[4, 1, 2], true),
+            (headers, 41, &[4, 1, 3], true),
+            (all, 400_410, &[4, 1, 1], true),
+            (headers, 78, &[1, 1], false),
+            (declines, 41, &[4, 1], false),
+            (all, 2_048_576, &[], true),
+            (all, 1_000_000, &[3, 1, 0], true),
+            (all, 1_000_000, &[2, 1, 0], true),
+            (all, 108, &[2, 1, 1], true),
+            (all, 107, &[2, 1, 2], true),
+            (all, 78, &[2, 2], false),
+            (all, 78, &[255, 1], false),
+            (ranges, 78, &[1, 1], false),
+            (declines, 78, &[3, 1], false),
+        ] {
+            rx.extensions = agreement;
+            rx.read_buf.extend_from_slice(&MAINNET_MAGIC);
+            rx.read_buf.push(CODE_P2P_EXTENSION);
+            rx.read_buf.extend_from_slice(&len.to_be_bytes());
+            if !prefix.is_empty() {
+                rx.read_buf
+                    .extend_from_slice(&[0; framing::CHECKSUM_LENGTH]);
+                rx.read_buf.extend_from_slice(prefix);
+            }
+            let err = tokio::time::timeout(Duration::from_secs(1), rx.read_admitted_frame(&budget))
+                .await
+                .expect("waited for the rest of an invalid envelope")
+                .err()
+                .unwrap();
+            if negotiated {
+                assert!(matches!(err, ConnectionError::InvalidExtension));
+            } else {
+                assert!(matches!(err, ConnectionError::UnnegotiatedExtension));
+            }
+            assert_eq!(rx.buffered_bytes(), 0);
+            assert_eq!(budget.bytes.available_permits(), PER_READER_MAX);
+            assert_eq!(budget.slots_available(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn fragmented_controls_are_cancel_safe_and_never_count_as_modifier_progress() {
+        let budget = ReadBudget::new(PER_READER_MAX);
+        let (mut tx, mut rx) = connected_pair().await;
+        rx.extensions.section_declines = true;
+        let control = MessageFrame {
+            code: CODE_P2P_EXTENSION,
+            payload: vec![2, 1, 1, 0, 0, 0, 7, 8],
+        };
+        let frame = serialize_frame(&MAINNET_MAGIC, &control);
+        let data = MessageFrame {
+            code: CODE_MODIFIER,
+            payload: vec![102; 4096],
+        };
+        let reply = serialize_frame(&MAINNET_MAGIC, &data);
+        let total = Arc::new(AtomicU64::new(0));
+        let progress = Arc::new(AtomicU64::new(0));
+        rx.read_buf = frame[..15].to_vec();
+        rx.count_received(total.clone());
+        rx.count_progress(progress.clone());
+        tokio::select! {
+            biased;
+            _ = rx.read_admitted_frame(&budget) => panic!("need the operation byte"),
+            _ = std::future::ready(()) => {}
+        }
+        // Even taking the only large-reader slot must leave control traffic flowing.
+        let busy = budget.slots.try_acquire().unwrap();
+        tx.stream.write_all(&frame[15..]).await.unwrap();
+        let (got, held) =
+            tokio::time::timeout(Duration::from_secs(1), rx.read_frame_body_metered(&budget))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(got.code, CODE_P2P_EXTENSION);
+        assert_eq!(got.payload, control.payload);
+        assert_eq!(progress.load(Ordering::Relaxed), 0);
+        drop((held, busy));
+
+        // Coalesced messages belong to separate frames even when a single
+        // socket read receives all of them.
+        rx.read_buf = [&frame[..], &reply, &frame].concat();
+        rx.count_received(total.clone());
+        for expected in [CODE_P2P_EXTENSION, CODE_MODIFIER, CODE_P2P_EXTENSION] {
+            let (got, _) = rx.read_frame_body_metered(&budget).await.unwrap();
+            assert_eq!(got.code, expected);
+        }
+        assert_eq!(progress.load(Ordering::Relaxed), reply.len() as u64);
+        assert_eq!(
+            total.load(Ordering::Relaxed),
+            (3 * frame.len() + reply.len()) as u64
+        );
+        assert_eq!(budget.bytes.available_permits(), PER_READER_MAX);
+    }
+
+    #[tokio::test]
+    async fn large_header_replies_stay_metered_and_opaque_until_a_tag_is_matched() {
+        use crate::extensions::{compress_header_page, ExtensionMessage};
+
+        let budget = ReadBudget::new(PER_READER_MAX);
+        let (mut tx, mut rx) = connected_pair().await;
+        rx.extensions.header_ranges = true;
+        rx.extensions.block_compression = true;
+        let progress = Arc::new(AtomicU64::new(0));
+        rx.count_progress(progress.clone());
+        let mut headers = vec![vec![0; 999]; 400];
+        let mut x = 1234567u32;
+        for byte in headers.iter_mut().take(100).flatten() {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *byte = x as u8;
+        }
+        let raw = ExtensionMessage::Headers { tag: 1, headers }
+            .encode()
+            .unwrap();
+        let mut packed = compress_header_page(&raw).unwrap();
+        assert!(packed.len() > READ_BUF_SIZE);
+        // Deliberately break the inner checksum. The socket has no request
+        // state, so it must leave even this decode decision to the node.
+        *packed.last_mut().unwrap() ^= 1;
+        for payload in [raw, packed] {
+            let (sent, read) = tokio::join!(
+                tx.send(CODE_P2P_EXTENSION, payload.clone()),
+                rx.read_frame_body_metered(&budget)
+            );
+            sent.unwrap();
+            let (received, held) = read.unwrap();
+            assert_eq!(received.code, CODE_P2P_EXTENSION);
+            assert_eq!(received.payload, payload);
+            assert_eq!(progress.load(Ordering::Relaxed), 0);
+            assert!(PER_READER_MAX - budget.bytes.available_permits() >= payload.len());
+            assert_eq!(budget.slots_available(), 1);
+            drop(held);
+            assert_eq!(budget.bytes.available_permits(), PER_READER_MAX);
+        }
+    }
+
+    #[tokio::test]
     async fn compressed_body_keeps_input_and_slot_until_output_fits() {
         let budget = ReadBudget::new(PER_READER_MAX);
         let (mut tx, mut rx) = connected_pair().await;
-        rx.block_compression = true;
+        rx.extensions.block_compression = true;
         let mut raw = vec![102; 4 * READ_BUF_SIZE];
         // Incompressible prefix, compressible tail. Several socket reads.
         let mut x = 1234567u32;
@@ -2243,7 +2482,7 @@ mod tests {
             });
             let budget = ReadBudget::new(PER_READER_MAX);
             let (_tx, mut rx) = connected_pair().await;
-            rx.block_compression = true;
+            rx.extensions.block_compression = true;
             let raw = vec![108; 8192];
             let payload = block_compression::encode(&raw).unwrap();
             let cost = raw.len() + payload.len();

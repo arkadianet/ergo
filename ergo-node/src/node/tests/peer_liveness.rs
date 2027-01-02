@@ -19,6 +19,7 @@ pub(super) fn connect_test_peer(
     state.registry.peers.insert(
         peer,
         PeerRuntime {
+            extensions: Default::default(),
             sync_version: SyncVersion::V2,
             outbound_tx: tx,
         },

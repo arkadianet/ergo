@@ -65,6 +65,8 @@ pub enum PeerEvent {
     },
     Disconnected {
         peer: SocketAddr,
+        /// Identifies the connection even when this address has reconnected.
+        connection: u64,
         /// Score the peer before dropping it. `Some` when the disconnect
         /// was the peer's own failure — today a frame it started and then
         /// stopped sending — so that a peer which reconnects and repeats
@@ -137,11 +139,17 @@ pub fn new_event_byte_budget() -> EventByteBudget {
 /// release discipline is required.
 pub struct MeteredPayload {
     inner: Vec<u8>,
+    connection: u64,
     received_at: std::time::Instant,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl MeteredPayload {
+    /// A queued message cannot affect a new connection to the same address.
+    pub(crate) fn belongs_to(&self, sender: &outbound::Sender) -> bool {
+        (cfg!(test) && self.connection == 0) || self.connection == sender.connection_id()
+    }
+
     /// When the message had arrived in full.
     pub fn received_at(&self) -> std::time::Instant {
         self.received_at
@@ -156,6 +164,7 @@ impl MeteredPayload {
             .expect("test payload exceeds event byte budget");
         Self {
             inner,
+            connection: 0,
             received_at: std::time::Instant::now(),
             _permit: permit,
         }
@@ -200,6 +209,7 @@ impl MeteredPayload {
         };
         Self {
             inner,
+            connection: 0,
             received_at: std::time::Instant::now(),
             _permit: permit,
         }
@@ -500,7 +510,7 @@ async fn write_frame(
     let original = wire_len(frame.payload.len());
     let block_reply = frame.code == ergo_p2p::message::CODE_MODIFIER
         && ergo_p2p::block_compression::eligible(&frame.payload);
-    let frame = frame.prepare(conn.block_compression()).await?;
+    let frame = frame.prepare(conn.extensions()).await?;
     conn.write_message(&frame).await?;
     // Count complete writes only, including the normal framing overhead.
     let wire = wire_len(frame.payload.len());
@@ -526,6 +536,7 @@ pub async fn peer_task(
     // Bytes count as they arrive, so a large message is seen to be on its way.
     // The handshake preceded this task and is not included.
     conn.count_received(bytes_in);
+    let connection = outbound_rx.connection;
     let mut stopped = outbound_rx.stop.clone();
     let pause = tokio::time::sleep(outbound_rx.pause);
     tokio::pin!(pause);
@@ -548,7 +559,8 @@ pub async fn peer_task(
                     Err(e) => Err(e),
                 };
                 match result {
-                    Ok((code, payload)) => {
+                    Ok((code, mut payload)) => {
+                        payload.connection = connection;
                         may_send = true;
                         tokio::select! {
                             _ = stopped.changed() => break,
@@ -566,8 +578,8 @@ pub async fn peer_task(
                         // (2 points), not the one for provable
                         // misbehavior. Repetition still bans.
                         let penalty = match e {
-                            ConnectionError::InvalidCompressedModifier => {
-                                debug!(peer = %peer_id, "invalid compressed reply; disconnecting");
+                            ConnectionError::InvalidCompressedModifier | ConnectionError::InvalidExtension => {
+                                debug!(peer = %peer_id, "invalid negotiated extension; disconnecting");
                                 Some(Penalty::Misbehavior)
                             }
                             ConnectionError::FrameStalled { got, want, after } => {
@@ -609,6 +621,7 @@ pub async fn peer_task(
     let _ = event_tx
         .send(PeerEvent::Disconnected {
             peer: peer_id,
+            connection,
             penalty: disconnect_penalty,
         })
         .await;
@@ -708,7 +721,7 @@ mod tests {
             ("InboundConnect", size_of::<(SocketAddr, TcpStream)>()),
             (
                 "Disconnected",
-                size_of::<(SocketAddr, Option<ergo_p2p::peer::Penalty>)>(),
+                size_of::<(SocketAddr, u64, Option<ergo_p2p::peer::Penalty>)>(),
             ),
             (
                 "LocalFullBlock",
@@ -963,8 +976,14 @@ mod tests {
         client_conn.send(2, vec![0xAA; 4]).await.unwrap();
         // Bytes are counted before their event is sent, so once both events
         // arrive bytes_in is final — no race.
-        event_rx.recv().await.unwrap();
-        event_rx.recv().await.unwrap();
+        let (replacement, _) = outbound::channel(16);
+        for _ in 0..2 {
+            let Some(PeerEvent::Message { payload, .. }) = event_rx.recv().await else {
+                panic!("expected a message");
+            };
+            assert!(payload.belongs_to(&outbound_tx));
+            assert!(!payload.belongs_to(&replacement));
+        }
         assert_eq!(bytes_in.load(Ordering::Relaxed), 9 + 17);
 
         // Outbound: a 10-byte payload frame (13+10=23). The fetch_add runs
@@ -987,7 +1006,16 @@ mod tests {
         }
         assert_eq!(bytes_out.load(Ordering::Relaxed), 23);
 
-        task.abort();
+        drop(client_conn);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        let Some(PeerEvent::Disconnected { connection, .. }) = event_rx.recv().await else {
+            panic!("expected a disconnect");
+        };
+        assert_eq!(connection, outbound_tx.connection_id());
+        assert_ne!(connection, replacement.connection_id());
     }
 
     // ----- error paths -----
@@ -1350,7 +1378,7 @@ mod tests {
             .expect("deadline must fire")
             .expect("event");
         match event {
-            PeerEvent::Disconnected { peer, penalty } => {
+            PeerEvent::Disconnected { peer, penalty, .. } => {
                 assert_eq!(peer, peer_id);
                 assert_eq!(
                     penalty,
@@ -1501,7 +1529,7 @@ mod tests {
             .expect("outbound traffic must not postpone the stall deadline")
             .expect("event");
         match event {
-            PeerEvent::Disconnected { peer, penalty } => {
+            PeerEvent::Disconnected { peer, penalty, .. } => {
                 assert_eq!(peer, peer_id);
                 assert_eq!(penalty, Some(Penalty::NonDelivery));
             }
