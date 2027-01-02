@@ -176,7 +176,7 @@ tracing-appender   = "0.2"
 # `/api/v1/node/host` endpoint (RSS, DB sizes, disk space). Pinned at a stable
 # minor; default features only.
 fs4 = { version = "1.1", default-features = false }
-sysinfo = { version = "0.32", default-features = false, features = ["system", "disk"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system", "disk"] }
 # Optional local IP metadata and bounded background reverse DNS for peer details.
 maxminddb = "0.34"
 dns-lookup = "4"
