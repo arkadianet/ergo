@@ -187,7 +187,7 @@ impl BatchAVLProver {
         let mut packaged_tree = BytesMut::new();
         let mut previous_leaf_available = false;
         self.pack_tree(
-            &self.old_top_node.as_ref().unwrap().clone(),
+            self.old_top_node.as_ref().unwrap(),
             &mut packaged_tree,
             &mut previous_leaf_available,
         );

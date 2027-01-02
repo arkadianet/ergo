@@ -453,21 +453,30 @@ impl AVLTree {
     }
 
     pub fn resolve(&self, child: &mut NodeId) -> NodeId {
-        let mut resolved_node: Option<NodeId> = None;
-        if let Node::LabelOnly(hdr) = &*child.borrow() {
-            resolved_node = Some(Rc::new(RefCell::new((self.resolver)(&hdr.label.unwrap()))));
-        }
-        if let Some(node) = resolved_node {
-            *child = node
-        }
+        self.resolve_in_place(child);
         child.clone()
+    }
+
+    fn resolve_in_place(&self, child: &mut NodeId) {
+        let resolved = match &*child.borrow() {
+            Node::LabelOnly(hdr) => (self.resolver)(&hdr.label.unwrap()),
+            _ => return,
+        };
+        // A label-only child usually has a single owner. Reuse its cell
+        // only in that case. Shared snapshots and weak references must
+        // keep observing the original node.
+        if let Some(cell) = Rc::get_mut(child) {
+            *cell.get_mut() = resolved;
+        } else {
+            *child = Rc::new(RefCell::new(resolved));
+        }
     }
 
     pub fn copy(&self, node: &NodeId) -> Node {
         let n = &mut *node.borrow_mut();
         if let Node::Internal(r) = n {
-            let _ = self.resolve(&mut r.left);
-            let _ = self.resolve(&mut r.right);
+            self.resolve_in_place(&mut r.left);
+            self.resolve_in_place(&mut r.right);
         }
         n.clone()
     }

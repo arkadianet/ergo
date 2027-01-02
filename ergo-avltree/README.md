@@ -37,7 +37,8 @@ at your option. Upstream's own README is kept as
 - Unpacked leaf keys and values use immutable slices of the proof. A returned
   value can therefore keep the proof alive. Copy the value when it needs an
   independent lifetime. Script verification caches only the packed prefix and
-  reads each verifier's directions separately.
+  reads each verifier's directions separately. Resolving an unshared label
+  reuses its node allocation. Shared nodes keep copy-on-write behavior.
 
 Behaviour relative to crates.io 0.1.1 (all from upstream master):
 

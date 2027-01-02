@@ -168,3 +168,33 @@ fn another_digest_is_refused() {
     assert!(tree.verifier(&Bytes::from(other), &proof).is_err());
     assert!(tree.verifier(&digest.slice(..32), &proof).is_err());
 }
+
+#[test]
+fn resolving_a_label_reuses_only_unshared_cells() {
+    use ergo_avltree::batch_node::{AVLTree, Node, NodeHeader};
+    use std::rc::Rc;
+
+    let tree = AVLTree::new(
+        |digest| Node::LabelOnly(NodeHeader::new_persisted(Some(*digest), None)),
+        KEY,
+        None,
+    );
+    let mut child = Node::new_label(&[7; 32]);
+    let original = Rc::as_ptr(&child);
+    let resolved = tree.resolve(&mut child);
+    assert_eq!(original, Rc::as_ptr(&child));
+    assert!(Rc::ptr_eq(&child, &resolved));
+    assert!(!child.borrow().is_new());
+
+    let mut child = Node::new_label(&[8; 32]);
+    let previous = child.clone();
+    tree.resolve(&mut child);
+    assert!(!Rc::ptr_eq(&previous, &child));
+    assert!(previous.borrow().is_new());
+    assert!(!child.borrow().is_new());
+
+    let mut child = Node::new_label(&[9; 32]);
+    let observer = Rc::downgrade(&child);
+    tree.resolve(&mut child);
+    assert!(observer.upgrade().is_none());
+}
