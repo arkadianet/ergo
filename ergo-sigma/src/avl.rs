@@ -100,6 +100,15 @@ pub fn proof_tree_height(
     key_length: usize,
     value_length_opt: Option<usize>,
 ) -> Option<usize> {
+    proof_tree_layout(proof, key_length, value_length_opt).map(|(height, _)| height)
+}
+
+/// Height and end of the packed tree, including its end marker.
+fn proof_tree_layout(
+    proof: &[u8],
+    key_length: usize,
+    value_length_opt: Option<usize>,
+) -> Option<(usize, usize)> {
     fn advance(proof: &[u8], i: usize, n: usize) -> Option<usize> {
         let end = i.checked_add(n)?;
         (end <= proof.len()).then_some(end)
@@ -149,7 +158,7 @@ pub fn proof_tree_height(
         }
     }
     match heights.as_slice() {
-        [root] => Some(*root as usize),
+        [root] => Some((*root as usize, i + 1)),
         _ => None,
     }
 }
@@ -170,7 +179,7 @@ struct ProofTree {
     key_length: usize,
     value_length_opt: Option<usize>,
     /// The part of the proof that packs the tree, end marker included.
-    packed: Vec<u8>,
+    packed: bytes::Bytes,
     height: usize,
     tree: UnpackedTree,
 }
@@ -212,13 +221,16 @@ impl ProofTrees {
         let index = match known {
             Some(index) => index,
             None => {
-                let height = scan_proof(proof, key_length, value_length_opt, max_tree_height)?;
+                let (height, packed_length) =
+                    scan_proof(proof, key_length, value_length_opt, max_tree_height)?;
+                // The leaf fields share this allocation. Keep exactly the
+                // packed bytes charged to the cache, never a directions tail.
+                let packed = bytes::Bytes::copy_from_slice(&proof[..packed_length]);
                 let unpacked = {
                     let _guard = AvlGuard::arm();
-                    let proof = bytes::Bytes::copy_from_slice(proof);
                     // As in `AvlVerifier::construct`.
                     catch_unwind(AssertUnwindSafe(|| {
-                        UnpackedTree::new(&proof, crate_tree(key_length, value_length_opt))
+                        UnpackedTree::new(&packed, crate_tree(key_length, value_length_opt))
                     }))
                 };
                 let tree = match unpacked {
@@ -230,7 +242,7 @@ impl ProofTrees {
                         ))
                     }
                 };
-                let packed = proof[..tree.packed_length()].to_vec();
+                debug_assert_eq!(tree.packed_length(), packed.len());
                 let held =
                     |known: &[ProofTree]| known.iter().map(|t| t.packed.len()).sum::<usize>();
                 while !self.known.is_empty()
@@ -256,9 +268,10 @@ impl ProofTrees {
                 bound: max_tree_height,
             });
         }
-        let starting_digest = bytes::Bytes::copy_from_slice(digest);
-        let proof = bytes::Bytes::copy_from_slice(proof);
-        match known.tree.verifier(&starting_digest, &proof) {
+        match known
+            .tree
+            .verifier_with_directions(digest, &proof[known.packed.len()..])
+        {
             Ok(verifier) => Ok(AvlVerifier {
                 root_height: i64::from(digest[AVL_DIGEST_LENGTH - 1]),
                 inner: Some(verifier),
@@ -300,27 +313,27 @@ fn check_lengths(digest: &[u8], key_length: usize) -> Result<(), AvlVerifierErro
     Ok(())
 }
 
-/// Structural pre-scan, returning the tree's height. A proof that fails here
-/// also fails the crate's reconstruction (same grammar, same failure points),
-/// so the verdict is unchanged; the crate is simply never handed a proof it
-/// would reject mid-parse, which would otherwise drop a partially built (and
-/// possibly very deep) tree.
+/// Structural pre-scan, returning the tree's height and packed length.
+/// A proof that fails here also fails the crate's reconstruction
+/// (same grammar, same failure points). This avoids constructing and
+/// dropping a partially built, possibly very deep tree.
 fn scan_proof(
     proof: &[u8],
     key_length: usize,
     value_length_opt: Option<usize>,
     max_tree_height: usize,
-) -> Result<usize, AvlVerifierError> {
-    let height = proof_tree_height(proof, key_length, value_length_opt).ok_or_else(|| {
-        AvlVerifierError::Rejected("malformed AVL proof: tree reconstruction fails".to_string())
-    })?;
+) -> Result<(usize, usize), AvlVerifierError> {
+    let (height, packed_length) = proof_tree_layout(proof, key_length, value_length_opt)
+        .ok_or_else(|| {
+            AvlVerifierError::Rejected("malformed AVL proof: tree reconstruction fails".to_string())
+        })?;
     if height > max_tree_height {
         return Err(AvlVerifierError::TooTall {
             height,
             bound: max_tree_height,
         });
     }
-    Ok(height)
+    Ok((height, packed_length))
 }
 
 /// `BatchAVLVerifier::perform_one_operation`, failing a key whose length is
@@ -866,6 +879,47 @@ mod tests {
             key: bytes::Bytes::from(key.to_vec()),
             value: bytes::Bytes::from(value),
         }
+    }
+
+    #[test]
+    fn cached_proof_trees_keep_the_packed_prefix_and_read_each_directions_tail() {
+        let mut prover = new_prover();
+        let (a, b) = ([1; 32], [2; 32]);
+        for key in [a, b] {
+            prover
+                .perform_one_operation(&ProverOp::Insert(pk(key, vec![key[0]])))
+                .unwrap();
+        }
+        prover.generate_proof();
+        let digest = prover_digest(&mut prover);
+        let mut proof_for = |keys: [[u8; 32]; 2]| {
+            for key in keys {
+                prover
+                    .perform_one_operation(&ProverOp::Lookup(bytes::Bytes::copy_from_slice(&key)))
+                    .unwrap();
+            }
+            prover.generate_proof().to_vec()
+        };
+        let mut first = proof_for([a, b]);
+        let second = proof_for([b, a]);
+        let (_, end) = proof_tree_layout(&first, 32, None).unwrap();
+        assert_eq!(first[..end], second[..end]);
+        assert_ne!(first[end..], second[end..]);
+        first.resize(first.len() + MAX_PACKED_BYTES, 0);
+
+        let mut trees = ProofTrees::default();
+        let mut one = trees.verifier(&digest, &first, 32, None, 255).unwrap();
+        drop(first);
+        assert!(trees.knows(&second, 32, None));
+        let mut two = trees.verifier(&digest, &second, 32, None, 255).unwrap();
+        assert_eq!(trees.known.len(), 1);
+        assert_eq!(trees.known[0].packed, second[..end]);
+        assert_eq!(one.lookup(&a).unwrap(), Some(vec![1]));
+        assert_eq!(two.lookup(&b).unwrap(), Some(vec![2]));
+        assert_eq!(one.lookup(&b).unwrap(), Some(vec![2]));
+        assert_eq!(two.lookup(&a).unwrap(), Some(vec![1]));
+        assert_eq!(one.digest(), Some(digest.clone()));
+        assert_eq!(two.digest(), Some(digest));
     }
 
     // ----- SANTA authds regression: adverse-malicious-extra-nodes -----

@@ -364,10 +364,14 @@ impl LeafNode {
     }
 
     pub fn new(key: &ADKey, value: &ADValue, next_node_key: &ADKey) -> NodeId {
+        Self::new_owned(key.clone(), value.clone(), next_node_key.clone())
+    }
+
+    pub(crate) fn new_owned(key: ADKey, value: ADValue, next_node_key: ADKey) -> NodeId {
         Rc::new(RefCell::new(Node::Leaf(LeafNode {
-            hdr: NodeHeader::new(None, Some(key.clone())),
-            value: value.clone(),
-            next_node_key: next_node_key.clone(),
+            hdr: NodeHeader::new(None, Some(key)),
+            value,
+            next_node_key,
         })))
     }
 

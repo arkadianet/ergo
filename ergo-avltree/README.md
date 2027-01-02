@@ -34,6 +34,10 @@ at your option. Upstream's own README is kept as
   sentinel checks, which inspect the key in place. Labels already present
   are read without allocating a traversal stack, and the prover reuses
   direction storage between batches.
+- Unpacked leaf keys and values use immutable slices of the proof. A returned
+  value can therefore keep the proof alive. Copy the value when it needs an
+  independent lifetime. Script verification caches only the packed prefix and
+  reads each verifier's directions separately.
 
 Behaviour relative to crates.io 0.1.1 (all from upstream master):
 

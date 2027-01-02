@@ -113,6 +113,12 @@ fn shared_and_own_trees_give_the_same_results() {
                 .and_then(|t| t.verifier(&digest, &proof).ok())
         };
 
+        let from_directions = || {
+            shared.as_ref().and_then(|tree| {
+                tree.verifier_with_directions(&digest, &proof[tree.packed_length()..])
+                    .ok()
+            })
+        };
         let expected = replay(own(), &operations);
         match (&expected, round % 2) {
             (Some(_), 0) => good += 1,
@@ -126,7 +132,14 @@ fn shared_and_own_trees_give_the_same_results() {
             expected,
             "round {round}"
         );
-        assert_eq!(replay(from_shared(), &others), replay(own(), &others));
+        assert_eq!(
+            replay(from_directions(), &operations),
+            expected,
+            "directions round {round}"
+        );
+        let other_results = replay(own(), &others);
+        assert_eq!(replay(from_shared(), &others), other_results);
+        assert_eq!(replay(from_directions(), &others), other_results);
         assert_eq!(
             replay(from_shared(), &operations),
             expected,
