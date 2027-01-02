@@ -2263,6 +2263,7 @@ mod tests {
             block_compression: true,
             section_declines: true,
             history_ranges: true,
+            header_ranges: true,
         };
         let ranges = Extensions {
             history_ranges: true,
@@ -2272,10 +2273,23 @@ mod tests {
             section_declines: true,
             ..Default::default()
         };
+        let headers = Extensions {
+            header_ranges: true,
+            ..Default::default()
+        };
         for (agreement, len, prefix, negotiated) in [
             (Extensions::default(), 78u32, &[][..], false),
             (ranges, 79, &[], true),
             (declines, 12811, &[], true),
+            (headers, 400_410, &[], true),
+            (headers, 400_409, &[4, 1, 2], true),
+            (headers, 42, &[4, 1, 0], true),
+            (headers, 8, &[4, 1, 1], true),
+            (headers, 11, &[4, 1, 2], true),
+            (headers, 41, &[4, 1, 3], true),
+            (all, 400_410, &[4, 1, 1], true),
+            (headers, 78, &[1, 1], false),
+            (declines, 41, &[4, 1], false),
             (all, 2_048_576, &[], true),
             (all, 1_000_000, &[3, 1, 0], true),
             (all, 1_000_000, &[2, 1, 0], true),
@@ -2363,6 +2377,49 @@ mod tests {
             (3 * frame.len() + reply.len()) as u64
         );
         assert_eq!(budget.bytes.available_permits(), PER_READER_MAX);
+    }
+
+    #[tokio::test]
+    async fn large_header_replies_stay_metered_and_opaque_until_a_tag_is_matched() {
+        use crate::extensions::{compress_header_page, ExtensionMessage};
+
+        let budget = ReadBudget::new(PER_READER_MAX);
+        let (mut tx, mut rx) = connected_pair().await;
+        rx.extensions.header_ranges = true;
+        rx.extensions.block_compression = true;
+        let progress = Arc::new(AtomicU64::new(0));
+        rx.count_progress(progress.clone());
+        let mut headers = vec![vec![0; 999]; 400];
+        let mut x = 1234567u32;
+        for byte in headers.iter_mut().take(100).flatten() {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *byte = x as u8;
+        }
+        let raw = ExtensionMessage::Headers { tag: 1, headers }
+            .encode()
+            .unwrap();
+        let mut packed = compress_header_page(&raw).unwrap();
+        assert!(packed.len() > READ_BUF_SIZE);
+        // Deliberately break the inner checksum. The socket has no request
+        // state, so it must leave even this decode decision to the node.
+        *packed.last_mut().unwrap() ^= 1;
+        for payload in [raw, packed] {
+            let (sent, read) = tokio::join!(
+                tx.send(CODE_P2P_EXTENSION, payload.clone()),
+                rx.read_frame_body_metered(&budget)
+            );
+            sent.unwrap();
+            let (received, held) = read.unwrap();
+            assert_eq!(received.code, CODE_P2P_EXTENSION);
+            assert_eq!(received.payload, payload);
+            assert_eq!(progress.load(Ordering::Relaxed), 0);
+            assert!(PER_READER_MAX - budget.bytes.available_permits() >= payload.len());
+            assert_eq!(budget.slots_available(), 1);
+            drop(held);
+            assert_eq!(budget.bytes.available_permits(), PER_READER_MAX);
+        }
     }
 
     #[tokio::test]

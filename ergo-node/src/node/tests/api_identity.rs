@@ -33,6 +33,7 @@ pub(super) fn cfg_with_mode(
         block_compression: false,
         section_declines: false,
         history_ranges: false,
+        header_ranges: false,
         peer_limits: PeerLimits::default(),
         bind_addr: None,
         declared_addr: None,

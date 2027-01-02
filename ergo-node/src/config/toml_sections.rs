@@ -511,6 +511,7 @@ pub(super) struct TomlPeers {
     pub(super) block_compression: Option<bool>,
     pub(super) section_declines: Option<bool>,
     pub(super) history_ranges: Option<bool>,
+    pub(super) header_ranges: Option<bool>,
 }
 
 /// `[sync]` TOML section: tunables for the download pipeline.

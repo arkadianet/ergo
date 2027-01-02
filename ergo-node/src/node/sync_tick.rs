@@ -170,6 +170,7 @@ pub(super) fn handle_sync_tick_at(state: &mut NodeState, now: Instant) {
     let tick_started = Instant::now();
     maybe_emit_gauges(state, now);
     super::extensions::tick(state, now);
+    super::header_ranges::expire(state, now);
     match state.store.repair_block_files(now) {
         Ok(sections) if !sections.is_empty() => {
             let requests = state.executor.request_block_repair(
@@ -475,6 +476,9 @@ pub(super) fn handle_sync_tick_at(state: &mut NodeState, now: Instant) {
             .filter(|(addr, _)| selected.contains(addr))
             .collect();
         for (peer_id, sv) in peer_list {
+            if super::header_ranges::try_request(state, peer_id, now) {
+                continue;
+            }
             // Step C path: if eligible, send a single-anchor V1 SyncInfo
             // (Scala interprets as `Fork`, returns up to 400 novel IDs).
             // Otherwise fall back to the standard tip-tail payload.

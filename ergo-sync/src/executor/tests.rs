@@ -1,3 +1,5 @@
+mod header_ranges;
+
 use super::*;
 use ergo_p2p::peer::Penalty;
 use ergo_p2p::peer_manager::PeerManager;

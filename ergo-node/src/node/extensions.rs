@@ -17,6 +17,7 @@ const EXPIRE: Duration = Duration::from_secs(180);
 pub(super) struct PeerExtensions {
     pub agreed: Extensions,
     pub last_request: u32,
+    pub headers: super::header_ranges::HeaderRanges,
     last_received: Option<Instant>,
     remote: Option<HistoryRanges>,
     // Remember the local chain we checked. An anchor ahead of the tip

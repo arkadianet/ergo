@@ -45,6 +45,9 @@ pub(super) fn send_initial_sync_info(
     if popow_blocks_sync_info(state) {
         return;
     }
+    if super::header_ranges::try_request(state, *peer, now) {
+        return;
+    }
     if !try_send_anchor_sync_info(state, peer, now) {
         match ergo_sync::coordinator::build_sync_info_payload(sync_version, &state.store) {
             Ok(payload) => {
@@ -180,6 +183,9 @@ pub(super) fn send_post_header_sync_info(
     out: &mut Vec<Action>,
 ) {
     if !state.registry.peers.contains_key(&peer) {
+        return;
+    }
+    if super::header_ranges::try_request(state, peer, now) {
         return;
     }
     if !try_send_anchor_sync_info(state, &peer, now) {

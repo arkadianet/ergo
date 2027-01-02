@@ -2306,19 +2306,22 @@ fn peers_allow_local_defaults_off_and_parses_when_set() {
 #[test]
 fn p2p_extensions_require_independent_opt_in() {
     let defaults = NodeConfig::load(minimal_cli(Some(&default_toml()))).unwrap();
-    assert!(!defaults.block_compression && !defaults.section_declines && !defaults.history_ranges);
-    for (compression, declines, history) in [
-        (true, false, false),
-        (false, true, false),
-        (false, false, true),
-        (true, true, true),
-    ] {
+    assert!(
+        !defaults.block_compression
+            && !defaults.section_declines
+            && !defaults.history_ranges
+            && !defaults.header_ranges
+    );
+    for mask in 0..16 {
+        let (compression, declines, history, headers) =
+            (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0);
         let path = write_toml(&format!(
             r#"[peers]
 known = ["127.0.0.1:9030"]
 block_compression = {compression}
 section_declines = {declines}
 history_ranges = {history}
+header_ranges = {headers}
 "#
         ));
         let cfg = NodeConfig::load(minimal_cli(Some(&path))).unwrap();
@@ -2326,9 +2329,10 @@ history_ranges = {history}
             (
                 cfg.block_compression,
                 cfg.section_declines,
-                cfg.history_ranges
+                cfg.history_ranges,
+                cfg.header_ranges
             ),
-            (compression, declines, history)
+            (compression, declines, history, headers)
         );
     }
 }

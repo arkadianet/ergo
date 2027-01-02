@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use ergo_p2p::block_compression;
 use ergo_p2p::connection::MAX_PAYLOAD_SIZE;
-use ergo_p2p::extensions::{ExtensionMessage, Extensions};
+use ergo_p2p::extensions::{self, ExtensionMessage, Extensions};
 use ergo_p2p::framing::{wire_len, MessageFrame};
 use ergo_p2p::message::{CODE_MODIFIER, CODE_P2P_EXTENSION};
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
@@ -22,6 +22,7 @@ pub struct Sender {
     connection: u64,
     tx: mpsc::Sender<QueuedFrame>,
     bytes: Arc<Semaphore>,
+    page: Arc<Semaphore>,
     stop: watch::Sender<bool>,
 }
 
@@ -36,6 +37,36 @@ pub struct Receiver {
 pub struct QueuedFrame {
     frame: MessageFrame,
     _permit: OwnedSemaphorePermit,
+    _page: Option<Box<PagePermit>>,
+}
+
+/// One page per socket, eight across the process, from the first lookup
+/// through compression, queueing and writing. Dropping any stage frees both.
+static PAGES: Semaphore = Semaphore::const_new(8);
+
+struct PagePermit {
+    _peer: OwnedSemaphorePermit,
+    _global: tokio::sync::SemaphorePermit<'static>,
+}
+
+pub(crate) struct PageReservation<'a> {
+    sender: &'a Sender,
+    permit: PagePermit,
+}
+
+impl PageReservation<'_> {
+    pub(crate) fn send(self, tag: u32, headers: Vec<Vec<u8>>) -> Result<(), SendError> {
+        let payload = ExtensionMessage::Headers { tag, headers }
+            .encode()
+            .map_err(|_| SendError)?;
+        self.sender.enqueue(
+            MessageFrame {
+                code: CODE_P2P_EXTENSION,
+                payload,
+            },
+            Some(Box::new(self.permit)),
+        )
+    }
 }
 
 static ENCODERS: Semaphore = Semaphore::const_new(block_compression::WORKERS_PER_DIRECTION);
@@ -45,14 +76,15 @@ impl QueuedFrame {
     /// If both encoder slots are busy, send plain without queuing more work.
     pub(super) async fn prepare(mut self, negotiated: Extensions) -> std::io::Result<Self> {
         if self.code == CODE_P2P_EXTENSION {
-            // Only try_send_extension can enqueue such a frame. Recheck
+            // Only typed APIs can enqueue such a frame. Recheck
             // against this socket immediately before it goes on the wire.
             if !negotiated.supports([self.payload[0], self.payload[1]]) {
                 return Err(std::io::Error::other("unnegotiated outbound extension"));
             }
-            return Ok(self);
-        }
-        if !negotiated.block_compression
+            if self._page.is_none() {
+                return Ok(self);
+            }
+        } else if !negotiated.block_compression
             || self.code != CODE_MODIFIER
             || !block_compression::eligible(&self.payload)
         {
@@ -63,7 +95,12 @@ impl QueuedFrame {
         };
         tokio::task::spawn_blocking(move || {
             let _worker = worker;
-            if let Some(payload) = block_compression::encode(&self.payload) {
+            let encoded = if self._page.is_some() {
+                extensions::compress_header_page(&self.payload)
+            } else {
+                block_compression::encode(&self.payload)
+            };
+            if let Some(payload) = encoded {
                 self.frame = MessageFrame {
                     code: CODE_P2P_EXTENSION,
                     payload,
@@ -95,6 +132,7 @@ fn with_limits(messages: usize, bytes: usize) -> (Sender, Receiver) {
             connection,
             tx,
             bytes: Arc::new(Semaphore::new(bytes)),
+            page: Arc::new(Semaphore::new(1)),
             stop,
         },
         Receiver {
@@ -121,18 +159,40 @@ impl Sender {
         self.tx.capacity()
     }
 
+    pub(crate) fn reserve_header_page(&self) -> Option<PageReservation<'_>> {
+        if self.slots() == 0 || *self.stop.borrow() {
+            return None;
+        }
+        Some(PageReservation {
+            sender: self,
+            permit: PagePermit {
+                _peer: self.page.clone().try_acquire_owned().ok()?,
+                _global: PAGES.try_acquire().ok()?,
+            },
+        })
+    }
+
     /// Bounded control traffic is best effort. It shares both limits with
     /// data but cannot force a disconnect when no room remains.
     pub fn try_send_extension(&self, msg: ExtensionMessage) -> Result<(), SendError> {
-        self.enqueue(MessageFrame {
-            code: CODE_P2P_EXTENSION,
-            payload: msg.encode().map_err(|_| SendError)?,
-        })
+        if matches!(
+            msg,
+            ExtensionMessage::Headers { .. } | ExtensionMessage::CompressedHeaders { .. }
+        ) {
+            return Err(SendError);
+        }
+        self.enqueue(
+            MessageFrame {
+                code: CODE_P2P_EXTENSION,
+                payload: msg.encode().map_err(|_| SendError)?,
+            },
+            None,
+        )
     }
 
     pub fn try_send(&self, frame: MessageFrame) -> Result<(), SendError> {
         // The action loop may never enqueue an arbitrary envelope.
-        if frame.code == CODE_P2P_EXTENSION || self.enqueue(frame).is_err() {
+        if frame.code == CODE_P2P_EXTENSION || self.enqueue(frame, None).is_err() {
             // Wake the socket task even when it is blocked writing. Callers
             // that ignore a failed dispatch cannot leave the peer alive.
             let _ = self.stop.send(true);
@@ -141,7 +201,7 @@ impl Sender {
         Ok(())
     }
 
-    fn enqueue(&self, frame: MessageFrame) -> Result<(), SendError> {
+    fn enqueue(&self, frame: MessageFrame, page: Option<Box<PagePermit>>) -> Result<(), SendError> {
         if *self.stop.borrow() || frame.payload.len() > MAX_PAYLOAD_SIZE {
             return Err(SendError);
         }
@@ -156,6 +216,7 @@ impl Sender {
             .try_send(QueuedFrame {
                 frame,
                 _permit: permit,
+                _page: page,
             })
             .map_err(|_| SendError)
     }

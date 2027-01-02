@@ -661,6 +661,15 @@ impl SyncCoordinator {
         actions
     }
 
+    /// A matched range replaces any race with an ordinary header request.
+    /// Only validated headers settle the original timer. Preserve the
+    /// separate sender allowance for the legacy reply still in transit.
+    pub(crate) fn note_validated_range_header(&mut self, header_id: &[u8; 32], now: Instant) {
+        self.delivery
+            .mark_received(ModifierTypeId::Header.as_byte(), header_id);
+        self.last_modifier_got_time = Some(now);
+    }
+
     /// Called after a header has been validated and persisted.
     /// Updates sync state. Only requests block sections once header chain
     /// is synced (matches Scala's isHeadersChainSynced gate).

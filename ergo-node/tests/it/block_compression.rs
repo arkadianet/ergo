@@ -381,7 +381,8 @@ async fn scala_609_vectors_stay_standard_in_both_directions() {
     let scala = deserialize_handshake(&wire).unwrap();
     assert_eq!(serialize_handshake(&scala), wire);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (conn, mut reference) = pair(&listener, handshake(&[V1, [2, 1], [3, 1]]), scala).await;
+    let (conn, mut reference) =
+        pair(&listener, handshake(&[V1, [2, 1], [3, 1], [4, 1]]), scala).await;
     assert_eq!(conn.extensions(), Default::default());
     assert_eq!(reference.extensions(), Default::default());
     let mut peer = Peer::start(conn);
@@ -475,6 +476,7 @@ async fn mixed_section_requests_and_history_on_live_sockets() {
         block_compression: true,
         section_declines: true,
         history_ranges: true,
+        header_ranges: false,
     };
     let original = reply(102);
     for offers in [vec![], vec![V1], vec![[2, 1]], vec![[3, 1]], all.offers()] {

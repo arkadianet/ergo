@@ -38,6 +38,7 @@ mod reorg;
 mod section_copy;
 mod startup;
 
+pub use header_pipeline::HeaderRangeResult;
 #[cfg(test)]
 pub(crate) use header_pipeline::{ORPHAN_HEADER_IBD_LOOKAHEAD, ORPHAN_HEADER_LIMIT};
 #[cfg(test)]

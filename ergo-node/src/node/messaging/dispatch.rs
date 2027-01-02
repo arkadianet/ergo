@@ -532,6 +532,9 @@ fn handle_extension(
     payload: &[u8],
     now: Instant,
 ) -> Vec<Action> {
+    if payload.starts_with(&ergo_p2p::extensions::HEADER_RANGES) {
+        return crate::node::header_ranges::handle(state, peer, payload, now);
+    }
     let invalid = || {
         vec![Action::Penalize {
             peer,
@@ -1357,6 +1360,11 @@ fn asked_bytes(state: &NodeState, peer: &PeerId, code: u8, payload: &[u8]) -> us
                     .map(|(_, bytes)| bytes)
                     .sum()
             })
+        }
+        message::CODE_P2P_EXTENSION
+            if crate::node::header_ranges::solicited(state, peer, payload) =>
+        {
+            usize::MAX
         }
         // The id of a chunk is only known once its bytes are hashed.
         message::CODE_UTXO_CHUNK if state.chunks_asked.contains_key(peer) => usize::MAX,

@@ -302,7 +302,8 @@ pub(super) fn flush_actions(state: &mut NodeState, mut actions: Vec<Action>) {
                 payload,
             } => {
                 if code == message::CODE_SYNC_INFO
-                    && super::sync_helpers::popow_blocks_sync_info(state)
+                    && (super::sync_helpers::popow_blocks_sync_info(state)
+                        || super::header_ranges::waiting(state, &peer))
                 {
                     continue;
                 }

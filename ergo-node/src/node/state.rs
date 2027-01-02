@@ -40,12 +40,14 @@ pub(crate) struct PeerRuntime {
 
 pub(crate) struct PeerRegistry {
     pub(super) peers: HashMap<PeerId, PeerRuntime>,
+    pub(super) header_work: super::header_ranges::WorkWindow,
 }
 
 impl PeerRegistry {
     pub(super) fn new() -> Self {
         Self {
             peers: HashMap::new(),
+            header_work: Default::default(),
         }
     }
 

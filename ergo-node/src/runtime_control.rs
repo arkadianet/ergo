@@ -111,6 +111,7 @@ impl RuntimeControl {
                 "block_compression": config.block_compression,
                 "section_declines": config.section_declines,
                 "history_ranges": config.history_ranges,
+                "header_ranges": config.header_ranges,
             },
             "sync": {
                 "download_window": config.download_window,

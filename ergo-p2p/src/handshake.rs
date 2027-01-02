@@ -617,6 +617,7 @@ mod tests {
             block_compression: true,
             section_declines: true,
             history_ranges: true,
+            header_ranges: false,
         };
         let mut local = make_test_handshake();
         let old_len = serialize_handshake(&local).len();
@@ -662,6 +663,49 @@ mod tests {
             assert_eq!(
                 Extensions::negotiated(&local, &parsed),
                 Extensions::default()
+            );
+        }
+    }
+
+    #[test]
+    fn header_ranges_add_only_one_pair_and_do_not_require_bulk_compression() {
+        use crate::extensions::{Extensions, HEADER_RANGES};
+        let all = Extensions {
+            block_compression: true,
+            section_declines: true,
+            history_ranges: true,
+            header_ranges: true,
+        };
+        let mut local = make_test_handshake();
+        let old_len = serialize_handshake(&local).len();
+        local
+            .peer_spec
+            .features
+            .push(PeerFeature::P2pExtensions(all.offers()));
+        let wire = serialize_handshake(&local);
+        assert_eq!(wire.len(), old_len + 18);
+        assert_eq!(
+            hex::encode(&wire[old_len..]),
+            "78104552474f2d4558010101020103010401"
+        );
+        let local = deserialize_handshake(&wire).unwrap();
+        assert_eq!(Extensions::negotiated(&local, &local), all);
+        let legacy = make_test_handshake();
+        assert_eq!(
+            Extensions::negotiated(&local, &legacy),
+            Extensions::default()
+        );
+        for pair in [HEADER_RANGES, crate::block_compression::V1, [4, 2]] {
+            let mut remote = legacy.clone();
+            remote
+                .peer_spec
+                .features
+                .push(PeerFeature::P2pExtensions(vec![pair]));
+            let negotiated = Extensions::negotiated(&local, &remote);
+            assert_eq!(negotiated, Extensions::negotiated(&remote, &local));
+            assert_eq!(
+                negotiated.offers(),
+                if pair == [4, 2] { vec![] } else { vec![pair] }
             );
         }
     }

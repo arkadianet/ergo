@@ -11,6 +11,9 @@ use crate::handshake::Handshake;
 use crate::message::MAX_INV_OBJECTS;
 use crate::types::ModifierTypeId;
 
+mod header_ranges;
+pub use header_ranges::{compress_header_page, HEADER_RANGES, MAX_HEADER_BYTES, MAX_HEADER_COUNT};
+
 pub const SECTION_DECLINES: [u8; 2] = [2, 1];
 pub const HISTORY_RANGES: [u8; 2] = [3, 1];
 const GET: u8 = 0;
@@ -28,15 +31,21 @@ pub struct Extensions {
     pub block_compression: bool,
     pub section_declines: bool,
     pub history_ranges: bool,
+    pub header_ranges: bool,
 }
 
 impl Extensions {
     /// One list in canonical order, with no options in the handshake.
     pub fn offers(self) -> Vec<[u8; 2]> {
-        [block_compression::V1, SECTION_DECLINES, HISTORY_RANGES]
-            .into_iter()
-            .filter(|pair| self.supports(*pair))
-            .collect()
+        [
+            block_compression::V1,
+            SECTION_DECLINES,
+            HISTORY_RANGES,
+            HEADER_RANGES,
+        ]
+        .into_iter()
+        .filter(|pair| self.supports(*pair))
+        .collect()
     }
 
     pub fn supports(self, pair: [u8; 2]) -> bool {
@@ -44,6 +53,7 @@ impl Extensions {
             block_compression::V1 => self.block_compression,
             SECTION_DECLINES => self.section_declines,
             HISTORY_RANGES => self.history_ranges,
+            HEADER_RANGES => self.header_ranges,
             _ => false,
         }
     }
@@ -54,12 +64,15 @@ impl Extensions {
             block_compression: agreed(block_compression::V1),
             section_declines: agreed(SECTION_DECLINES),
             history_ranges: agreed(HISTORY_RANGES),
+            header_ranges: agreed(HEADER_RANGES),
         }
     }
 
     pub(crate) fn max_payload(self) -> usize {
         if self.block_compression {
             block_compression::MAX_ENCODED
+        } else if self.header_ranges {
+            header_ranges::MAX_PAYLOAD
         } else if self.section_declines {
             MAX_REQUEST
         } else if self.history_ranges {
@@ -80,6 +93,7 @@ pub(crate) fn valid_length(pair: [u8; 2], operation: u8, len: usize) -> bool {
             _ => false,
         },
         HISTORY_RANGES => len == HISTORY_SIZE,
+        HEADER_RANGES => header_ranges::valid_length(operation, len),
         _ => false,
     }
 }
@@ -162,13 +176,29 @@ pub enum ExtensionMessage {
         reasons: Vec<u8>,
     },
     History(HistoryRanges),
+    GetHeaders {
+        tag: u32,
+        after: [u8; 32],
+        limit: u16,
+    },
+    Headers {
+        tag: u32,
+        headers: Vec<Vec<u8>>,
+    },
+    /// Opaque until the node has matched this socket and tag to a live
+    /// request and reserved work for its limit.
+    CompressedHeaders {
+        tag: u32,
+        original_len: u32,
+        frame: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ExtensionError {
     #[error("invalid control message prefix or length")]
     InvalidEnvelope,
-    #[error("zero section request tag")]
+    #[error("zero request tag")]
     InvalidTag,
     #[error("invalid typed section list")]
     InvalidRequest,
@@ -176,6 +206,8 @@ pub enum ExtensionError {
     InvalidDecline,
     #[error("invalid history anchor or range")]
     InvalidRange,
+    #[error("invalid header range request or reply")]
+    InvalidHeaders,
 }
 
 fn check_request(modifier_type: u8, ids: &[[u8; 32]]) -> Result<(), ExtensionError> {
@@ -203,6 +235,17 @@ fn check_anchor(height: u32) -> Result<(), ExtensionError> {
         return Err(ExtensionError::InvalidRange);
     }
     Ok(())
+}
+
+fn tagged(pair: [u8; 2], op: u8, tag: u32, size: usize) -> Result<Vec<u8>, ExtensionError> {
+    if tag == 0 {
+        return Err(ExtensionError::InvalidTag);
+    }
+    let mut out = Vec::with_capacity(TAGGED_PREFIX + size);
+    out.extend_from_slice(&pair);
+    out.push(op);
+    out.extend_from_slice(&tag.to_be_bytes());
+    Ok(out)
 }
 
 impl ExtensionMessage {
@@ -252,16 +295,6 @@ impl ExtensionMessage {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, ExtensionError> {
-        let tagged = |op, tag: u32, size| {
-            if tag == 0 {
-                return Err(ExtensionError::InvalidTag);
-            }
-            let mut out = Vec::with_capacity(TAGGED_PREFIX + size);
-            out.extend_from_slice(&SECTION_DECLINES);
-            out.push(op);
-            out.extend_from_slice(&tag.to_be_bytes());
-            Ok(out)
-        };
         match self {
             Self::GetSections {
                 tag,
@@ -269,7 +302,7 @@ impl ExtensionMessage {
                 ids,
             } => {
                 check_request(*modifier_type, ids)?;
-                let mut out = tagged(GET, *tag, 1 + 2 + 32 * ids.len())?;
+                let mut out = tagged(SECTION_DECLINES, GET, *tag, 1 + 2 + 32 * ids.len())?;
                 out.push(*modifier_type);
                 encode_vlq_into(ids.len() as u64, &mut out);
                 out.extend_from_slice(ids.as_flattened());
@@ -277,10 +310,17 @@ impl ExtensionMessage {
             }
             Self::Decline { tag, reasons } => {
                 check_reasons(reasons)?;
-                let mut out = tagged(DECLINE, *tag, reasons.len())?;
+                let mut out = tagged(SECTION_DECLINES, DECLINE, *tag, reasons.len())?;
                 out.extend_from_slice(reasons);
                 Ok(out)
             }
+            Self::GetHeaders { tag, after, limit } => header_ranges::get(*tag, after, *limit),
+            Self::Headers { tag, headers } => header_ranges::plain(*tag, headers),
+            Self::CompressedHeaders {
+                tag,
+                original_len,
+                frame,
+            } => header_ranges::compressed(*tag, *original_len, frame),
             Self::History(history) => {
                 check_anchor(history.anchor_height)?;
                 let mut out = Vec::with_capacity(HISTORY_SIZE);
@@ -348,6 +388,7 @@ impl ExtensionMessage {
                     ids: ids.to_vec(),
                 })
             }
+            HEADER_RANGES => header_ranges::decode(payload),
             HISTORY_RANGES => {
                 let anchor_height = u32::from_be_bytes(payload[2..6].try_into().unwrap());
                 check_anchor(anchor_height)?;
