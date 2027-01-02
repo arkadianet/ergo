@@ -38,27 +38,30 @@
 //! requires an explicit operator policy. If the total proceeds cannot
 //! clear the dust floor, no claim is produced.
 
+use ergo_primitives::digest::Digest32;
 use ergo_primitives::reader::VlqReader;
 use ergo_primitives::writer::VlqWriter;
 use ergo_ser::address::build_p2pk_tree_bytes;
 use ergo_ser::block_transactions::block_form;
-use ergo_ser::ergo_box::{write_ergo_box_candidate, ErgoBox, ErgoBoxCandidate};
+use ergo_ser::ergo_box::{box_id_with, write_ergo_box_candidate, ErgoBox, ErgoBoxCandidate};
 use ergo_ser::ergo_tree::{read_ergo_tree, ErgoTree};
 use ergo_ser::header::Header;
 use ergo_ser::input::{ContextExtension, Input, SpendingProof};
 use ergo_ser::register::AdditionalRegisters;
 use ergo_ser::sigma_type::SigmaType;
 use ergo_ser::sigma_value::SigmaValue;
-use ergo_ser::token::Token;
 use ergo_ser::transaction::Transaction;
 use ergo_validation::storage_rent::{compute_storage_fee, DISTINCT_RENT_OUTPUTS_ACTIVATION_HEIGHT};
 use ergo_validation::{
-    reemission_obligation_core, validate_transaction_parsed, CheckedTransaction, CostAccumulator,
-    ProtocolParams, ReemissionRuleInputs, TransactionContext, TxValidationCtx, TxValidationRules,
+    reemission_obligation_core, validate_transaction_parsed_with_group_elements,
+    CheckedTransaction, CostAccumulator, ProtocolParams, ReemissionRuleInputs, TransactionContext,
+    TxValidationCtx, TxValidationRules,
 };
 
-use crate::error::MiningError;
+use crate::coinbase::merge_tokens;
+use crate::error::{check_build_cancelled, MiningError};
 use crate::policy::RentTokenPolicy;
+use crate::tx_selection::vlq_size;
 
 /// `Constants.StorageIndexVarId` — the context-extension key carrying the
 /// recreated-output index on a storage-rent input. Mirrors the private
@@ -146,12 +149,120 @@ pub fn build_rent_claim_with_policy(
     if !params.has_parameter(1) {
         return Ok(None);
     }
+    let mut scratch = VlqWriter::new();
+    let sources = eligible
+        .iter()
+        .filter(|b| is_rent_eligible(b, current_height, params, reemission_rules))
+        .map(|b| RentSource::prepare(b, params, &mut scratch));
+    let payout = payout_template(miner_pubkey, current_height)?;
+    assemble_claim(
+        sources,
+        current_height,
+        params,
+        max_claims,
+        &payout,
+        token_policy,
+        skipped_preservation_out,
+    )
+}
+
+/// Reuse the same ID and fee across proportional retries. A received
+/// non-canonical box is charged on its received bytes, even when the
+/// scratch writer produces a shorter canonical encoding.
+#[derive(Clone, Copy)]
+struct RentSource<'a> {
+    b: &'a ErgoBox,
+    id: Digest32,
+    fee: i32,
+}
+
+impl<'a> RentSource<'a> {
+    fn prepare(
+        b: &'a ErgoBox,
+        params: &ProtocolParams,
+        scratch: &mut VlqWriter,
+    ) -> Result<Self, MiningError> {
+        let id = box_id_with(scratch, b).map_err(|e| MiningError::IdComputation {
+            op: "rent_box_bytes",
+            reason: format!("{e:?}"),
+        })?;
+        let len = if b.candidate.received_box_identity().is_some() {
+            rent_box_len(b)?
+        } else {
+            scratch.len() as i32
+        };
+        Ok(Self {
+            b,
+            id,
+            fee: compute_storage_fee(len, params.storage_fee_factor),
+        })
+    }
+}
+
+fn is_rent_eligible(
+    b: &ErgoBox,
+    current_height: u32,
+    params: &ProtocolParams,
+    reemission_rules: Option<&ReemissionRuleInputs>,
+) -> bool {
+    // Eligibility: box must be old enough. The validator enforces
+    // `box_age >= storage_period`; skip anything younger so we never
+    // build an input the validator would reject.
+    let box_age = current_height.saturating_sub(b.candidate.creation_height);
+    if box_age < params.storage_period {
+        return false;
+    }
+
+    // EIP-27: a box still carrying re-emission tokens cannot be claimed
+    // (see the function docs). The trigger predicate is the validator's
+    // own `reemission_obligation_core`, applied to this box alone, so
+    // the builder's skip can never drift from what
+    // `verify_reemission_spending` rejects. Checking each box alone is
+    // complete because the token cannot exist in a NON-triggering box:
+    // post-activation `verifyReemissionSpending` forbids every output
+    // from carrying it except the emission tx's own (whose reward box
+    // triggers, and whose emission box sits above the 100K-ERG floor
+    // but is re-spent every block and thus never rent-eligible).
+    if let Some(rules) = reemission_rules {
+        let token_amount = b
+            .candidate
+            .tokens
+            .iter()
+            .filter(|t| t.token_id.as_bytes() == &rules.reemission_token_id)
+            .map(|t| t.amount)
+            .fold(0u64, |acc, v| acc.saturating_add(v));
+        if reemission_obligation_core(
+            [(b.candidate.value, token_amount)],
+            current_height,
+            rules.activation_height,
+        )
+        .triggered
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn assemble_claim<'a>(
+    sources: impl Iterator<Item = Result<RentSource<'a>, MiningError>>,
+    current_height: u32,
+    params: &ProtocolParams,
+    max_claims: usize,
+    payout: &ErgoBoxCandidate,
+    token_policy: RentTokenPolicy,
+    skipped_preservation_out: &mut usize,
+) -> Result<Option<RentClaim>, MiningError> {
+    *skipped_preservation_out = 0;
     // Reserve one output for the miner even when every input is recreated;
     // both the total output count and each index must fit Scala's Short cap.
+    if max_claims == 0 {
+        return Ok(None);
+    }
     let max_claims = max_claims.min(i16::MAX as usize - 1);
     let max_box_size = params.max_box_size as usize;
-    let p2pk_tree = parse_p2pk_tree(miner_pubkey)?;
-
+    let mut scratch = VlqWriter::new();
     // Destination of each claimed box's value, decided in one pass so the
     // aggregate P2PK output index (which full-consume inputs name in var
     // 127) is known before the inputs are built.
@@ -162,147 +273,84 @@ pub fn build_rent_claim_with_policy(
         FullConsume,
     }
 
-    let mut claimed: Vec<(&ErgoBox, Dest)> = Vec::new();
-    let mut recreated: Vec<ErgoBoxCandidate> = Vec::new();
-    // Value swept to the miner; plus tokens seized from full-consume boxes.
-    let mut p2pk_value: u64 = 0;
-    let mut p2pk_tokens: Vec<Token> = Vec::new();
+    let capacity = max_claims.min(sources.size_hint().0);
+    let mut claimed = Vec::with_capacity(capacity);
+    let mut recreated = Vec::with_capacity(capacity + 1);
+    let mut p2pk_value = 0u64;
+    let mut p2pk_box = payout.clone();
+    p2pk_box.value = i64::MAX as u64;
+    let mut payout_fits = false;
+    let mut prospective = Vec::new();
 
-    for b in eligible {
-        if claimed.len() >= max_claims {
-            break;
-        }
-
-        // Eligibility: box must be old enough. The validator enforces
-        // `box_age >= storage_period`; skip anything younger so we never
-        // build an input the validator would reject.
-        let box_age = current_height.saturating_sub(b.candidate.creation_height);
-        if box_age < params.storage_period {
+    for source in sources {
+        let RentSource { b, id, fee } = source?;
+        // The i32 storage fee wraps. Non-positive fees are uncollectable.
+        if fee <= 0 {
             continue;
         }
-
-        // EIP-27: a box still carrying re-emission tokens cannot be claimed
-        // (see the function docs). The trigger predicate is the validator's
-        // own `reemission_obligation_core`, applied to this box alone, so
-        // the builder's skip can never drift from what
-        // `verify_reemission_spending` rejects. Checking each box alone is
-        // complete because the token cannot exist in a NON-triggering box:
-        // post-activation `verifyReemissionSpending` forbids every output
-        // from carrying it except the emission tx's own (whose reward box
-        // triggers, and whose emission box sits above the 100K-ERG floor
-        // but is re-spent every block and thus never rent-eligible).
-        if let Some(rules) = reemission_rules {
-            let token_amount = b
-                .candidate
-                .tokens
-                .iter()
-                .filter(|t| t.token_id.as_bytes() == &rules.reemission_token_id)
-                .map(|t| t.amount)
-                .fold(0u64, |acc, v| acc.saturating_add(v));
-            if reemission_obligation_core(
-                [(b.candidate.value, token_amount)],
-                current_height,
-                rules.activation_height,
-            )
-            .triggered
-            {
-                continue;
-            }
-        }
-
-        // `storageFee = storage_fee_factor *(i32 wrapping)* box_bytes_len`.
-        // A non-positive fee is either nothing to collect (factor 0) or an
-        // i32 overflow (box_bytes_len beyond the wrap point), which is
-        // consensus-uncollectable — Scala would reject a claim on it, so
-        // skip it to keep the block fork-free.
-        let storage_fee = compute_storage_fee(rent_box_len(b)?, params.storage_fee_factor);
-        if storage_fee <= 0 {
-            continue;
-        }
-        let fee = storage_fee as u64;
-
+        let fee = fee as u64;
         if b.candidate.value > fee {
             // Recreate branch: output preserves script/tokens/registers,
             // sits at the current height, carries `value - fee`; the miner
             // keeps `fee`.
             let recreated_value = b.candidate.value - fee;
             let output_idx = recreated.len();
-            let recreated_box = ErgoBoxCandidate::from_trusted_raw_parts(
-                recreated_value,
-                b.candidate.ergo_tree().clone(),
-                b.candidate.ergo_tree_bytes().to_vec(),
-                current_height,
-                b.candidate.tokens.clone(),
-                b.candidate.additional_registers().clone(),
-                b.candidate.register_bytes().to_vec(),
-            );
+            let recreated_box = recreate(b, recreated_value, current_height);
             // The recreated output must clear the validator's box rules:
             // the per-byte min-value (dust) floor and max-box-size. If
             // `value - fee` is below dust (or it somehow exceeds the box
             // cap), the box is uncollectable via recreate — skip it rather
             // than emit a block the validator (and Scala) would reject.
-            let (min_value, box_size) =
-                box_min_value_and_size(&recreated_box, output_idx, params.min_value_per_byte)?;
+            let (min_value, box_size) = box_min_value_and_size(
+                &mut scratch,
+                &recreated_box,
+                output_idx,
+                params.min_value_per_byte,
+            )?;
             if recreated_value < min_value || box_size > max_box_size {
                 continue;
             }
             recreated.push(recreated_box);
             p2pk_value = p2pk_value.saturating_add(fee);
-            claimed.push((b, Dest::Recreate(output_idx)));
+            claimed.push((b, id, Dest::Recreate(output_idx)));
         } else {
             // Recovered assets must fit the payout before the input is
             // selected. Merge identical token IDs; summing amounts beyond
             // Ergo's signed-Long bound defers the input under either policy.
-            let mut prospective = p2pk_tokens.clone();
-            let mut amount_overflow = false;
-            for token in &b.candidate.tokens {
-                if let Some(existing) = prospective
-                    .iter_mut()
-                    .find(|t| t.token_id == token.token_id)
+            if !b.candidate.tokens.is_empty()
+                || (!payout_fits && token_policy == RentTokenPolicy::Preserve)
+            {
+                if !merge_tokens(&p2pk_box.tokens, &b.candidate.tokens, &mut prospective)
+                    || (token_policy == RentTokenPolicy::Preserve
+                        && prospective.len() > MAX_TOKENS_PER_BOX)
                 {
-                    match existing
-                        .amount
-                        .checked_add(token.amount)
-                        .filter(|v| *v <= i64::MAX as u64)
-                    {
-                        Some(amount) => existing.amount = amount,
-                        None => {
-                            amount_overflow = true;
-                            break;
-                        }
+                    *skipped_preservation_out += 1;
+                    continue;
+                }
+                prospective.truncate(MAX_TOKENS_PER_BOX);
+                std::mem::swap(&mut p2pk_box.tokens, &mut prospective);
+                if token_policy == RentTokenPolicy::Preserve {
+                    // Worst-case value and index. Token-free inputs cannot
+                    // change the result of this probe after it succeeds.
+                    let (_, size) = box_min_value_and_size(
+                        &mut scratch,
+                        &p2pk_box,
+                        max_claims,
+                        params.min_value_per_byte,
+                    )?;
+                    if size > max_box_size {
+                        std::mem::swap(&mut p2pk_box.tokens, &mut prospective);
+                        *skipped_preservation_out += 1;
+                        continue;
                     }
-                } else {
-                    prospective.push(token.clone());
+                    payout_fits = true;
                 }
             }
-            if amount_overflow {
-                *skipped_preservation_out += 1;
-                continue;
-            }
-            if token_policy == RentTokenPolicy::Preserve {
-                if prospective.len() > MAX_TOKENS_PER_BOX {
-                    *skipped_preservation_out += 1;
-                    continue;
-                }
-                // Worst-case value and index encodings keep future recreation
-                // outputs/value growth from forcing a late token truncation.
-                let probe = build_p2pk_box(
-                    i64::MAX as u64,
-                    &p2pk_tree,
-                    current_height,
-                    prospective.clone(),
-                )?;
-                let (_, size) =
-                    box_min_value_and_size(&probe, max_claims, params.min_value_per_byte)?;
-                if size > max_box_size {
-                    *skipped_preservation_out += 1;
-                    continue;
-                }
-            }
-            prospective.truncate(MAX_TOKENS_PER_BOX);
-            p2pk_tokens = prospective;
             p2pk_value = p2pk_value.saturating_add(b.candidate.value);
-            claimed.push((b, Dest::FullConsume));
+            claimed.push((b, id, Dest::FullConsume));
+        }
+        if claimed.len() == max_claims {
+            break;
         }
     }
 
@@ -316,7 +364,7 @@ pub fn build_rent_claim_with_policy(
     let p2pk_index = recreated.len();
     let full_consume_count = claimed
         .iter()
-        .filter(|(_, dest)| matches!(dest, Dest::FullConsume))
+        .filter(|(_, _, dest)| matches!(dest, Dest::FullConsume))
         .count();
     // Before activation preserve the single aggregate output. Afterwards every
     // full-consume input needs a different existing output, even though the
@@ -329,73 +377,72 @@ pub fn build_rent_claim_with_policy(
     // Trim seized tokens until the P2PK output fits max_box_size; excess
     // tokens are burned (consensus-legal: outputs may carry fewer tokens
     // than inputs).
-    let mut p2pk_box = build_p2pk_box(p2pk_value, &p2pk_tree, current_height, p2pk_tokens.clone())?;
+    p2pk_box.value = p2pk_value;
     loop {
-        let (_, box_size) =
-            box_min_value_and_size(&p2pk_box, p2pk_index, params.min_value_per_byte)?;
-        if box_size <= max_box_size || p2pk_tokens.is_empty() {
+        let (min_value, box_size) = box_min_value_and_size(
+            &mut scratch,
+            &p2pk_box,
+            p2pk_index,
+            params.min_value_per_byte,
+        )?;
+        if box_size <= max_box_size {
+            if p2pk_value < min_value {
+                return Ok(None);
+            }
             break;
         }
-        if token_policy == RentTokenPolicy::Preserve {
-            // Defensive fallback: preserve all assets if parameters change or
-            // future payout encoding grows beyond the conservative probe.
+        if token_policy == RentTokenPolicy::Preserve || p2pk_box.tokens.pop().is_none() {
             return Ok(None);
         }
-        p2pk_tokens.pop();
-        p2pk_box = build_p2pk_box(p2pk_value, &p2pk_tree, current_height, p2pk_tokens.clone())?;
-    }
-
-    // The aggregate output must clear the min-value floor and box cap. With
-    // any recreate box present the freed fees keep it well above dust; this
-    // only bites when every claimed box is a negligible full-consume box.
-    let (p2pk_min_value, p2pk_size) =
-        box_min_value_and_size(&p2pk_box, p2pk_index, params.min_value_per_byte)?;
-    if p2pk_value < p2pk_min_value || p2pk_size > max_box_size {
-        return Ok(None);
     }
 
     // Fund each additional miner output at its exact dust floor from the
     // pooled proceeds, leaving the remainder (and seized tokens) in the first.
     // This also lets tiny full-consume boxes share the rent freed by recreate
     // inputs without reusing an output index.
-    let mut extra_payouts = Vec::with_capacity(payout_count - 1);
+    let mut output_candidates = recreated;
+    output_candidates.reserve(payout_count);
+    output_candidates.push(p2pk_box);
     let mut remaining_value = p2pk_value;
+    let mut extra = payout.clone();
     for offset in 1..payout_count {
-        let mut payout = build_p2pk_box(0, &p2pk_tree, current_height, vec![])?;
-        let mut minimum = 0;
-        loop {
-            payout.value = minimum;
-            let (needed, size) =
-                box_min_value_and_size(&payout, p2pk_index + offset, params.min_value_per_byte)?;
-            if size > max_box_size {
-                return Ok(None);
+        // Identical outputs share a dust floor within each VLQ index
+        // width. Recompute the fixed point when the index grows a byte.
+        let index = p2pk_index + offset;
+        if offset == 1 || vlq_size(index as u64) != vlq_size((index - 1) as u64) {
+            extra.value = 0;
+            loop {
+                let (needed, size) =
+                    box_min_value_and_size(&mut scratch, &extra, index, params.min_value_per_byte)?;
+                if size > max_box_size {
+                    return Ok(None);
+                }
+                if extra.value >= needed {
+                    break;
+                }
+                extra.value = needed;
             }
-            if minimum >= needed {
-                break;
-            }
-            minimum = needed;
         }
-        let Some(rest) = remaining_value.checked_sub(minimum) else {
+        let Some(rest) = remaining_value.checked_sub(extra.value) else {
             return Ok(None);
         };
         remaining_value = rest;
-        extra_payouts.push(payout);
+        output_candidates.push(extra.clone());
     }
-    p2pk_box.value = remaining_value;
-    let (remaining_minimum, _) =
-        box_min_value_and_size(&p2pk_box, p2pk_index, params.min_value_per_byte)?;
-    if remaining_value < remaining_minimum {
-        return Ok(None);
+    if payout_count > 1 {
+        let first = &mut output_candidates[p2pk_index];
+        first.value = remaining_value;
+        let (remaining_minimum, _) =
+            box_min_value_and_size(&mut scratch, first, p2pk_index, params.min_value_per_byte)?;
+        if remaining_value < remaining_minimum {
+            return Ok(None);
+        }
     }
-
-    let mut output_candidates = recreated;
-    output_candidates.push(p2pk_box);
-    output_candidates.extend(extra_payouts);
 
     let mut inputs: Vec<Input> = Vec::with_capacity(claimed.len());
     let mut resolved_inputs: Vec<ErgoBox> = Vec::with_capacity(claimed.len());
     let mut full_consume_index = p2pk_index;
-    for (b, dest) in claimed {
+    for (b, id, dest) in claimed {
         let output_idx = match dest {
             Dest::Recreate(i) => i,
             Dest::FullConsume => {
@@ -406,7 +453,7 @@ pub fn build_rent_claim_with_policy(
                 index
             }
         };
-        inputs.push(rent_input(b, output_idx)?);
+        inputs.push(rent_input(id, output_idx)?);
         resolved_inputs.push(b.clone());
     }
 
@@ -481,54 +528,103 @@ pub fn build_budget_bounded_rent_claim_with_policy(
     token_policy: RentTokenPolicy,
     skipped_preservation_out: &mut usize,
 ) -> Result<Option<(CheckedTransaction, u64, u64)>, MiningError> {
-    // Historical boxes can carry scripts that a new block cannot parse. A
-    // full consume emits only the miner script; a recreation emits the old one.
-    let eligible: Vec<_> = eligible
-        .iter()
-        .filter(|box_| {
-            let Ok(len) = rent_box_len(box_) else {
-                return false;
-            };
-            let fee = compute_storage_fee(len, params.storage_fee_factor);
-            if fee > 0 && box_.candidate.value <= fee as u64 {
-                return true;
-            }
+    bounded_rent_claim(
+        eligible,
+        current_height,
+        params,
+        Some(max_claims),
+        miner_pubkey,
+        ctx,
+        last_headers,
+        cost_ceiling,
+        size_ceiling,
+        reemission_rules,
+        token_policy,
+        skipped_preservation_out,
+        |_| true,
+        &|| false,
+    )
+    .map(|result| result.map(|(checked, cost, bytes)| (checked, cost, bytes.len() as u64)))
+}
+
+/// For candidate generation, apply the spend filter while preparing each
+/// box. With no explicit cap, use the original count after that filter as
+/// the worst-case payout index, including unclaimable boxes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bounded_rent_claim(
+    eligible: &[ErgoBox],
+    current_height: u32,
+    params: &ProtocolParams,
+    max_claims: Option<usize>,
+    miner_pubkey: &[u8; 33],
+    ctx: &TransactionContext,
+    last_headers: &[Header],
+    cost_ceiling: u64,
+    size_ceiling: u64,
+    reemission_rules: Option<&ReemissionRuleInputs>,
+    token_policy: RentTokenPolicy,
+    skipped_preservation_out: &mut usize,
+    unspent: impl Fn(&Digest32) -> bool,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<Option<(CheckedTransaction, u64, Vec<u8>)>, MiningError> {
+    *skipped_preservation_out = 0;
+    if max_claims == Some(0) || !params.has_parameter(1) {
+        return Ok(None);
+    }
+    let mut scratch = VlqWriter::new();
+    let mut sources = Vec::with_capacity(eligible.len());
+    let mut unspent_count = 0;
+    for b in eligible {
+        check_build_cancelled(should_cancel)?;
+        let Ok(source) = RentSource::prepare(b, params, &mut scratch) else {
+            continue;
+        };
+        if !unspent(&source.id) {
+            continue;
+        }
+        unspent_count += 1;
+        if source.fee <= 0 || !is_rent_eligible(b, current_height, params, reemission_rules) {
+            continue;
+        }
+        // A historical script may no longer parse. Only a recreation
+        // emits that script, and it must keep the original script bytes.
+        if b.candidate.value > source.fee as u64 {
             let tx = Transaction {
                 inputs: vec![],
                 data_inputs: vec![],
-                output_candidates: vec![box_.candidate.clone()],
+                output_candidates: vec![b.candidate.clone()],
             };
-            // The recreated output must hold the box's own script bytes.
-            block_form(&tx, ctx.pre_header_version).is_ok_and(|form| {
+            if !block_form(&tx, ctx.pre_header_version).is_ok_and(|form| {
                 form.transaction.output_candidates[0].ergo_tree_bytes()
-                    == box_.candidate.ergo_tree_bytes()
-            })
-        })
-        .cloned()
-        .collect();
-    let eligible = eligible.as_slice();
-    *skipped_preservation_out = 0;
+                    == b.candidate.ergo_tree_bytes()
+            }) {
+                continue;
+            }
+        }
+        sources.push(source);
+    }
+    if max_claims.is_none() && unspent_count == 0 {
+        return Ok(None);
+    }
+    let payout = payout_template(miner_pubkey, current_height)?;
     // Cap on the number of CLAIMABLE boxes. `build_rent_claim` caps on
     // claims (skipping unclaimable boxes), so shrinking this directly drops
     // claims — keeping the proportional step below accurate even when the
     // eligible set interleaves unclaimable (overflow/dust/too-young) boxes.
-    let mut cap = max_claims;
+    let mut cap = max_claims.unwrap_or(unspent_count);
     loop {
-        if cap == 0 {
-            return Ok(None);
-        }
-        let claim = match build_rent_claim_with_policy(
-            eligible,
+        check_build_cancelled(should_cancel)?;
+        let Some(claim) = assemble_claim(
+            sources.iter().copied().map(Ok),
             current_height,
             params,
             cap,
-            miner_pubkey,
-            reemission_rules,
+            &payout,
             token_policy,
             skipped_preservation_out,
-        )? {
-            Some(c) => c,
-            None => return Ok(None),
+        )?
+        else {
+            return Ok(None);
         };
         let claimed = claim.resolved_inputs.len();
 
@@ -558,9 +654,10 @@ pub fn build_budget_bounded_rent_claim_with_policy(
                     reemission: reemission_rules,
                 },
             };
-            validate_transaction_parsed(
+            validate_transaction_parsed_with_group_elements(
                 form.transaction,
                 &bytes,
+                &form.group_elements,
                 claim.resolved_inputs,
                 Vec::new(),
                 false,
@@ -574,7 +671,7 @@ pub fn build_budget_bounded_rent_claim_with_policy(
         let cost = cost_acc.total_block_cost();
 
         if cost <= cost_ceiling && size <= size_ceiling {
-            return Ok(Some((checked, cost, size)));
+            return Ok(Some((checked, cost, bytes)));
         }
         if claimed <= 1 {
             // Even a single claim doesn't fit the (pathologically small)
@@ -606,14 +703,33 @@ pub fn rent_box_len(b: &ErgoBox) -> Result<i32, MiningError> {
         })
 }
 
-/// Build a storage-rent input for `b`: its real `box_id`, an empty
-/// spending proof, and context-extension variable 127 naming the
-/// recreated/destination output index.
-fn rent_input(b: &ErgoBox, output_idx: usize) -> Result<Input, MiningError> {
-    let box_id = b.box_id().map_err(|e| MiningError::IdComputation {
-        op: "rent_input_box_id",
-        reason: format!("{e:?}"),
-    })?;
+/// A recreation shares the existing immutable tree and register buffers
+/// when their cached encodings already match the original bytes.
+fn recreate(b: &ErgoBox, value: u64, height: u32) -> ErgoBoxCandidate {
+    let source = &b.candidate;
+    if matches!(source.canonical_tree_bytes(), Ok(None))
+        && source.received_box_identity().is_none()
+        && !source.registers_unread()
+        && source.checked_register_bytes().is_ok()
+    {
+        let mut output = source.clone();
+        output.value = value;
+        output.creation_height = height;
+        return output;
+    }
+    ErgoBoxCandidate::from_trusted_raw_parts(
+        value,
+        source.ergo_tree().clone(),
+        source.ergo_tree_bytes().to_vec(),
+        height,
+        source.tokens.clone(),
+        source.additional_registers().clone(),
+        source.register_bytes().to_vec(),
+    )
+}
+
+/// Empty proof and variable 127 naming the recreated/destination output.
+fn rent_input(box_id: Digest32, output_idx: usize) -> Result<Input, MiningError> {
     // The wire format stores var 127 as a Short; bound the conversion
     // rather than silently wrapping. `max_claims` already keeps indices in
     // range, so this only trips on a programming error.
@@ -652,17 +768,12 @@ fn parse_p2pk_tree(miner_pubkey: &[u8; 33]) -> Result<ErgoTree, MiningError> {
     })
 }
 
-fn build_p2pk_box(
-    value: u64,
-    tree: &ErgoTree,
-    height: u32,
-    tokens: Vec<Token>,
-) -> Result<ErgoBoxCandidate, MiningError> {
+fn payout_template(miner_pubkey: &[u8; 33], height: u32) -> Result<ErgoBoxCandidate, MiningError> {
     ErgoBoxCandidate::new(
-        value,
-        tree.clone(),
+        0,
+        parse_p2pk_tree(miner_pubkey)?,
         height,
-        tokens,
+        Vec::new(),
         AdditionalRegisters::empty(),
     )
     .map_err(|e| MiningError::IdComputation {
@@ -676,18 +787,18 @@ fn build_p2pk_box(
 /// transaction id and the VLQ-`u16` output index, and the min value is
 /// that length times `min_value_per_byte`.
 fn box_min_value_and_size(
+    w: &mut VlqWriter,
     candidate: &ErgoBoxCandidate,
     output_index: usize,
     min_value_per_byte: u64,
 ) -> Result<(u64, usize), MiningError> {
-    let mut w = VlqWriter::new();
-    write_ergo_box_candidate(&mut w, candidate).map_err(|e| MiningError::IdComputation {
+    w.clear();
+    write_ergo_box_candidate(w, candidate).map_err(|e| MiningError::IdComputation {
         op: "rent_box_size",
         reason: format!("{e:?}"),
     })?;
-    let mut idx_w = VlqWriter::new();
-    idx_w.put_u16(output_index as u16);
-    let box_size = w.result().len() + 32 + idx_w.result().len();
+    w.put_u16(output_index as u16);
+    let box_size = w.len() + 32;
     let min_value = (box_size as u64).saturating_mul(min_value_per_byte);
     Ok((min_value, box_size))
 }
@@ -702,6 +813,7 @@ mod tests {
     use ergo_ser::register::AdditionalRegisters;
     use ergo_ser::sigma_type::SigmaType;
     use ergo_ser::sigma_value::SigmaValue;
+    use ergo_ser::token::Token;
     use ergo_ser::transaction::write_transaction;
     use ergo_validation::{
         validate_transaction_parsed, CostAccumulator, JitCost, ProtocolParams, TransactionContext,
@@ -820,7 +932,9 @@ mod tests {
     }
 
     fn box_size_on_chain(candidate: &ErgoBoxCandidate, index: usize) -> usize {
-        box_min_value_and_size(candidate, index, 0).unwrap().1
+        box_min_value_and_size(&mut VlqWriter::new(), candidate, index, 0)
+            .unwrap()
+            .1
     }
 
     // ----- happy path -----
@@ -1080,6 +1194,91 @@ mod tests {
     }
 
     #[test]
+    fn candidate_rent_filter_uses_the_same_eligible_order_and_cap() {
+        let params = rent_params(10, 1_250_000);
+        let height = DISTINCT_RENT_OUTPUTS_ACTIVATION_HEIGHT;
+        let boxes: Vec<_> = (0..130)
+            .map(|i| {
+                let value = if i % 2 == 0 { 1_000_000 } else { 1_000_000_000 };
+                aged_box(value, if i == 15 { height } else { 0 }, i)
+            })
+            .collect();
+        let spent = [
+            boxes[0].box_id().unwrap(),
+            boxes[64].box_id().unwrap(),
+            boxes[129].box_id().unwrap(),
+        ];
+        let keep = |id: &Digest32| !spent.contains(id);
+        let remaining: Vec<_> = boxes
+            .iter()
+            .filter(|b| keep(&b.box_id().unwrap()))
+            .cloned()
+            .collect();
+        let ctx = rent_context(height);
+        let (expected, cost, size) = build_budget_bounded_rent_claim(
+            &remaining,
+            height,
+            &params,
+            remaining.len(),
+            &MINER_PK,
+            &ctx,
+            &[],
+            100_000,
+            50_000,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let (actual, actual_cost, bytes) = bounded_rent_claim(
+            &boxes,
+            height,
+            &params,
+            None,
+            &MINER_PK,
+            &ctx,
+            &[],
+            100_000,
+            50_000,
+            None,
+            RentTokenPolicy::Preserve,
+            &mut 0,
+            keep,
+            &|| false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(actual.transaction(), expected.transaction());
+        assert_eq!(actual.resolved_inputs(), expected.resolved_inputs());
+        assert!(
+            actual.resolved_inputs().len() < remaining.len() - 1,
+            "budget must shrink the claim"
+        );
+        assert_eq!((actual_cost, bytes.len() as u64), (cost, size));
+        let mut writer = VlqWriter::new();
+        write_transaction(&mut writer, actual.transaction()).unwrap();
+        assert_eq!(bytes, writer.result());
+        assert!(matches!(
+            bounded_rent_claim(
+                &boxes,
+                height,
+                &params,
+                None,
+                &MINER_PK,
+                &ctx,
+                &[],
+                100_000,
+                50_000,
+                None,
+                RentTokenPolicy::Preserve,
+                &mut 0,
+                keep,
+                &|| true
+            ),
+            Err(MiningError::BuildCancelled)
+        ));
+    }
+
+    #[test]
     fn rent_distinct_full_consume_batch_at_activation() {
         let params = rent_params(10, 1_250_000);
         for height in [
@@ -1141,7 +1340,7 @@ mod tests {
             // output. Move the missing recreation's ERG into the miner payout.
             let removed = claim.tx.output_candidates.remove(1);
             claim.tx.output_candidates[1].value += removed.value;
-            claim.tx.inputs[1] = rent_input(&claim.resolved_inputs[1], 0).unwrap();
+            claim.tx.inputs[1] = rent_input(claim.resolved_inputs[1].box_id().unwrap(), 0).unwrap();
             for result in [
                 validate_rent(&claim, height, &params),
                 validate_rent_raw(&claim, height, &params),
@@ -1212,6 +1411,16 @@ mod tests {
         assert_eq!(claim.tx.inputs.len(), 130);
         assert_eq!(claim.tx.output_candidates.len(), 130);
         assert_eq!(var127(&claim.tx.inputs[129]), 129);
+        for (index, output) in claim.tx.output_candidates.iter().enumerate().skip(1) {
+            let size =
+                ergo_validation::tx::structural::serialized_box_size(output, index as u16).unwrap();
+            assert_eq!(output.value, size as u64 * params.min_value_per_byte);
+            assert_eq!(var127(&claim.tx.inputs[index]) as usize, index);
+        }
+        assert_eq!(
+            claim.tx.output_candidates[128].value - claim.tx.output_candidates[127].value,
+            params.min_value_per_byte
+        );
         validate_rent(&claim, height, &params).unwrap();
     }
 

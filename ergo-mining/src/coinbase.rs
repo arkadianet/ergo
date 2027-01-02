@@ -19,20 +19,20 @@
 //!    and tokens into a single miner reward box, collecting only the
 //!    fee boxes that keep that box within the output limits.
 
-#[cfg(test)]
 use ergo_primitives::digest::Digest32;
-use ergo_primitives::digest::{blake2b256, ModifierId};
-use ergo_ser::ergo_box::{ErgoBox, ErgoBoxCandidate};
+use ergo_primitives::writer::VlqWriter;
+use ergo_ser::ergo_box::{box_id_with, ErgoBox, ErgoBoxCandidate};
 use ergo_ser::input::{ContextExtension, Input, SpendingProof};
 use ergo_ser::register::AdditionalRegisters;
 use ergo_ser::token::Token;
-use ergo_ser::transaction::{bytes_to_sign, Transaction};
+use ergo_ser::transaction::{transaction_id_with, Transaction};
 use ergo_validation::tx::structural::serialized_box_size;
 use ergo_validation::{ProtocolParams, INTERPRETER_INIT_COST, MAINNET_FEE_PROPOSITION_BYTES};
 
 use crate::emission_rules::{miners_reward_at_height, MonetarySettings};
 use crate::error::MiningError;
 use crate::reward_script::reward_output_script;
+use crate::tx_selection::vlq_size;
 
 /// Build the pre-EIP-27 emission transaction for a candidate at
 /// `next_height`. Mirrors the pre-activation branch of
@@ -67,21 +67,11 @@ pub fn build_pre_eip27_emission_tx(
 
     // Updated emission box: same script, same tokens (pre-EIP-27),
     // value reduced, height bumped.
-    let new_emission_box = ErgoBoxCandidate::from_trusted_raw_parts(
+    let new_emission_box = ErgoBoxCandidate::new(
         input_value - emission_amount,
         input_emission_box.candidate.ergo_tree().clone(),
-        input_emission_box.candidate.ergo_tree_bytes().to_vec(),
         next_height,
         input_emission_box.candidate.tokens.clone(),
-        AdditionalRegisters::empty(),
-        Vec::new(), // empty registers serialize to a single `0x00` count byte; we let new() re-serialize below
-    );
-    // Re-derive register bytes through new() to be safe (we used trusted_raw_parts above for the tree bytes).
-    let new_emission_box = ErgoBoxCandidate::new(
-        new_emission_box.value,
-        new_emission_box.ergo_tree().clone(),
-        next_height,
-        new_emission_box.tokens.clone(),
         AdditionalRegisters::empty(),
     )
     .map_err(|e| MiningError::IdComputation {
@@ -144,76 +134,88 @@ pub fn build_fee_tx(
     params: &ProtocolParams,
 ) -> Result<Option<Transaction>, MiningError> {
     let fee_boxes = find_unspent_fee_boxes(selected_user_txs)?;
-    if fee_boxes.is_empty() {
+    build_fee_tx_from_boxes(
+        fee_boxes.iter().map(|(id, b)| (*id, b)),
+        miner_pk,
+        next_height,
+        params,
+        |_| {},
+    )
+}
+
+/// The candidate overlay already knows the identities, order and spend
+/// status of the validated fee outputs. Only the standalone builder above
+/// needs to recover them from transactions. Pass each accepted box to
+/// `collect` in input order so validation can use it without resolving it
+/// a second time. A skipped box is never passed to the callback.
+pub(crate) fn build_fee_tx_from_boxes<'a>(
+    fee_boxes: impl Iterator<Item = (Digest32, &'a ErgoBox)>,
+    miner_pk: &[u8; 33],
+    next_height: u32,
+    params: &ProtocolParams,
+    mut collect: impl FnMut(&ErgoBox),
+) -> Result<Option<Transaction>, MiningError> {
+    let mut fee_boxes = fee_boxes.peekable();
+    if fee_boxes.peek().is_none() {
         return Ok(None);
     }
-
-    let reward_script_bytes = reward_output_script(miner_pk).to_vec();
-    let reward_tree = parse_ergo_tree(&reward_script_bytes)?;
-    let miner_box_with = |value: u64, tokens: Vec<Token>| {
-        ErgoBoxCandidate::from_trusted_raw_parts(
-            value,
-            reward_tree.clone(),
-            reward_script_bytes.clone(),
-            next_height,
-            tokens,
-            AdditionalRegisters::empty(),
-            vec![0x00],
-        )
-    };
-    let max_box_size = params.max_box_size as usize;
-    let max_tokens = params.max_tokens_per_box as usize;
-
-    let mut collected: Vec<&ErgoBox> = Vec::new();
-    let mut miner_box: Option<ErgoBoxCandidate> = None;
-    let mut total_value: u64 = 0;
-    let mut combined_tokens: Vec<Token> = Vec::new();
-    for b in &fee_boxes {
-        let Some(value) = total_value
+    let reward_script = reward_output_script(miner_pk);
+    let mut miner_box = ErgoBoxCandidate::from_trusted_raw_parts(
+        0,
+        parse_ergo_tree(&reward_script)?,
+        reward_script.to_vec(),
+        next_height,
+        Vec::new(),
+        AdditionalRegisters::empty(),
+        vec![0x00],
+    );
+    let mut inputs = Vec::with_capacity(fee_boxes.size_hint().1.unwrap_or_default());
+    let mut prospective = Vec::new();
+    for (box_id, b) in fee_boxes {
+        let previous = miner_box.value;
+        let Some(value) = previous
             .checked_add(b.candidate.value)
             .filter(|v| *v <= i64::MAX as u64)
         else {
             continue;
         };
-        let Some(tokens) = merge_tokens(&combined_tokens, &b.candidate.tokens) else {
-            continue;
-        };
-        if tokens.len() > max_tokens {
-            continue;
+        // A token-free addition leaves every field except the VLQ value
+        // untouched. Re-measure with the validator only when its width
+        // changes, or when the token list changes.
+        let tokens_change = !b.candidate.tokens.is_empty();
+        if tokens_change {
+            if !merge_tokens(&miner_box.tokens, &b.candidate.tokens, &mut prospective)
+                || prospective.len() > params.max_tokens_per_box as usize
+            {
+                continue;
+            }
+            std::mem::swap(&mut miner_box.tokens, &mut prospective);
         }
-        let probe = miner_box_with(value, tokens.clone());
-        // The miner box is output 0 of the fee transaction.
-        let size = serialized_box_size(&probe, 0).map_err(|e| MiningError::IdComputation {
-            op: "fee_box_size",
-            reason: format!("{e:?}"),
-        })?;
-        if size > max_box_size {
-            continue;
+        miner_box.value = value;
+        if inputs.is_empty() || tokens_change || vlq_size(previous) != vlq_size(value) {
+            let size =
+                serialized_box_size(&miner_box, 0).map_err(|e| MiningError::IdComputation {
+                    op: "fee_box_size",
+                    reason: format!("{e:?}"),
+                })?;
+            if size > params.max_box_size as usize {
+                miner_box.value = previous;
+                if tokens_change {
+                    std::mem::swap(&mut miner_box.tokens, &mut prospective);
+                }
+                continue;
+            }
         }
-        total_value = value;
-        combined_tokens = tokens;
-        miner_box = Some(probe);
-        collected.push(b);
+        collect(b);
+        inputs.push(Input {
+            box_id,
+            spending_proof: SpendingProof::new(Vec::new(), ContextExtension::empty())
+                .expect("empty spending proof always builds"),
+        });
     }
-    let Some(miner_box) = miner_box else {
+    if inputs.is_empty() {
         return Ok(None);
-    };
-
-    let inputs: Vec<Input> = collected
-        .iter()
-        .map(|b| {
-            b.box_id().map(|box_id| Input {
-                box_id,
-                spending_proof: SpendingProof::new(Vec::new(), ContextExtension::empty())
-                    .expect("empty spending proof always builds"),
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| MiningError::IdComputation {
-            op: "fee_input_box_id",
-            reason: format!("{e:?}"),
-        })?;
-
+    }
     Ok(Some(Transaction {
         inputs,
         data_inputs: Vec::new(),
@@ -252,28 +254,33 @@ pub(crate) fn fee_collection_cost(fee_boxes: usize, params: &ProtocolParams) -> 
         .saturating_add(1)
 }
 
-/// Merge `extra` into a copy of `base`: equal token ids sum their amounts,
-/// new ids are appended in first-seen order. `None` when a sum leaves the
-/// positive signed-Long range token amounts must stay within.
-fn merge_tokens(base: &[Token], extra: &[Token]) -> Option<Vec<Token>> {
-    let mut merged = base.to_vec();
+/// Merge in first-seen order using caller-owned scratch. Only swap this
+/// result into the destination after every sum fits a signed Long. An
+/// overflowing input leaves the current payout untouched.
+pub(crate) fn merge_tokens(base: &[Token], extra: &[Token], merged: &mut Vec<Token>) -> bool {
+    merged.clear();
+    merged.extend_from_slice(base);
     for token in extra {
         if let Some(existing) = merged.iter_mut().find(|t| t.token_id == token.token_id) {
-            existing.amount = existing
+            let Some(sum) = existing
                 .amount
                 .checked_add(token.amount)
-                .filter(|v| *v <= i64::MAX as u64)?;
+                .filter(|v| *v <= i64::MAX as u64)
+            else {
+                return false;
+            };
+            existing.amount = sum;
         } else {
             merged.push(token.clone());
         }
     }
-    Some(merged)
+    true
 }
 
 /// Walk `txs` and return every output box whose script bytes match
 /// the mainnet fee proposition AND is not spent within `txs` itself.
 /// Mirrors the `feeBoxes` computation at `CandidateGenerator.scala:803-806`.
-fn find_unspent_fee_boxes(txs: &[Transaction]) -> Result<Vec<ErgoBox>, MiningError> {
+fn find_unspent_fee_boxes(txs: &[Transaction]) -> Result<Vec<(Digest32, ErgoBox)>, MiningError> {
     // Collect every input.box_id from the batch, so we can filter
     // out fee outputs that the batch immediately re-spends.
     let mut spent_in_batch: std::collections::HashSet<[u8; 32]> = Default::default();
@@ -284,13 +291,13 @@ fn find_unspent_fee_boxes(txs: &[Transaction]) -> Result<Vec<ErgoBox>, MiningErr
     }
 
     let mut out = Vec::new();
+    let mut writer = VlqWriter::new();
     for tx in txs {
-        // Compute tx_id = blake2b256(bytes_to_sign(tx)).
-        let bts = bytes_to_sign(tx).map_err(|e| MiningError::IdComputation {
-            op: "bytes_to_sign",
-            reason: format!("{e:?}"),
-        })?;
-        let tx_id: ModifierId = ModifierId::from_bytes(*blake2b256(&bts).as_bytes());
+        let tx_id =
+            transaction_id_with(&mut writer, tx).map_err(|e| MiningError::IdComputation {
+                op: "bytes_to_sign",
+                reason: format!("{e:?}"),
+            })?;
 
         for (i, candidate) in tx.output_candidates.iter().enumerate() {
             if candidate.ergo_tree_bytes() != MAINNET_FEE_PROPOSITION_BYTES {
@@ -301,14 +308,15 @@ fn find_unspent_fee_boxes(txs: &[Transaction]) -> Result<Vec<ErgoBox>, MiningErr
                 transaction_id: tx_id,
                 index: i as u16,
             };
-            let box_id = ergo_box.box_id().map_err(|e| MiningError::IdComputation {
-                op: "fee_output_box_id",
-                reason: format!("{e:?}"),
-            })?;
+            let box_id =
+                box_id_with(&mut writer, &ergo_box).map_err(|e| MiningError::IdComputation {
+                    op: "fee_output_box_id",
+                    reason: format!("{e:?}"),
+                })?;
             if spent_in_batch.contains(box_id.as_bytes()) {
                 continue;
             }
-            out.push(ergo_box);
+            out.push((box_id, ergo_box));
         }
     }
     Ok(out)
@@ -328,6 +336,7 @@ fn parse_ergo_tree(bytes: &[u8]) -> Result<ergo_ser::ergo_tree::ErgoTree, Mining
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ergo_primitives::digest::ModifierId;
     use serde::Deserialize;
 
     // ----- helpers -----
@@ -582,6 +591,33 @@ mod tests {
     }
 
     #[test]
+    fn fee_collection_rolls_back_token_and_value_width_overruns() {
+        let pk = [0x02; 33];
+        let mut params = ProtocolParams::mainnet_default();
+        let value = (1 << 21) - 2;
+        let first = user_tx(1, vec![fee_output(value, vec![])]);
+        let reference = build_fee_tx(std::slice::from_ref(&first), &pk, 1_001, &params)
+            .unwrap()
+            .unwrap();
+        params.max_box_size =
+            serialized_box_size(&reference.output_candidates[0], 0).unwrap() as u32;
+        let txs = [
+            first,
+            user_tx(2, vec![fee_output(1, vec![token(3, 4, 1)])]),
+            user_tx(3, vec![fee_output(2, vec![])]),
+            user_tx(4, vec![fee_output(1, vec![])]),
+        ];
+        let collected = build_fee_tx(&txs, &pk, 1_001, &params).unwrap().unwrap();
+        assert_eq!(collected.inputs.len(), 2);
+        assert_eq!(collected.output_candidates[0].value, value + 1);
+        assert!(collected.output_candidates[0].tokens.is_empty());
+        assert_within_limits(&collected, &params);
+        let boxes = find_unspent_fee_boxes(&txs).unwrap();
+        assert_eq!(collected.inputs[0].box_id, boxes[0].0);
+        assert_eq!(collected.inputs[1].box_id, boxes[3].0);
+    }
+
+    #[test]
     fn fee_collection_merges_equal_token_ids() {
         let params = ProtocolParams::mainnet_default();
         let miner_pk = [0x02u8; 33];
@@ -628,12 +664,12 @@ mod tests {
         let collected: Vec<_> = fee_tx.inputs.iter().map(|i| i.box_id).collect();
         let expected: Vec<_> = [0usize, 5]
             .iter()
-            .map(|&i| fee_boxes[i].box_id().expect("id"))
+            .map(|&i| fee_boxes[i].1.box_id().expect("id"))
             .collect();
         assert_eq!(collected, expected);
         let miner_box = &fee_tx.output_candidates[0];
         assert_eq!(miner_box.value, 1_500_000);
-        assert_eq!(miner_box.tokens, fee_boxes[0].candidate.tokens);
+        assert_eq!(miner_box.tokens, fee_boxes[0].1.candidate.tokens);
 
         // The same input yields the same transaction.
         let again = build_fee_tx(&txs, &miner_pk, 1_001, &params)
