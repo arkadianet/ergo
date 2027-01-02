@@ -69,6 +69,65 @@ pub struct BlockOutput<'a> {
     pub box_bytes: &'a [u8],
 }
 
+// Both the public borrowed hook and the owned storage payload use the same
+// apply logic. Iterating these views needs no block-sized adapter, and a
+// token list is copied only when a box actually belongs to this wallet.
+pub(super) struct OutputRef<'a> {
+    box_id: [u8; 32],
+    output_index: u16,
+    ergo_tree_bytes: &'a [u8],
+    value: u64,
+    assets: &'a [([u8; 32], u64)],
+    miner_reward_pubkey: Option<[u8; 33]>,
+    box_bytes: &'a [u8],
+}
+
+pub(super) trait TxView {
+    fn id(&self) -> [u8; 32];
+    fn inputs(&self) -> &[[u8; 32]];
+    fn outputs(&self) -> impl Iterator<Item = OutputRef<'_>>;
+}
+
+impl TxView for BlockTx<'_> {
+    fn id(&self) -> [u8; 32] {
+        self.tx_id
+    }
+    fn inputs(&self) -> &[[u8; 32]] {
+        self.inputs
+    }
+    fn outputs(&self) -> impl Iterator<Item = OutputRef<'_>> {
+        self.outputs.iter().map(|o| OutputRef {
+            box_id: o.box_id,
+            output_index: o.output_index,
+            ergo_tree_bytes: o.ergo_tree_bytes,
+            value: o.value,
+            assets: &o.assets,
+            miner_reward_pubkey: o.miner_reward_pubkey,
+            box_bytes: o.box_bytes,
+        })
+    }
+}
+
+impl TxView for crate::wallet::types::OwnedBlockTxData {
+    fn id(&self) -> [u8; 32] {
+        self.tx_id
+    }
+    fn inputs(&self) -> &[[u8; 32]] {
+        &self.inputs
+    }
+    fn outputs(&self) -> impl Iterator<Item = OutputRef<'_>> {
+        self.outputs.iter().map(|o| OutputRef {
+            box_id: o.box_id,
+            output_index: o.output_index,
+            ergo_tree_bytes: &o.ergo_tree_bytes,
+            value: o.value,
+            assets: &o.assets,
+            miner_reward_pubkey: o.miner_reward_pubkey,
+            box_bytes: &o.box_bytes,
+        })
+    }
+}
+
 pub struct BoundBlockTxs<'a> {
     outputs: Vec<Vec<BlockOutput<'a>>>,
     meta: Vec<([u8; 32], &'a [[u8; 32]])>,
@@ -171,19 +230,15 @@ pub fn apply_block_to_wallet_rescan(
     block_id: &[u8; 32],
     txs: &[BlockTx<'_>],
 ) -> Result<(), redb::Error> {
-    for tx in txs {
-        apply_inputs(txn, tx, block_height)?;
-        apply_outputs(
-            txn,
-            tracked_p2pk_trees,
-            cached_pubkeys,
-            block_height,
-            block_id,
-            tx,
-        )?;
-    }
-    set_scan_cursor(txn, block_height, (block_height > 0).then_some(block_id))?;
-    Ok(())
+    apply_wallet_txs(
+        txn,
+        tracked_p2pk_trees,
+        cached_pubkeys,
+        block_height,
+        block_id,
+        txs,
+        false,
+    )
 }
 
 /// Apply one block's effect for keys that are *new to an already populated*
@@ -205,85 +260,185 @@ pub fn apply_block_to_wallet_backfill(
     block_id: &[u8; 32],
     txs: &[BlockTx<'_>],
 ) -> Result<(), redb::Error> {
-    for tx in txs {
-        let key = wallet_tx_key(block_height, &tx.tx_id);
-        let prior: Option<WalletTransaction> = {
-            let txs_tbl = txn.open_table(WALLET_TXS)?;
-            let row = txs_tbl.get(key)?;
-            let prior = row
-                .map(|raw| {
-                    bincode::deserialize(raw.value().as_slice()).map_err(|e| {
-                        redb::Error::Io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("WalletTransaction deserialize: {e}"),
-                        ))
-                    })
-                })
-                .transpose()?;
-            prior
-        };
-        apply_inputs(txn, tx, block_height)?;
-        apply_outputs(
-            txn,
-            tracked_p2pk_trees,
-            cached_pubkeys,
+    apply_wallet_txs(
+        txn,
+        tracked_p2pk_trees,
+        cached_pubkeys,
+        block_height,
+        block_id,
+        txs,
+        true,
+    )
+}
+
+/// The caller checks invalidation for live blocks. Backfill merges old
+/// transaction tags and leaves the cursor where it was.
+pub(super) fn apply_wallet_txs(
+    txn: &WriteTransaction,
+    tracked_p2pk_trees: &BTreeSet<Vec<u8>>,
+    cached_pubkeys: &BTreeMap<u64, [u8; 33]>,
+    block_height: u32,
+    block_id: &[u8; 32],
+    txs: &[impl TxView],
+    backfill: bool,
+) -> Result<(), redb::Error> {
+    if !txs.is_empty() {
+        let mut boxes = txn.open_table(WALLET_BOXES)?;
+        let mut by_tx = txn.open_table(WALLET_BOXES_BY_TX)?;
+        let mut box_bytes = txn.open_table(WALLET_BOX_BYTES)?;
+        let mut transactions = txn.open_table(WALLET_TXS)?;
+        let mut encoded = Vec::new();
+        let mut assets = Vec::new();
+        let mut record = WalletTransaction {
+            tx_id: [0; 32],
             block_height,
-            block_id,
-            tx,
-        )?;
-        let Some(prior) = prior else {
-            continue;
+            block_id: *block_id,
+            wallet_outputs: Vec::new(),
+            wallet_inputs: Vec::new(),
         };
-        let mut txs_tbl = txn.open_table(WALLET_TXS)?;
-        let current: Option<WalletTransaction> = {
-            let row = txs_tbl.get(key)?;
-            let current = row
-                .map(|raw| {
-                    bincode::deserialize(raw.value().as_slice()).map_err(|e| {
-                        redb::Error::Io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("WalletTransaction deserialize: {e}"),
-                        ))
-                    })
-                })
-                .transpose()?;
-            current
-        };
-        let mut merged = prior.clone();
-        if let Some(current) = current {
-            let outputs: BTreeSet<[u8; 32]> = prior
-                .wallet_outputs
-                .iter()
-                .chain(&current.wallet_outputs)
-                .copied()
-                .collect();
-            let inputs: BTreeSet<[u8; 32]> = prior
-                .wallet_inputs
-                .iter()
-                .chain(&current.wallet_inputs)
-                .copied()
-                .collect();
-            merged.wallet_outputs = tx
-                .outputs
-                .iter()
-                .map(|output| output.box_id)
-                .filter(|id| outputs.contains(id))
-                .collect();
-            merged.wallet_inputs = tx
-                .inputs
-                .iter()
-                .copied()
-                .filter(|id| inputs.contains(id))
-                .collect();
+
+        for tx in txs {
+            let tx_id = tx.id();
+            record.tx_id = tx_id;
+            record.wallet_inputs.clear();
+            record.wallet_outputs.clear();
+            for &input in tx.inputs() {
+                // This one lookup serves both spend marking and transaction
+                // tagging. Even an already-spent hit belongs in the latter.
+                let Some(row) = boxes.get(input)? else {
+                    continue;
+                };
+                let mut wb: WalletBox = bincode::deserialize(&row.value()).map_err(|e| {
+                    redb::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("WalletBox deserialize: {e}"),
+                    ))
+                })?;
+                drop(row);
+                record.wallet_inputs.push(input);
+                if !matches!(wb.status, BoxStatus::Spent { .. }) {
+                    wb.status = BoxStatus::Spent {
+                        spent_in_tx: tx_id,
+                        spent_at: block_height,
+                    };
+                    encode_row(&mut encoded, &wb, "WalletBox")?;
+                    boxes.insert(input, &encoded)?;
+                }
+            }
+
+            for output in tx.outputs() {
+                let (status, provenance) = if let Some(pk) = output.miner_reward_pubkey {
+                    if !cached_pubkeys.values().any(|tracked| tracked == &pk) {
+                        continue;
+                    }
+                    let matures_at = block_height.saturating_add(REWARD_MATURITY_MAINNET);
+                    (
+                        BoxStatus::Immature { matures_at },
+                        BoxProvenance::MinerReward,
+                    )
+                } else if tracked_p2pk_trees.contains(output.ergo_tree_bytes) {
+                    (BoxStatus::Confirmed, BoxProvenance::Owned)
+                } else {
+                    continue;
+                };
+                assets.clear();
+                assets.extend_from_slice(output.assets);
+                let wb = WalletBox {
+                    box_id: output.box_id,
+                    creation_tx_id: tx_id,
+                    creation_output_index: output.output_index,
+                    creation_height: block_height,
+                    value: output.value,
+                    assets,
+                    status,
+                    provenance,
+                };
+                encode_row(&mut encoded, &wb, "WalletBox")?;
+                assets = wb.assets;
+                boxes.insert(output.box_id, &encoded)?;
+                if let BoxStatus::Immature { matures_at } = status {
+                    super::maturity::note_immature(txn, &output.box_id, matures_at)?;
+                }
+                by_tx.insert(box_by_tx_key(&tx_id, output.output_index), output.box_id)?;
+                if !output.box_bytes.is_empty() {
+                    encoded.clear();
+                    encoded.extend_from_slice(output.box_bytes);
+                    box_bytes.insert(output.box_id, &encoded)?;
+                }
+                record.wallet_outputs.push(output.box_id);
+            }
+
+            let key = wallet_tx_key(block_height, &tx_id);
+            let merged = if backfill {
+                transactions
+                    .get(key)?
+                    .map(|row| merge_backfill(tx, &record, &row.value()))
+                    .transpose()?
+            } else {
+                None
+            };
+            let row = match &merged {
+                Some(prior) => prior,
+                None if record.wallet_inputs.is_empty() && record.wallet_outputs.is_empty() => {
+                    continue
+                }
+                None => &record,
+            };
+            encode_row(&mut encoded, row, "WalletTransaction")?;
+            transactions.insert(key, &encoded)?;
         }
-        let bytes = bincode::serialize(&merged).map_err(|e| {
-            redb::Error::Io(std::io::Error::other(format!(
-                "WalletTransaction serialize: {e}"
-            )))
-        })?;
-        txs_tbl.insert(key, bytes)?;
+    }
+    if !backfill {
+        set_scan_cursor(txn, block_height, (block_height > 0).then_some(block_id))?;
     }
     Ok(())
+}
+
+/// Preserve the original record's block identity. Union old and newly
+/// recognized ids in transaction order before writing the row once.
+fn merge_backfill(
+    tx: &impl TxView,
+    record: &WalletTransaction,
+    previous: &[u8],
+) -> Result<WalletTransaction, redb::Error> {
+    let mut prior: WalletTransaction = bincode::deserialize(previous).map_err(|e| {
+        redb::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("WalletTransaction deserialize: {e}"),
+        ))
+    })?;
+    let outputs: BTreeSet<_> = prior
+        .wallet_outputs
+        .into_iter()
+        .chain(record.wallet_outputs.iter().copied())
+        .collect();
+    let inputs: BTreeSet<_> = prior
+        .wallet_inputs
+        .into_iter()
+        .chain(record.wallet_inputs.iter().copied())
+        .collect();
+    prior.wallet_outputs = tx
+        .outputs()
+        .map(|o| o.box_id)
+        .filter(|id| outputs.contains(id))
+        .collect();
+    prior.wallet_inputs = tx
+        .inputs()
+        .iter()
+        .copied()
+        .filter(|id| inputs.contains(id))
+        .collect();
+    Ok(prior)
+}
+
+pub(super) fn encode_row(
+    bytes: &mut Vec<u8>,
+    row: &impl serde::Serialize,
+    name: &str,
+) -> Result<(), redb::Error> {
+    bytes.clear();
+    bincode::serialize_into(bytes, row)
+        .map_err(|e| redb::Error::Io(std::io::Error::other(format!("{name} serialize: {e}"))))
 }
 
 /// Read the persistent "scan invalidated" flag. Returns false if
@@ -350,130 +505,6 @@ pub fn rewind_scan_cursor(
             "wallet scan cursor header mismatch",
         ))),
     }
-}
-
-fn apply_inputs(
-    txn: &WriteTransaction,
-    tx: &BlockTx<'_>,
-    block_height: u32,
-) -> Result<(), redb::Error> {
-    let mut boxes_tbl = txn.open_table(WALLET_BOXES)?;
-    for input_box_id in tx.inputs {
-        // Clone the bytes out of the AccessGuard before the mutable borrow.
-        let existing: Option<Vec<u8>> = boxes_tbl.get(*input_box_id)?.map(|g| g.value().to_owned());
-        if let Some(raw_bytes) = existing {
-            let mut wb: WalletBox = bincode::deserialize(&raw_bytes).map_err(|e| {
-                redb::Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("WalletBox deserialize: {e}"),
-                ))
-            })?;
-            // Only transition Confirmed/Immature → Spent.
-            // Re-spending an already-Spent box should never happen
-            // for a valid chain, but guard against double-marking.
-            if matches!(wb.status, BoxStatus::Confirmed | BoxStatus::Immature { .. }) {
-                wb.status = BoxStatus::Spent {
-                    spent_in_tx: tx.tx_id,
-                    spent_at: block_height,
-                };
-                let bytes = bincode::serialize(&wb).map_err(|e| {
-                    redb::Error::Io(std::io::Error::other(format!("WalletBox serialize: {e}")))
-                })?;
-                boxes_tbl.insert(*input_box_id, bytes)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn apply_outputs(
-    txn: &WriteTransaction,
-    tracked_p2pk_trees: &BTreeSet<Vec<u8>>,
-    cached_pubkeys: &BTreeMap<u64, [u8; 33]>,
-    block_height: u32,
-    block_id: &[u8; 32],
-    tx: &BlockTx<'_>,
-) -> Result<(), redb::Error> {
-    let mut boxes_tbl = txn.open_table(WALLET_BOXES)?;
-    let mut idx_tbl = txn.open_table(WALLET_BOXES_BY_TX)?;
-    let mut box_bytes_tbl = txn.open_table(WALLET_BOX_BYTES)?;
-    let mut wallet_outputs: Vec<[u8; 32]> = Vec::new();
-
-    for output in tx.outputs {
-        // Classify per Scala WalletScanLogic.scala:183-209:
-        // - If output is a miner-reward wrapper script AND the embedded
-        //   pubkey is tracked → MinerReward (Immature).
-        // - Else if output's tree itself is in tracked_p2pk_trees
-        //   (bare P2PK to a tracked pubkey) → Owned (Confirmed).
-        // - Else: ignored.
-        let (status, provenance) = if let Some(pk) = output.miner_reward_pubkey {
-            if cached_pubkeys.values().any(|tracked| tracked == &pk) {
-                (
-                    BoxStatus::Immature {
-                        matures_at: block_height.saturating_add(REWARD_MATURITY_MAINNET),
-                    },
-                    BoxProvenance::MinerReward,
-                )
-            } else {
-                continue; // miner-reward to a non-tracked pubkey
-            }
-        } else if tracked_p2pk_trees.contains(output.ergo_tree_bytes) {
-            (BoxStatus::Confirmed, BoxProvenance::Owned)
-        } else {
-            continue; // untracked
-        };
-
-        let wb = WalletBox {
-            box_id: output.box_id,
-            creation_tx_id: tx.tx_id,
-            creation_output_index: output.output_index,
-            creation_height: block_height,
-            value: output.value,
-            assets: output.assets.clone(),
-            status,
-            provenance,
-        };
-        let bytes = bincode::serialize(&wb).map_err(|e| {
-            redb::Error::Io(std::io::Error::other(format!("WalletBox serialize: {e}")))
-        })?;
-        boxes_tbl.insert(output.box_id, bytes)?;
-        if let BoxStatus::Immature { matures_at } = wb.status {
-            super::maturity::note_immature(txn, &output.box_id, matures_at)?;
-        }
-        idx_tbl.insert(box_by_tx_key(&tx.tx_id, output.output_index), output.box_id)?;
-        // Store the full box bytes for the reserved-scan reads (9/10). Skip when
-        // empty (a caller without the bytes) — the read degrades to empty
-        // `bytes` until a rescan backfills it.
-        if !output.box_bytes.is_empty() {
-            box_bytes_tbl.insert(output.box_id, output.box_bytes.to_vec())?;
-        }
-        wallet_outputs.push(output.box_id);
-    }
-
-    // If this tx touched the wallet (in or out), record it in WALLET_TXS.
-    let mut wallet_inputs: Vec<[u8; 32]> = Vec::with_capacity(tx.inputs.len());
-    for input in tx.inputs {
-        if boxes_tbl.get(*input)?.is_some() {
-            wallet_inputs.push(*input);
-        }
-    }
-    if !wallet_outputs.is_empty() || !wallet_inputs.is_empty() {
-        let wt = WalletTransaction {
-            tx_id: tx.tx_id,
-            block_height,
-            block_id: *block_id,
-            wallet_outputs,
-            wallet_inputs,
-        };
-        let bytes = bincode::serialize(&wt).map_err(|e| {
-            redb::Error::Io(std::io::Error::other(format!(
-                "WalletTransaction serialize: {e}"
-            )))
-        })?;
-        let mut txs_tbl = txn.open_table(WALLET_TXS)?;
-        txs_tbl.insert(wallet_tx_key(block_height, &tx.tx_id), bytes)?;
-    }
-    Ok(())
 }
 
 /// Trait the integrator implements to give rollback access to the
@@ -557,9 +588,7 @@ pub fn rollback_block_from_wallet(
         // Un-spend inputs: any input that transitioned at this
         // block height should revert to its prior status.
         for input_box_id in tx.inputs {
-            // Clone bytes out before the mutable borrow.
-            let existing: Option<Vec<u8>> =
-                boxes_tbl.get(*input_box_id)?.map(|g| g.value().to_owned());
+            let existing: Option<Vec<u8>> = boxes_tbl.get(*input_box_id)?.map(|g| g.value());
             if let Some(raw_bytes) = existing {
                 let mut wb: WalletBox = bincode::deserialize(&raw_bytes).map_err(|e| {
                     redb::Error::Io(std::io::Error::new(

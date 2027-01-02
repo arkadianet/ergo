@@ -13,7 +13,7 @@
 
 use crate::wallet::tables::*;
 use crate::wallet::types::{BoxStatus, WalletBox};
-use redb::{ReadableTable, WriteTransaction};
+use redb::{ReadableTable, ReadableTableMetadata, WriteTransaction};
 
 /// Record that `box_id` matures at `matures_at`. Every write of an
 /// [`BoxStatus::Immature`] box goes with this, in the same transaction.
@@ -55,11 +55,6 @@ fn decode_box(raw: &[u8]) -> Result<WalletBox, redb::Error> {
     })
 }
 
-fn encode_box(wallet_box: &WalletBox) -> Result<Vec<u8>, redb::Error> {
-    bincode::serialize(wallet_box)
-        .map_err(|e| redb::Error::Io(std::io::Error::other(format!("WalletBox serialize: {e}"))))
-}
-
 /// Promote all Immature boxes whose `matures_at <= new_tip_height`
 /// to Confirmed. Reads only the rows of `WALLET_IMMATURE_BOXES` up to that
 /// height, so the work does not grow with the boxes the wallet has held.
@@ -85,18 +80,22 @@ pub fn promote_matured_boxes_rescan(
     new_tip_height: u32,
 ) -> Result<usize, redb::Error> {
     let mut immature_tbl = txn.open_table(WALLET_IMMATURE_BOXES)?;
+    if immature_tbl.is_empty()? {
+        return Ok(0);
+    }
     let due = immature_box_key(new_tip_height, &[0xff; 32]);
-    let mature: Vec<[u8; 36]> = immature_tbl
-        .range(..=due)?
-        .map(|entry| entry.map(|(key, _)| key.value()))
-        .collect::<Result<_, _>>()?;
-    if mature.is_empty() {
+    let mut mature = immature_tbl
+        .extract_from_if(..=due, |_, _| true)?
+        .peekable();
+    if mature.peek().is_none() {
         return Ok(0);
     }
     let mut boxes_tbl = txn.open_table(WALLET_BOXES)?;
     let mut promoted = 0usize;
-    for key in mature {
-        immature_tbl.remove(key)?;
+    let mut encoded = Vec::new();
+    for row in mature {
+        let (key, _) = row?;
+        let key = key.value();
         let mut box_id = [0u8; 32];
         box_id.copy_from_slice(&key[4..]);
         let existing = boxes_tbl.get(box_id)?.map(|row| decode_box(&row.value()));
@@ -106,7 +105,8 @@ pub fn promote_matured_boxes_rescan(
         match wallet_box.status {
             BoxStatus::Immature { matures_at } if matures_at <= new_tip_height => {
                 wallet_box.status = BoxStatus::Confirmed;
-                boxes_tbl.insert(box_id, encode_box(&wallet_box)?)?;
+                super::apply::encode_row(&mut encoded, &wallet_box, "WalletBox")?;
+                boxes_tbl.insert(box_id, &encoded)?;
                 promoted += 1;
             }
             _ => {}
@@ -129,42 +129,29 @@ pub fn unpromote_matured_boxes(
     use crate::wallet::apply::REWARD_MATURITY_MAINNET;
     use crate::wallet::types::BoxProvenance;
 
-    let mut boxes_tbl = txn.open_table(WALLET_BOXES)?;
-    let mut unpromoted = 0usize;
-    let mut to_unpromote: Vec<[u8; 32]> = Vec::new();
+    use crate::wallet::store::{edit_history, RowEdit};
 
-    for entry in boxes_tbl.iter()? {
-        let (k, v) = entry?;
-        let wb = decode_box(&v.value())?;
-        if !matches!(wb.provenance, BoxProvenance::MinerReward) {
-            continue;
+    let mut boxes = txn.open_table(WALLET_BOXES)?;
+    let discovered = txn.open_table(WALLET_DISCOVERED_BOXES)?;
+    let mut immature = txn.open_table(WALLET_IMMATURE_BOXES)?;
+    let mut unpromoted = 0;
+    edit_history(&mut boxes, |id, raw| -> Result<_, redb::Error> {
+        let mut wb = decode_box(raw)?;
+        if wb.provenance != BoxProvenance::MinerReward || wb.status != BoxStatus::Confirmed {
+            return Ok(RowEdit::Keep);
         }
-        if !matches!(wb.status, BoxStatus::Confirmed) {
-            continue;
-        }
-        let matures_at =
-            crate::wallet::utxo_scan::reward_creation_height(txn, wb.box_id, wb.creation_height)?
-                .saturating_add(REWARD_MATURITY_MAINNET);
-        if matures_at > new_tip_height {
-            to_unpromote.push(k.value());
-        }
-    }
-
-    for box_id in to_unpromote {
-        let existing: Option<Vec<u8>> = boxes_tbl.get(box_id)?.map(|g| g.value().to_owned());
-        if let Some(raw_bytes) = existing {
-            let mut wb = decode_box(&raw_bytes)?;
-            let matures_at = crate::wallet::utxo_scan::reward_creation_height(
-                txn,
-                wb.box_id,
-                wb.creation_height,
-            )?
+        let matures_at = discovered
+            .get(wb.box_id)?
+            .map_or(wb.creation_height, |row| row.value())
             .saturating_add(REWARD_MATURITY_MAINNET);
-            wb.status = BoxStatus::Immature { matures_at };
-            boxes_tbl.insert(box_id, encode_box(&wb)?)?;
-            note_immature(txn, &box_id, matures_at)?;
-            unpromoted += 1;
+        if matures_at <= new_tip_height {
+            return Ok(RowEdit::Keep);
         }
-    }
+        wb.status = BoxStatus::Immature { matures_at };
+        super::apply::encode_row(raw, &wb, "WalletBox")?;
+        immature.insert(immature_box_key(matures_at, &id), ())?;
+        unpromoted += 1;
+        Ok(RowEdit::Update)
+    })?;
     Ok(unpromoted)
 }

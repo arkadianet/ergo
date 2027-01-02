@@ -1,12 +1,15 @@
 //! `Cli` — clap-derived argument parser.
 //!
 //! Precedence with the TOML config (handled by `NodeConfig::load`):
-//! CLI values override TOML values override built-in defaults.
+//! CLI values override TOML values. The selected profile supplies defaults
+//! for fields omitted in both places.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+
+use super::OperatorProfile;
 
 /// Offline operator commands. These never start the node.
 #[derive(Subcommand, Debug, Clone)]
@@ -165,6 +168,35 @@ pub enum ApiKeyCommand {
     },
 }
 
+/// Network and operating profile selected when starting a node. Either
+/// option can be supplied independently of the other.
+#[derive(clap::Args, Debug, Default)]
+pub struct NetworkArgs {
+    /// Network: mainnet, testnet, or devnet
+    #[arg(long = "network", value_name = "NETWORK")]
+    pub name: Option<String>,
+
+    /// Select the node profile (archive by default). Explicit TOML fields
+    /// still override profile defaults. See docs/configuration.md.
+    #[arg(long, value_enum)]
+    pub profile: Option<OperatorProfile>,
+}
+
+impl From<&str> for NetworkArgs {
+    fn from(name: &str) -> Self {
+        name.to_owned().into()
+    }
+}
+
+impl From<String> for NetworkArgs {
+    fn from(name: String) -> Self {
+        Self {
+            name: Some(name),
+            profile: None,
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "ergo-node",
@@ -180,9 +212,8 @@ pub struct Cli {
     #[arg(long, short = 'c')]
     pub config: Option<PathBuf>,
 
-    /// Network: mainnet, testnet, or devnet
-    #[arg(long)]
-    pub network: Option<String>,
+    #[command(flatten)]
+    pub network: Option<NetworkArgs>,
 
     /// Peer addresses (comma-separated, overrides config file)
     #[arg(long, value_delimiter = ',')]
@@ -243,7 +274,8 @@ pub struct Cli {
     /// miner_reward_address` / `miner_public_key_hex` in the config.
     /// Without one, the node uses the first-address key of a wallet an
     /// earlier release left in the data directory, and fails to start if
-    /// there is none. CLI presence forces ON; absence defers to TOML.
+    /// there is none. CLI presence forces ON. Otherwise the TOML field
+    /// or the selected profile supplies the setting.
     #[arg(long)]
     pub mining_enabled: bool,
 

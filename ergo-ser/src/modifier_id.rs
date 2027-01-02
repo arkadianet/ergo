@@ -40,10 +40,10 @@ pub fn compute_section_id(
     header_id: &[u8; 32],
     section_digest: &[u8; 32],
 ) -> [u8; 32] {
-    let mut preimage = Vec::with_capacity(1 + 32 + 32);
-    preimage.push(type_id);
-    preimage.extend_from_slice(header_id);
-    preimage.extend_from_slice(section_digest);
+    let mut preimage = [0; 1 + 32 + 32];
+    preimage[0] = type_id;
+    preimage[1..33].copy_from_slice(header_id);
+    preimage[33..].copy_from_slice(section_digest);
     *blake2b256(&preimage).as_bytes()
 }
 

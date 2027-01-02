@@ -5,7 +5,7 @@ use super::{invalid, merge, spill::Spill, Applied, Id, Layer, Live, Tip, Window}
 use ergo_storage::{
     fs,
     index::{
-        run::{Run, RunWriter},
+        run::{PointReader, Run, RunWriter},
         Anchor, Descriptor, DirectoryWriter, Generation, Manifest, Span, Store, GROUP,
     },
 };
@@ -70,6 +70,35 @@ impl Live for Prefix {
     fn live(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         for run in self.runs.iter().rev() {
             if let Some(row) = run.get(key)? {
+                return Ok(row.value);
+            }
+        }
+        Ok(None)
+    }
+}
+
+// Never retain hints between blocks or across manifest changes.
+struct BlockReads<'a> {
+    prefix: &'a Prefix,
+    readers: std::cell::RefCell<Vec<PointReader<'a>>>,
+}
+
+impl Live for BlockReads<'_> {
+    fn live(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let mut readers = self.readers.borrow_mut();
+        // A fully merged index has at most one run per height bit.
+        // If merges lag, keep scratch space bounded and look up older
+        // runs directly. Touch only the runs this block actually needs.
+        for (i, run) in self.prefix.runs.iter().rev().enumerate() {
+            let row = if i < u32::BITS as usize {
+                if i == readers.len() {
+                    readers.push(run.point_reader());
+                }
+                readers[i].get(key)?
+            } else {
+                run.get(key)?
+            };
+            if let Some(row) = row {
                 return Ok(row.value);
             }
         }
@@ -203,9 +232,20 @@ impl Index {
         &self.window
     }
 
+    pub(super) fn lower_memory_limit(&mut self, bytes: usize) -> Result<bool> {
+        self.window.lower_memory_limit(bytes)
+    }
+
     pub fn apply(&mut self, genesis: &[Id], source: Applied<'_>) -> Result<()> {
         self.ready()?;
-        self.window.apply(&*self.prefix, genesis, source)
+        self.window.apply(
+            &BlockReads {
+                prefix: &self.prefix,
+                readers: Default::default(),
+            },
+            genesis,
+            source,
+        )
     }
 
     pub fn rollback(&mut self, anchor: Anchor) -> Result<()> {
@@ -217,14 +257,15 @@ impl Index {
         self.files.collect()
     }
 
+    /// Return whether the current window needs to be republished.
     pub(super) fn recover_spills(
         &mut self,
         snapshot: &impl super::Snapshot,
         genesis: &[Id],
         retract: Option<&mut View>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let dir = self.window.dir.as_deref();
-        Spill::recover(
+        let replaced = Spill::recover(
             &mut self.window.spill,
             dir,
             &*self.prefix,
@@ -234,7 +275,7 @@ impl Index {
         if let Some(view) = retract {
             Spill::recover(&mut view.spill, dir, &*view.prefix, snapshot, genesis)?;
         }
-        Ok(())
+        Ok(replaced)
     }
 
     fn ready(&self) -> Result<()> {
@@ -310,8 +351,11 @@ impl Index {
             .ok_or_else(|| invalid("missing index layer"))?;
         let mut m = self.prefix.successor(tip)?;
         m.check_anchor(durable, keep, &mut applied)?;
-        self.window.prepare(base + count)?;
+        // A seal may end inside the spill or cross into resident layers.
+        // Keep both sources intact until the manifest has been published.
         let spill = self.window.spill.as_deref();
+        let resident_base = self.window.resident_base().anchor.height;
+        let layers = self.window.layers();
         let n = m.directories().len();
         let mut span = None;
         for i in 0..(count / GROUP) as usize {
@@ -326,10 +370,10 @@ impl Index {
             let path = Temporary(self.files.temporary(slot));
             let mut writer = DirectoryWriter::create(&path.0, part)?;
             for height in before + 1..=end {
-                if let Some(spill) = spill {
+                if let Some(spill) = spill.filter(|_| height <= resident_base) {
                     writer.push(&spill.located(height)?.block)?;
                 } else {
-                    writer.push(&self.window.layers()[(height - base - 1) as usize].block)?;
+                    writer.push(&layers[(height - resident_base - 1) as usize].block)?;
                 }
             }
             let d = writer.finish()?;
@@ -339,16 +383,22 @@ impl Index {
         let path = Temporary(self.files.temporary(RUN_TEMP));
         let mut run = RunWriter::create(&path.0, span.ok_or_else(|| invalid("empty seal"))?)?;
         if let Some(spill) = spill {
-            merge::spilled(&mut run, spill.changes(base + count)?, base == 0)?;
+            let end = base + count;
+            let rows = spill.changes(end)?;
+            if end <= resident_base {
+                merge::spilled(&mut run, rows, std::iter::empty(), base == 0)?;
+            } else {
+                let tail = layers.iter().take((end - resident_base) as usize);
+                merge::spilled(
+                    &mut run,
+                    rows,
+                    merge::ordered(tail.map(Arc::as_ref)),
+                    base == 0,
+                )?;
+            }
         } else {
-            let layers = self
-                .window
-                .layers()
-                .iter()
-                .take(count as usize)
-                .cloned()
-                .collect::<Vec<_>>();
-            merge::layers(&mut run, &layers)?;
+            let tail = layers.iter().take(count as usize);
+            merge::layers(&mut run, tail.map(Arc::as_ref), base == 0)?;
         }
         let descriptor = run.finish()?;
         self.files.install(RUN_TEMP, descriptor)?;
@@ -474,4 +524,46 @@ impl Merge {
         let merged = run.finish()?;
         Ok(Merged { job: self, merged })
     }
+}
+
+#[test]
+fn block_reads_still_search_older_runs_when_merges_are_behind() -> Result<()> {
+    use ergo_storage::index::Reader;
+    let dir = tempfile::tempdir()?;
+    let mut prefix = Prefix::open(None)?;
+    for i in 0..=u32::BITS {
+        let path = dir.path().join(i.to_string());
+        let span = Span {
+            first: i + 1,
+            last: i + 1,
+            head: [i as u8; 32],
+            first_tx: i.into(),
+            first_box: i.into(),
+            tx_count: 1,
+            box_count: 1,
+        };
+        let mut writer = RunWriter::create(&path, span)?;
+        if i == 0 {
+            writer.push(b"old", Some(b"value"))?;
+            writer.push(b"spent", Some(b"hidden"))?;
+        } else if i == u32::BITS {
+            writer.push(b"spent", None)?;
+        }
+        let desc = writer.finish()?;
+        prefix.runs.push(Run::open(Reader::from_file(
+            std::fs::File::open(path)?,
+            desc,
+        )?)?);
+    }
+    let reads = BlockReads {
+        prefix: &prefix,
+        readers: Default::default(),
+    };
+    assert_eq!(reads.live(b"spent")?, None);
+    assert_eq!(reads.readers.borrow().len(), 1);
+    assert_eq!(reads.live(b"old")?, Some(b"value".to_vec()));
+    assert_eq!(reads.live(b"absent")?, None);
+    assert_eq!(reads.readers.borrow().len(), u32::BITS as usize);
+    assert_eq!(reads.live(b"spent")?, None);
+    Ok(())
 }

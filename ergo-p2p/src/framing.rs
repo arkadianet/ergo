@@ -78,27 +78,34 @@ pub const fn wire_len(payload_len: usize) -> usize {
     }
 }
 
-/// Serialize a message frame to wire bytes.
-pub fn serialize_frame(magic: &[u8; 4], frame: &MessageFrame) -> Vec<u8> {
+/// The wire header (including any checksum) fits on the stack. Keep
+/// the payload separate so a socket can borrow both slices for writing.
+pub(crate) fn wire_parts<'h, 'p>(
+    magic: &[u8; MAGIC_LENGTH],
+    frame: &'p MessageFrame,
+    header: &'h mut [u8; HEADER_LENGTH + CHECKSUM_LENGTH],
+) -> (&'h [u8], &'p [u8]) {
     let data_len = frame.payload.len() as i32;
-    let total = if data_len > 0 {
-        HEADER_LENGTH + CHECKSUM_LENGTH + frame.payload.len()
-    } else {
-        HEADER_LENGTH
-    };
-
-    let mut buf = Vec::with_capacity(total);
-    buf.extend_from_slice(magic);
-    buf.push(frame.code);
-    buf.extend_from_slice(&data_len.to_be_bytes());
-
+    header[..MAGIC_LENGTH].copy_from_slice(magic);
+    header[MAGIC_LENGTH] = frame.code;
+    header[MAGIC_LENGTH + 1..HEADER_LENGTH].copy_from_slice(&data_len.to_be_bytes());
     if data_len > 0 {
         let hash = blake2b256(&frame.payload);
-        buf.extend_from_slice(&hash.as_bytes()[..CHECKSUM_LENGTH]);
-        buf.extend_from_slice(&frame.payload);
+        header[HEADER_LENGTH..].copy_from_slice(&hash.as_bytes()[..CHECKSUM_LENGTH]);
+        (header, &frame.payload)
+    } else {
+        (&header[..HEADER_LENGTH], &[])
     }
+}
 
-    buf
+/// Serialize a message frame to wire bytes.
+pub fn serialize_frame(magic: &[u8; 4], frame: &MessageFrame) -> Vec<u8> {
+    let mut buf = [0; HEADER_LENGTH + CHECKSUM_LENGTH];
+    let (header, payload) = wire_parts(magic, frame, &mut buf);
+    let mut bytes = Vec::with_capacity(header.len() + payload.len());
+    bytes.extend_from_slice(header);
+    bytes.extend_from_slice(payload);
+    bytes
 }
 
 /// Parse just the framing header from the head of `data`.
@@ -149,19 +156,30 @@ pub fn deserialize_frame(
     magic: &[u8; 4],
     data: &[u8],
 ) -> Result<Option<(MessageFrame, usize)>, FrameError> {
-    let Some(FrameHeader { code, payload_len }) = parse_frame_header(magic, data)? else {
-        return Ok(None); // incomplete
+    let Some(header) = parse_frame_header(magic, data)? else {
+        return Ok(None);
     };
+    Ok(verified_payload(header, data)?.map(|payload| {
+        let frame = MessageFrame {
+            code: header.code,
+            payload: payload.to_vec(),
+        };
+        (frame, wire_len(header.payload_len))
+    }))
+}
+
+// The header has already been checked against the start of this frame.
+// Borrow its complete payload only after verifying the checksum. A
+// connection can keep the same header across partial reads.
+pub(crate) fn verified_payload(
+    header: FrameHeader,
+    data: &[u8],
+) -> Result<Option<&[u8]>, FrameError> {
+    let payload_len = header.payload_len;
 
     if payload_len == 0 {
         // Empty payload — frame is just the 9-byte header.
-        return Ok(Some((
-            MessageFrame {
-                code,
-                payload: Vec::new(),
-            },
-            HEADER_LENGTH,
-        )));
+        return Ok(Some(&[]));
     }
 
     // Non-empty payload: need header + checksum + payload
@@ -179,13 +197,7 @@ pub fn deserialize_frame(
         return Err(FrameError::ChecksumMismatch);
     }
 
-    Ok(Some((
-        MessageFrame {
-            code,
-            payload: payload.to_vec(),
-        },
-        total_needed,
-    )))
+    Ok(Some(payload))
 }
 
 #[cfg(test)]

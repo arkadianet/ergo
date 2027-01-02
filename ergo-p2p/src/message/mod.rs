@@ -32,11 +32,14 @@ pub const CODE_UTXO_CHUNK: u8 = 81;
 pub const CODE_GET_NIPOPOW_PROOF: u8 = 90;
 pub const CODE_NIPOPOW_PROOF: u8 = 91;
 
+/// Provisional shared envelope for negotiated P2P extensions. Starts with ID and version.
+pub use crate::P2P_EXTENSION_ID as CODE_P2P_EXTENSION;
+
 /// Maximum IDs in one Inv or RequestModifier payload.
 pub const MAX_INV_OBJECTS: usize = 400;
-const MAX_MODIFIERS: usize = 400;
+pub(crate) const MAX_MODIFIERS: usize = 400;
 const MODIFIER_ID_SIZE: usize = 32;
-const MAX_MODIFIER_MESSAGE_SIZE: usize = 2_048_576;
+pub(crate) const MAX_MODIFIER_MESSAGE_SIZE: usize = 2_048_576;
 /// Upper bound on the encoded size of one `Modifier` (code 33) payload; the
 /// encoder drops entries past it.
 pub const MAX_MODIFIER_WITH_RESERVE: usize = MAX_MODIFIER_MESSAGE_SIZE * 4;

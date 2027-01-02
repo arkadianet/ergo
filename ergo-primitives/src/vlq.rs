@@ -13,14 +13,28 @@ pub fn encode_vlq(value: u64) -> Vec<u8> {
 /// `VlqWriter::put_u32` / `put_u64` to avoid the per-call
 /// `Vec::extend(encode_vlq(v))` alloc-copy-drop cycle that
 /// dominated serializer cost.
-pub fn encode_vlq_into(mut value: u64, buf: &mut Vec<u8>) {
+pub fn encode_vlq_into(value: u64, buf: &mut Vec<u8>) {
+    emit_vlq(value, |byte| buf.push(byte));
+}
+
+/// Encode into caller-owned scratch and return just the bytes written.
+pub fn encode_vlq_to_slice(value: u64, buf: &mut [u8; 10]) -> &[u8] {
+    let mut len = 0;
+    emit_vlq(value, |byte| {
+        buf[len] = byte;
+        len += 1;
+    });
+    &buf[..len]
+}
+
+fn emit_vlq(mut value: u64, mut put: impl FnMut(u8)) {
     loop {
         let mut byte = (value & 0x7F) as u8;
         value >>= 7;
         if value != 0 {
             byte |= 0x80;
         }
-        buf.push(byte);
+        put(byte);
         if value == 0 {
             break;
         }
@@ -167,6 +181,7 @@ mod tests {
             ),
         ];
         for (v, expected, prov) in rows {
+            assert_eq!(encode_vlq_to_slice(*v, &mut [0; 10]), *expected, "{prov}");
             let encoded = encode_vlq(*v);
             assert_eq!(
                 encoded.as_slice(),

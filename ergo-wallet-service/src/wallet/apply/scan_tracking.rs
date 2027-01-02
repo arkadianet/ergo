@@ -81,100 +81,107 @@ pub fn apply_block_to_scans_rescan(
     block_height: u32,
     block_id: &[u8; 32],
 ) -> Result<(), redb::Error> {
+    apply_scan_txs(txn, scan_matches, txs, block_height, block_id)
+}
+
+pub(in crate::wallet) fn apply_scan_txs(
+    txn: &WriteTransaction,
+    scan_matches: &[ScanMatchRecord],
+    txs: &[impl super::TxView],
+    block_height: u32,
+    block_id: &[u8; 32],
+) -> Result<(), redb::Error> {
     let mut boxes_tbl = txn.open_table(WALLET_SCAN_BOXES)?;
     let mut index_tbl = txn.open_table(WALLET_SCAN_BOX_INDEX)?;
+    let mut encoded = Vec::new();
+    let mut matched_by_box = std::collections::BTreeMap::new();
+    let mut ids = Vec::new();
+    let mut bytes = Vec::new();
 
-    // Phase 1: create matched boxes + reverse index.
+    // Install all creations first so an input later in the same block sees them.
     for rec in scan_matches {
-        let mut ids: Vec<u16> = match index_tbl.get(rec.box_id)? {
-            Some(g) => scan_de_ids(&g.value())?,
-            None => Vec::new(),
+        matched_by_box.insert(rec.box_id, rec.scan_ids.as_slice());
+        ids.clear();
+        if let Some(g) = index_tbl.get(rec.box_id)? {
+            ids = scan_de_ids(&g.value())?;
+        }
+        ids.extend_from_slice(&rec.scan_ids);
+        ids.sort_unstable();
+        ids.dedup();
+        super::encode_row(&mut encoded, &ids, "scan")?;
+        index_tbl.insert(rec.box_id, &encoded)?;
+
+        bytes.clone_from(&rec.box_bytes);
+        let mut tb = ScanTrackedBox {
+            scan_id: 0,
+            box_id: rec.box_id,
+            inclusion_height: rec.inclusion_height,
+            creation_out_index: rec.creation_out_index,
+            box_bytes: bytes,
+            status: ScanBoxStatus::Unspent,
         };
         for &sid in &rec.scan_ids {
-            if !ids.contains(&sid) {
-                ids.push(sid);
-            }
+            tb.scan_id = sid;
+            super::encode_row(&mut encoded, &tb, "scan")?;
+            boxes_tbl.insert(scan_box_key(sid, &rec.box_id), &encoded)?;
         }
-        ids.sort_unstable();
-        index_tbl.insert(rec.box_id, scan_ser(&ids)?)?;
-
-        for &sid in &rec.scan_ids {
-            let tb = ScanTrackedBox {
-                scan_id: sid,
-                box_id: rec.box_id,
-                inclusion_height: rec.inclusion_height,
-                creation_out_index: rec.creation_out_index,
-                box_bytes: rec.box_bytes.clone(),
-                status: ScanBoxStatus::Unspent,
-            };
-            boxes_tbl.insert(scan_box_key(sid, &rec.box_id), scan_ser(&tb)?)?;
-        }
+        bytes = tb.box_bytes;
     }
 
-    // Created-box lookup for phase 3: box_id -> the scans that matched it.
-    let matched_by_box: std::collections::BTreeMap<[u8; 32], &Vec<u16>> = scan_matches
-        .iter()
-        .map(|rec| (rec.box_id, &rec.scan_ids))
-        .collect();
-
-    // Phase 2: mark spends. Each input that hits a tracked box transitions it
-    // Unspent → Spent for every scan that tracks it. Per-tx spend hits are
-    // collected for phase 3's per-tx scan-id union.
-    let mut spent_hits: Vec<(Vec<[u8; 32]>, Vec<u16>)> = vec![(Vec::new(), Vec::new()); txs.len()];
-    for (ti, tx) in txs.iter().enumerate() {
-        for input_box_id in tx.inputs {
-            let ids = match index_tbl.get(*input_box_id)? {
+    // Finish each transaction's spend transitions and scan-id union together.
+    // A block with no new matches can still spend previously tracked boxes.
+    let mut txs_tbl = txn.open_table(WALLET_SCAN_TXS)?;
+    let mut record = ScanTxRecord {
+        tx_id: [0; 32],
+        block_height,
+        block_id: *block_id,
+        scan_ids: Vec::new(),
+        created: Vec::new(),
+        spent: Vec::new(),
+    };
+    for tx in txs {
+        record.tx_id = tx.id();
+        record.created.clear();
+        record.spent.clear();
+        record.scan_ids.clear();
+        for &input in tx.inputs() {
+            let ids = match index_tbl.get(input)? {
                 Some(g) => scan_de_ids(&g.value())?,
                 None => continue,
             };
-            spent_hits[ti].0.push(*input_box_id);
-            spent_hits[ti].1.extend(ids.iter().copied());
+            record.spent.push(input);
+            record.scan_ids.extend_from_slice(&ids);
             for sid in ids {
-                let key = scan_box_key(sid, input_box_id);
-                let raw = match boxes_tbl.get(key)? {
-                    Some(g) => g.value().to_vec(),
+                let key = scan_box_key(sid, &input);
+                let mut tb = match boxes_tbl.get(key)? {
+                    Some(g) => scan_de_box(&g.value())?,
                     None => continue,
                 };
-                let mut tb = scan_de_box(&raw)?;
                 if matches!(tb.status, ScanBoxStatus::Unspent) {
                     tb.status = ScanBoxStatus::Spent {
-                        spent_in_tx: tx.tx_id,
+                        spent_in_tx: record.tx_id,
                         spent_at: block_height,
                     };
-                    boxes_tbl.insert(key, scan_ser(&tb)?)?;
+                    super::encode_row(&mut encoded, &tb, "scan")?;
+                    boxes_tbl.insert(key, &encoded)?;
                 }
             }
         }
-    }
-
-    // Phase 3: per-tx scan tagging (Scala `WalletScanLogic`: a tx is stored
-    // with the union of scan ids over its spent + created scan-relevant
-    // boxes). One `ScanTxRecord` per tx with a non-empty union — backs
-    // `/wallet/transactionsByScanId` for user scans.
-    let mut txs_tbl = txn.open_table(WALLET_SCAN_TXS)?;
-    for (ti, tx) in txs.iter().enumerate() {
-        let (spent, mut union) = std::mem::take(&mut spent_hits[ti]);
-        let mut created: Vec<[u8; 32]> = Vec::new();
-        for output in tx.outputs {
-            if let Some(ids) = matched_by_box.get(&output.box_id) {
-                created.push(output.box_id);
-                union.extend(ids.iter().copied());
+        if !matched_by_box.is_empty() {
+            for output in tx.outputs() {
+                if let Some(ids) = matched_by_box.get(&output.box_id) {
+                    record.created.push(output.box_id);
+                    record.scan_ids.extend_from_slice(ids);
+                }
             }
         }
-        if union.is_empty() {
+        if record.scan_ids.is_empty() {
             continue;
         }
-        union.sort_unstable();
-        union.dedup();
-        let rec = ScanTxRecord {
-            tx_id: tx.tx_id,
-            block_height,
-            block_id: *block_id,
-            scan_ids: union,
-            created,
-            spent,
-        };
-        txs_tbl.insert(wallet_tx_key(block_height, &tx.tx_id), scan_ser(&rec)?)?;
+        record.scan_ids.sort_unstable();
+        record.scan_ids.dedup();
+        super::encode_row(&mut encoded, &record, "scan")?;
+        txs_tbl.insert(wallet_tx_key(block_height, &record.tx_id), &encoded)?;
     }
     Ok(())
 }
@@ -197,7 +204,7 @@ pub fn rollback_scans_from_block(
     let mut txs_tbl = txn.open_table(WALLET_SCAN_TXS)?;
 
     for tx in txs.iter().rev() {
-        // Remove this tx's scan-tx row (if present) — mirror of phase 3.
+        // Remove this tx's scan-tx row (if present) — mirror of apply.
         txs_tbl.remove(wallet_tx_key(block_height, &tx.tx_id))?;
 
         // Un-spend inputs spent at this height by this tx.
@@ -209,7 +216,7 @@ pub fn rollback_scans_from_block(
             for sid in ids {
                 let key = scan_box_key(sid, input_box_id);
                 let raw = match boxes_tbl.get(key)? {
-                    Some(g) => g.value().to_vec(),
+                    Some(g) => g.value(),
                     None => continue,
                 };
                 let mut tb = scan_de_box(&raw)?;
@@ -249,62 +256,39 @@ pub fn rewind_scans_from_height(
     txn: &WriteTransaction,
     start_height: u32,
 ) -> Result<(), redb::Error> {
-    let mut removed: std::collections::BTreeMap<[u8; 32], Vec<u16>> =
-        std::collections::BTreeMap::new();
-    let mut restore: Vec<([u8; 34], ScanTrackedBox)> = Vec::new();
-    {
-        let mut boxes_tbl = txn.open_table(WALLET_SCAN_BOXES)?;
-        let mut delete_keys: Vec<[u8; 34]> = Vec::new();
-        for entry in boxes_tbl.iter()? {
-            let (key, value) = entry?;
-            let key = key.value();
-            let tracked = scan_de_box(&value.value())?;
-            if tracked.inclusion_height >= start_height {
-                removed
-                    .entry(tracked.box_id)
-                    .or_default()
-                    .push(tracked.scan_id);
-                delete_keys.push(key);
-            } else if let ScanBoxStatus::Spent { spent_at, .. } = tracked.status {
-                if spent_at >= start_height {
-                    restore.push((
-                        key,
-                        ScanTrackedBox {
-                            status: ScanBoxStatus::Unspent,
-                            ..tracked
-                        },
-                    ));
-                }
-            }
-        }
-        for key in delete_keys {
-            boxes_tbl.remove(key)?;
-        }
-        for (key, tracked) in restore {
-            boxes_tbl.insert(key, scan_ser(&tracked)?)?;
-        }
-    }
-    {
-        let mut index_tbl = txn.open_table(WALLET_SCAN_BOX_INDEX)?;
-        for (box_id, removed_ids) in removed {
-            let remaining: Vec<u16> = match index_tbl.get(&box_id)? {
-                Some(value) => scan_de_ids(&value.value())?
-                    .into_iter()
-                    .filter(|scan_id| !removed_ids.contains(scan_id))
-                    .collect(),
-                None => continue,
+    use crate::wallet::store::{edit_history, RowEdit};
+
+    let mut boxes = txn.open_table(WALLET_SCAN_BOXES)?;
+    let mut index = txn.open_table(WALLET_SCAN_BOX_INDEX)?;
+    let mut encoded = Vec::new();
+    edit_history(&mut boxes, |_, raw| -> Result<_, redb::Error> {
+        let mut tracked = scan_de_box(raw)?;
+        if tracked.inclusion_height >= start_height {
+            let id = tracked.box_id;
+            let Some(row) = index.get(id)? else {
+                return Ok(RowEdit::Remove);
             };
-            if remaining.is_empty() {
-                index_tbl.remove(&box_id)?;
+            let mut ids = scan_de_ids(&row.value())?;
+            drop(row);
+            ids.retain(|&scan_id| scan_id != tracked.scan_id);
+            if ids.is_empty() {
+                index.remove(id)?;
             } else {
-                index_tbl.insert(box_id, scan_ser(&remaining)?)?;
+                super::encode_row(&mut encoded, &ids, "scan")?;
+                index.insert(id, &encoded)?;
             }
+            return Ok(RowEdit::Remove);
         }
-    }
-    {
-        txn.open_table(WALLET_SCAN_TXS)?
-            .retain_in(wallet_tx_key(start_height, &[0; 32]).., |_, _| false)?;
-    }
+        if matches!(tracked.status, ScanBoxStatus::Spent { spent_at, .. } if spent_at >= start_height)
+        {
+            tracked.status = ScanBoxStatus::Unspent;
+            super::encode_row(raw, &tracked, "scan")?;
+            return Ok(RowEdit::Update);
+        }
+        Ok(RowEdit::Keep)
+    })?;
+    txn.open_table(WALLET_SCAN_TXS)?
+        .retain_in(wallet_tx_key(start_height, &[0; 32]).., |_, _| false)?;
     Ok(())
 }
 

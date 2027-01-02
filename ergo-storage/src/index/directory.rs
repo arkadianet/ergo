@@ -82,10 +82,10 @@ impl DirectoryWriter {
         if i >= self.count || (i + 1 == self.count && block.head != self.span.head) {
             return Err(invalid("wrong block in directory"));
         }
-        let record = block.encode()?;
+        let (record, boxes) = block.encode_counted()?;
         let next = self
             .at
-            .next(record.len(), block.transactions.len(), block.sizes()?.1)?;
+            .next(record.len(), block.transactions.len(), boxes)?;
         self.at.write(&mut self.offsets);
         let mut rest = record.as_slice();
         while !rest.is_empty() {
@@ -258,9 +258,9 @@ impl Directory {
             v.extend_from_slice(&slice[..take]);
             at += take as u32;
         }
-        let block = Block::decode(&v)?;
+        let (block, boxes) = Block::decode_counted(&v)?;
         if block.transactions.len() != (next.txs - cur.txs) as usize
-            || block.sizes()?.1 != next.boxes - cur.boxes
+            || boxes != next.boxes - cur.boxes
             || (height == span.last && block.head != span.head)
         {
             return Err(invalid(

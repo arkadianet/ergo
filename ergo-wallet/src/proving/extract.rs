@@ -62,9 +62,6 @@ fn bag_for_multisig_with_cost(
 
     let mut bag = HintsBag::empty();
     for leaf in leaves {
-        let position = NodePosition {
-            positions: leaf.position.clone(),
-        };
         let fpm = first_prover_message(&leaf).ok_or_else(|| {
             WalletError::MultiSigProofStructure(format!(
                 "unexpected commitment length {} at {:?}",
@@ -73,14 +70,17 @@ fn bag_for_multisig_with_cost(
             ))
         })?;
 
+        let position = NodePosition {
+            positions: leaf.position,
+        };
         if real_secrets.iter().any(|p| p == &leaf.proposition) {
             bag.add(Hint::RealCommitment(RealCommitment {
                 image: leaf.proposition.clone(),
-                commitment: fpm.clone(),
+                commitment: fpm,
                 position: position.clone(),
             }));
             bag.add(Hint::RealSecretProof(RealSecretProof {
-                image: leaf.proposition.clone(),
+                image: leaf.proposition,
                 challenge: leaf.challenge,
                 response: leaf.response,
                 position,
@@ -93,7 +93,7 @@ fn bag_for_multisig_with_cost(
                 position: position.clone(),
             }));
             bag.add(Hint::SimulatedSecretProof(SimulatedSecretProof {
-                image: leaf.proposition.clone(),
+                image: leaf.proposition,
                 challenge: leaf.challenge,
                 response: leaf.response,
                 position,
@@ -162,42 +162,18 @@ pub fn bag_for_transaction(
         }
     }
 
-    let all_input_extensions: Vec<ergo_ser::input::ContextExtension> = tx
-        .inputs
-        .iter()
-        .map(|i| i.spending_proof.extension().clone())
-        .collect();
-
+    let reduction = super::reduction::SyntheticReduction::new(
+        state_context,
+        boxes_to_spend,
+        data_boxes,
+        &tx.output_candidates,
+        |i| tx.inputs[i].spending_proof.extension(),
+    );
     let mut tbag = crate::proving::hints::TransactionHintsBag::empty();
     let mut cost = CostAccumulator::new(HINT_EXTRACTION_COST_LIMIT);
 
-    for (idx, (input, input_box)) in tx.inputs.iter().zip(boxes_to_spend.iter()).enumerate() {
-        let owned_rc = state_context.build_reduction_owned(
-            input_box,
-            input.spending_proof.extension(),
-            boxes_to_spend,
-            data_boxes,
-            &tx.output_candidates,
-            &all_input_extensions,
-        );
-        let reduction_ctx = owned_rc.as_borrowed();
-
-        let ergo_tree = input_box.candidate.ergo_tree();
-        let residual_sigma: SigmaBoolean = match ergo_sigma::reduce::trivial_reduce(ergo_tree) {
-            Ok(prop) => prop,
-            Err(ergo_sigma::reduce::ReductionError::NotTriviallyReducible)
-            | Err(ergo_sigma::reduce::ReductionError::BodyConstantNotSigmaProp(_)) => {
-                ergo_sigma::evaluator::reduce_expr_with_cost(
-                    &ergo_tree.body,
-                    &reduction_ctx,
-                    &ergo_tree.constants,
-                    &mut cost,
-                )
-                .map_err(|e| WalletError::TxBuild(format!("reduce: {e:?}")))?
-            }
-            Err(e) => return Err(WalletError::TxBuild(format!("trivial_reduce: {e:?}"))),
-        };
-
+    for (idx, input) in tx.inputs.iter().enumerate() {
+        let residual_sigma = reduction.reduce(idx, &mut cost)?;
         let bag = bag_for_multisig_with_cost(
             &residual_sigma,
             &input.spending_proof.proof,

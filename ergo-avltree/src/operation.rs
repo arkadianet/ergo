@@ -35,7 +35,12 @@ pub struct KeyValue {
 
 impl Operation {
     pub fn key(&self) -> ADKey {
-        let key = match self {
+        self.key_ref().clone()
+    }
+
+    /// Borrow the addressed key without cloning its backing buffer.
+    pub fn key_ref(&self) -> &ADKey {
+        match self {
             Operation::Lookup(key) => key,
             Operation::UnknownModification(key) => key,
             Operation::Insert(kv) => &kv.key,
@@ -44,8 +49,7 @@ impl Operation {
             Operation::UpdateLongBy(delta) => &delta.key,
             Operation::Remove(key) => key,
             Operation::RemoveIfExists(key) => key,
-        };
-        key.clone()
+        }
     }
 
     pub fn value(&self) -> Option<ADValue> {

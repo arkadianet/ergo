@@ -3,7 +3,7 @@
 //! `None: Option[T]` flows through the type-prefixed SOption constant
 //! encoding and lowers to `Value::Opt(None)` via `sigma_to_value`.
 
-use ergo_ser::opcode::Expr;
+use ergo_ser::opcode::{Expr, IrNode, Payload};
 
 use super::super::cost::add_cost;
 use super::super::eval_ctx::EvalCtx;
@@ -14,19 +14,34 @@ pub(in crate::evaluator) fn eval_option_get(
     inner: &Expr,
     cx: &mut EvalCtx<'_>,
 ) -> Result<Value, EvalError> {
-    let val = cx.eval_expr(inner)?;
-    add_cost(cx.cost, 0xE4)?;
-    match val {
-        Value::Opt(Some(v)) => Ok(v.into_value()),
-        Value::Opt(None) => Err(EvalError::TypeError {
-            expected: "Some value",
-            got: "None".into(),
-        }),
-        _ => Err(EvalError::TypeError {
-            expected: "Option for OptionGet",
-            got: format!("{val:?}"),
-        }),
-    }
+    let value = match inner {
+        // box.getReg[T](i).get consumes the option immediately. Preserve
+        // its wrapper when a local policy meters the live bytes of that node.
+        Expr::Op(IrNode {
+            opcode: 0xC6,
+            payload: Payload::ExtractRegisterAs { input, reg_id, tpe },
+        }) if cx.can_skip_storage() => {
+            let value =
+                cx.inline_op(|cx| super::box_context::eval_register(input, *reg_id, tpe, cx))?;
+            add_cost(cx.cost, 0xE4)?;
+            value
+        }
+        _ => {
+            let val = cx.eval_expr(inner)?;
+            add_cost(cx.cost, 0xE4)?;
+            let Value::Opt(value) = val else {
+                return Err(EvalError::TypeError {
+                    expected: "Option for OptionGet",
+                    got: format!("{val:?}"),
+                });
+            };
+            value.map(|v| v.into_value())
+        }
+    };
+    value.ok_or_else(|| EvalError::TypeError {
+        expected: "Some value",
+        got: "None".into(),
+    })
 }
 
 // 0xE5 OptionGetOrElse — unwrap Option with default

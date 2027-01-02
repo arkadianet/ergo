@@ -333,6 +333,15 @@ fn digest_reorg_without_marks_applies_sibling_and_child() {
         state.store.chain_state_meta().best_full_block_id,
         x.header_id
     );
+    // Exercise a fork after the tick has released the recovery index.
+    state
+        .coordinator
+        .sync_state_mut()
+        .mark_headers_chain_synced();
+    handle_sync_tick_at(&mut state, Instant::now());
+    assert!(state.executor.recovery_done());
+    assert_eq!(state.executor.header_index_len(), 0);
+
     let y = mine_and_apply(&mut source, &handle);
     let z = mine_and_apply(&mut source, &handle);
     assert_ne!(x.header_id, y);

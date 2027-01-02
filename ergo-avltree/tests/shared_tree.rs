@@ -113,6 +113,12 @@ fn shared_and_own_trees_give_the_same_results() {
                 .and_then(|t| t.verifier(&digest, &proof).ok())
         };
 
+        let from_directions = || {
+            shared.as_ref().and_then(|tree| {
+                tree.verifier_with_directions(&digest, &proof[tree.packed_length()..])
+                    .ok()
+            })
+        };
         let expected = replay(own(), &operations);
         match (&expected, round % 2) {
             (Some(_), 0) => good += 1,
@@ -126,7 +132,14 @@ fn shared_and_own_trees_give_the_same_results() {
             expected,
             "round {round}"
         );
-        assert_eq!(replay(from_shared(), &others), replay(own(), &others));
+        assert_eq!(
+            replay(from_directions(), &operations),
+            expected,
+            "directions round {round}"
+        );
+        let other_results = replay(own(), &others);
+        assert_eq!(replay(from_shared(), &others), other_results);
+        assert_eq!(replay(from_directions(), &others), other_results);
         assert_eq!(
             replay(from_shared(), &operations),
             expected,
@@ -154,4 +167,34 @@ fn another_digest_is_refused() {
     other[0] ^= 1;
     assert!(tree.verifier(&Bytes::from(other), &proof).is_err());
     assert!(tree.verifier(&digest.slice(..32), &proof).is_err());
+}
+
+#[test]
+fn resolving_a_label_reuses_only_unshared_cells() {
+    use ergo_avltree::batch_node::{AVLTree, Node, NodeHeader};
+    use std::rc::Rc;
+
+    let tree = AVLTree::new(
+        |digest| Node::LabelOnly(NodeHeader::new_persisted(Some(*digest), None)),
+        KEY,
+        None,
+    );
+    let mut child = Node::new_label(&[7; 32]);
+    let original = Rc::as_ptr(&child);
+    let resolved = tree.resolve(&mut child);
+    assert_eq!(original, Rc::as_ptr(&child));
+    assert!(Rc::ptr_eq(&child, &resolved));
+    assert!(!child.borrow().is_new());
+
+    let mut child = Node::new_label(&[8; 32]);
+    let previous = child.clone();
+    tree.resolve(&mut child);
+    assert!(!Rc::ptr_eq(&previous, &child));
+    assert!(previous.borrow().is_new());
+    assert!(!child.borrow().is_new());
+
+    let mut child = Node::new_label(&[9; 32]);
+    let observer = Rc::downgrade(&child);
+    tree.resolve(&mut child);
+    assert!(observer.upgrade().is_none());
 }

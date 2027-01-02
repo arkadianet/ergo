@@ -179,6 +179,53 @@ fn large_sections_are_asked_for_a_few_at_a_time() {
 // ----- when a section is late -----
 
 #[test]
+fn quiet_timeouts_count_windows_and_forget_old_misses() {
+    let mut tracker = DeliveryTracker::new();
+    let p = peer(1);
+    let now = Instant::now();
+    tracker.request(p, TX, &ids(0..8), now);
+    for ms in 0..8 {
+        let at = now + Duration::from_millis(ms);
+        tracker.note_section_timeout(&p, at, at);
+        assert!(!tracker.sections_paused(&p, at));
+    }
+    let later = now + DELIVERY_TIMEOUT * 5;
+    tracker.note_section_timeout(&p, later, later);
+    assert!(!tracker.sections_paused(&p, later));
+    let second = later + DELIVERY_TIMEOUT;
+    tracker.note_section_timeout(&p, second, second);
+    assert!(tracker.sections_paused(&p, second));
+    tracker.note_progress(&p, second);
+    assert!(!tracker.sections_paused(&p, second));
+    // A section released while a message was arriving did not count.
+    tracker.note_section_timeout(&p, second, second);
+    let quiet = second + DELIVERY_TIMEOUT + secs(1);
+    tracker.note_section_timeout(&p, quiet, quiet);
+    assert!(!tracker.sections_paused(&p, quiet));
+}
+
+#[test]
+fn catching_up_on_queued_messages_does_not_end_an_active_pause() {
+    let mut tracker = DeliveryTracker::new();
+    let p = peer(1);
+    let start = Instant::now();
+    tracker.request(p, TX, &ids(0..8), start);
+    let first = start + secs(4);
+    let second = first + secs(4);
+    let detected = second + DELIVERY_TIMEOUT * 4;
+    tracker.note_section_timeout(&p, first, first);
+    tracker.note_section_timeout(&p, second, detected);
+    assert!(tracker.sections_paused(&p, detected));
+
+    // The next miss starts a new history at the read cutoff. Only one
+    // second has elapsed on the scheduler since it paused this peer.
+    let caught_up = detected + secs(1);
+    tracker.note_section_timeout(&p, caught_up, caught_up);
+    assert!(tracker.sections_paused(&p, caught_up));
+    assert!(!tracker.sections_paused(&p, detected + DELIVERY_TIMEOUT));
+}
+
+#[test]
 fn a_section_is_not_late_while_its_peer_sends_others() {
     let mut tracker = DeliveryTracker::new();
     let now = Instant::now();

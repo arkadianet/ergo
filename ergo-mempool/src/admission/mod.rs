@@ -41,7 +41,9 @@ pub use mock::{MockPlan, MockStructure, MockValidator};
 pub(crate) use outcome::HeldCandidate;
 pub use outcome::{AdmissionOutcome, CheckOutcome, RejectReason};
 pub use revalidate::revalidate_pooled;
-pub(crate) use revalidate::{is_recheck_evictable, record_failed_tx, FailureOrigin};
+pub(crate) use revalidate::{
+    is_recheck_evictable, record_failed_tx, revalidate_with_outputs, FailureOrigin,
+};
 
 pub(crate) use outcome::classify;
 use outcome::ReplacementDecision;

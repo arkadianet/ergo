@@ -99,6 +99,8 @@ impl Batch<'_> {
     /// can share frames. An AD proof never shares a frame with its neighbor.
     pub(crate) fn applied(&mut self, tx: &WriteTransaction, sections: &[Input<'_>]) -> Result<()> {
         let files = self.files;
+        // A single applied height (tip) keeps the ordinary split target.
+        let batched = matches!(sections, [first, .., last] if first.height != last.height);
         for stream in [Stream::Body, Stream::Proof] {
             let mut encoder = None;
             let mut previous = None;
@@ -134,11 +136,24 @@ impl Batch<'_> {
                             "unordered applied block sections",
                         ));
                     }
-                    previous = Some((s.height, s.kind));
                     if encoder.is_none() {
                         encoder = Some(Encoder::new(&files.dictionary, stream, stream.target())?);
                     }
                     let e = encoder.as_mut().unwrap();
+                    if batched
+                        && stream == Stream::Body
+                        && previous.is_none_or(|(h, _)| h != s.height)
+                    {
+                        // Body order is transactions then extension. Either can
+                        // already be stored by ID and missing from this batch.
+                        let len = if s.kind == ergo_ser::modifier_id::TYPE_BLOCK_TRANSACTIONS {
+                            s.bytes.len()
+                        } else {
+                            0
+                        };
+                        e.begin_batched_body(len, &mut emit)?;
+                    }
+                    previous = Some((s.height, s.kind));
                     e.push(s.id, s.kind, s.height, s.bytes, &mut emit)?;
                     if stream == Stream::Proof {
                         e.flush(&mut emit)?;

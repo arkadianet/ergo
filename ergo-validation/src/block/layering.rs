@@ -8,6 +8,7 @@ use crate::error::ValidationError;
 use crate::tx::CheckedTransaction;
 
 use super::error::BlockValidationError;
+use super::overlay::BlockUtxoOverlay;
 use super::shared_boxes::SharedBoxValues;
 
 /// Topological layering of a block's transactions for parallel validation.
@@ -69,11 +70,11 @@ impl TxLayers {
 /// will reject explicitly — typically with `Deserialization` or
 /// `InputBoxNotFound`. The whole block is rejected in either case.
 ///
-/// Complexity: O(sum(inputs) + sum(outputs)) hashmap ops, plus one box
-/// serialize per output. Benchmarked at <1ms for a 200-tx block.
-pub(crate) fn build_tx_layers(
+/// Use the overlay built for this same transaction slice.
+pub(super) fn build_tx_layers(
     txs: &[Transaction],
     shared: &SharedBoxValues,
+    overlay: &BlockUtxoOverlay<'_>,
 ) -> Result<TxLayers, BlockValidationError> {
     // 1. Detect intra-block double-spend. Two txs listing the same box_id
     //    as input are mutually exclusive regardless of whether the box is
@@ -81,21 +82,38 @@ pub(crate) fn build_tx_layers(
     let mut first_spender: HashMap<Digest32, usize> = HashMap::new();
     for (i, tx) in txs.iter().enumerate() {
         for input in &tx.inputs {
-            if let Some(&prev) = first_spender.get(&input.box_id) {
+            if let Some(prev) = first_spender.insert(input.box_id, i) {
                 return Err(BlockValidationError::DoubleSpendInBlock {
                     first: prev,
                     second: i,
                     box_id: hex::encode(input.box_id.as_bytes()),
                 });
             }
-            first_spender.insert(input.box_id, i);
         }
     }
 
     // 2. Map each output box_id → owning tx index so input resolution in
     //    step 3 can detect intra-block produce→consume edges.
-    let mut output_owner: HashMap<Digest32, usize> = HashMap::new();
+    // Double-spend detection is complete. Reuse its table for the next
+    // pass, reserving for the IDs actually derived by the overlay.
+    let mut output_owner = first_spender;
+    output_owner.clear();
+    output_owner.reserve(overlay.output_count());
     for (i, tx) in txs.iter().enumerate() {
+        // Transaction outputs normally already have the identity used
+        // by ErgoBox::new. A candidate taken from a parsed whole box
+        // can retain different bytes or a different serialization version.
+        // Preserve the original layering rules for such transactions.
+        if tx
+            .output_candidates
+            .iter()
+            .all(|c| c.received_box_identity().is_none() && c.box_serialization_version() == 1)
+        {
+            for &id in overlay.output_ids(i) {
+                output_owner.insert(id, i);
+            }
+            continue;
+        }
         let tx_id = match ergo_ser::transaction::transaction_id(tx) {
             Ok(id) => id,
             Err(_) => continue, // malformed — will be rejected by canonical check
@@ -187,7 +205,16 @@ mod layering_tests {
     use ergo_ser::sigma_type::SigmaType;
     use ergo_ser::sigma_value::SigmaValue;
 
-    use super::super::overlay::BlockUtxoOverlay;
+    fn plan(txs: &[Transaction]) -> Result<TxLayers, BlockValidationError> {
+        struct NoLookup;
+        impl UtxoView for NoLookup {
+            fn get_box(&self, _: &Digest32) -> Option<ErgoBox> {
+                panic!("planning must not read the UTXO set")
+            }
+        }
+        let overlay = BlockUtxoOverlay::new(&NoLookup, txs);
+        build_tx_layers(txs, &SharedBoxValues::default(), &overlay)
+    }
 
     fn simple_tree() -> ErgoTree {
         ErgoTree {
@@ -248,8 +275,83 @@ mod layering_tests {
     }
 
     #[test]
+    fn a_received_box_keeps_its_original_dependency_identity() {
+        use ergo_primitives::reader::VlqReader;
+        use ergo_ser::ergo_box::{read_ergo_box, serialize_ergo_box};
+        use ergo_ser::transaction::transaction_id;
+
+        // Layering historically uses a literal ErgoBox. Resealing the
+        // same parsed candidate in the overlay clears its wire identity.
+        let mut maker = tx_with(vec![input_filled(1)], vec![], 2);
+        maker.output_candidates[0] = make_candidate(1);
+        let id = transaction_id(&maker).unwrap();
+        let sealed = ErgoBox::new(maker.output_candidates[0].clone(), id, 0);
+        let bytes = serialize_ergo_box(&sealed).unwrap();
+        assert_eq!(bytes[0], 1);
+        let mut extended = vec![0x81, 0];
+        extended.extend_from_slice(&bytes[1..]);
+        let parsed =
+            read_ergo_box(&mut VlqReader::new(&extended).with_activated_script_version(1)).unwrap();
+        let received = parsed.box_id().unwrap();
+        let canonical = sealed.box_id().unwrap();
+        assert_ne!(canonical, received);
+        maker.output_candidates[0] = parsed.candidate;
+        assert_eq!(transaction_id(&maker).unwrap(), id);
+        assert_eq!(first_output_box_id(&maker), received);
+        let other = ErgoBox::new(maker.output_candidates[1].clone(), id, 1)
+            .box_id()
+            .unwrap();
+        let txs = [
+            maker,
+            tx_with(vec![input_of(canonical)], vec![], 1),
+            tx_with(vec![input_of(received)], vec![], 1),
+            tx_with(vec![input_filled(3)], vec![DataInput { box_id: other }], 1),
+        ];
+        let layers = plan(&txs).unwrap();
+        assert_eq!(layers.layers, vec![vec![0, 1], vec![2, 3]]);
+    }
+
+    #[test]
+    fn a_failed_id_write_does_not_affect_the_next_transaction() {
+        use ergo_ser::token::Token;
+
+        // Exceed the wire limit after writing a complete first output.
+        let mut malformed = tx_with(vec![input_filled(1)], vec![], 2);
+        let token = Token {
+            token_id: Digest32::from_bytes([9; 32]),
+            amount: 1,
+        };
+        malformed.output_candidates[1] = ErgoBoxCandidate::new(
+            1_000_000,
+            simple_tree(),
+            100,
+            vec![token; 256],
+            AdditionalRegisters::empty(),
+        )
+        .unwrap();
+        assert!(ergo_ser::transaction::transaction_id(&malformed).is_err());
+        let creator = tx_with(vec![input_filled(2)], vec![], 1);
+        let spend = tx_with(vec![input_of(first_output_box_id(&creator))], vec![], 1);
+        let layers = plan(&[malformed, creator, spend]).unwrap();
+        assert_eq!(layers.layers, vec![vec![0, 1], vec![2]]);
+    }
+
+    #[test]
+    fn a_forward_read_does_not_put_a_later_output_in_an_earlier_layer() {
+        let creator = tx_with(vec![input_filled(1)], vec![], 1);
+        let box_id = first_output_box_id(&creator);
+        let txs = [
+            tx_with(vec![input_filled(2)], vec![DataInput { box_id }], 1),
+            creator,
+            tx_with(vec![input_of(box_id)], vec![], 1),
+        ];
+        let layers = plan(&txs).unwrap();
+        assert_eq!(layers.layers, vec![vec![0, 1], vec![2]]);
+    }
+
+    #[test]
     fn empty_block_has_no_layers() {
-        let layers = build_tx_layers(&[], &SharedBoxValues::default()).unwrap();
+        let layers = plan(&[]).unwrap();
         // Empty input → Vec::new max → 0, so we allocate one empty layer.
         // Consumers iterate layers, so one empty layer is indistinguishable from zero.
         assert_eq!(layers.tx_count(), 0);
@@ -263,7 +365,7 @@ mod layering_tests {
             tx_with(vec![input_filled(2)], vec![], 1),
             tx_with(vec![input_filled(3)], vec![], 1),
         ];
-        let layers = build_tx_layers(&txs, &SharedBoxValues::default()).unwrap();
+        let layers = plan(&txs).unwrap();
         assert_eq!(layers.layer_count(), 1, "no deps → single layer");
         assert_eq!(layers.layers[0], vec![0, 1, 2]);
     }
@@ -273,11 +375,7 @@ mod layering_tests {
         let producer = tx_with(vec![input_filled(1)], vec![], 1);
         let dependent = tx_with(vec![input_of(first_output_box_id(&producer))], vec![], 1);
         let independent = tx_with(vec![input_filled(2)], vec![], 1);
-        let layers = build_tx_layers(
-            &[producer, dependent, independent],
-            &SharedBoxValues::default(),
-        )
-        .unwrap();
+        let layers = plan(&[producer, dependent, independent]).unwrap();
         assert_eq!(layers.layers, vec![vec![0, 2], vec![1]]);
         assert_eq!(
             layers.layers.into_iter().flatten().collect::<Vec<_>>(),
@@ -296,7 +394,7 @@ mod layering_tests {
         let tx1_out = first_output_box_id(&tx1);
         let tx2 = tx_with(vec![input_of(tx1_out)], vec![], 1);
 
-        let layers = build_tx_layers(&[tx0, tx1, tx2], &SharedBoxValues::default()).unwrap();
+        let layers = plan(&[tx0, tx1, tx2]).unwrap();
         assert_eq!(layers.layer_count(), 3, "chain length 3 → three layers");
         assert_eq!(layers.layers[0], vec![0]);
         assert_eq!(layers.layers[1], vec![1]);
@@ -313,7 +411,7 @@ mod layering_tests {
             vec![DataInput { box_id: tx0_out }],
             1,
         );
-        let layers = build_tx_layers(&[tx0, tx1], &SharedBoxValues::default()).unwrap();
+        let layers = plan(&[tx0, tx1]).unwrap();
         assert_eq!(layers.layer_count(), 2);
         assert_eq!(layers.layers[0], vec![0]);
         assert_eq!(layers.layers[1], vec![1]);
@@ -342,7 +440,7 @@ mod layering_tests {
         let tx1 = tx_with(vec![input_of(out0)], vec![], 1);
         let tx2 = tx_with(vec![input_of(out1)], vec![], 1);
 
-        let layers = build_tx_layers(&[tx0, tx1, tx2], &SharedBoxValues::default()).unwrap();
+        let layers = plan(&[tx0, tx1, tx2]).unwrap();
         assert_eq!(layers.layer_count(), 2);
         assert_eq!(layers.layers[0], vec![0]);
         assert_eq!(
@@ -361,10 +459,28 @@ mod layering_tests {
         let out1 = first_output_box_id(&tx1);
         let tx2 = tx_with(vec![input_of(out0), input_of(out1)], vec![], 1);
 
-        let layers = build_tx_layers(&[tx0, tx1, tx2], &SharedBoxValues::default()).unwrap();
+        let layers = plan(&[tx0, tx1, tx2]).unwrap();
         assert_eq!(layers.layer_count(), 2);
         assert_eq!(layers.layers[0], vec![0, 1]);
         assert_eq!(layers.layers[1], vec![2]);
+    }
+
+    #[test]
+    fn a_spend_does_not_make_the_spender_a_box_creator() {
+        let id = Digest32::from_bytes([7; 32]);
+        let spend = tx_with(vec![input_of(id)], vec![], 1);
+        let read = tx_with(vec![input_filled(1)], vec![DataInput { box_id: id }], 1);
+        assert_eq!(plan(&[spend, read]).unwrap().layers, vec![vec![0, 1]]);
+
+        let duplicate = tx_with(vec![input_of(id), input_of(id)], vec![], 1);
+        assert!(matches!(
+            plan(&[duplicate]),
+            Err(BlockValidationError::DoubleSpendInBlock {
+                first: 0,
+                second: 0,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -375,7 +491,7 @@ mod layering_tests {
         let shared = Digest32::from_bytes([7u8; 32]);
         let tx0 = tx_with(vec![input_of(shared)], vec![], 1);
         let tx1 = tx_with(vec![input_of(shared)], vec![], 1);
-        let err = build_tx_layers(&[tx0, tx1], &SharedBoxValues::default()).unwrap_err();
+        let err = plan(&[tx0, tx1]).unwrap_err();
         match err {
             BlockValidationError::DoubleSpendInBlock { first, second, .. } => {
                 assert_eq!((first, second), (0, 1));

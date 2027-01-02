@@ -68,7 +68,14 @@ pub(super) fn info(tx: &impl Tables, number: u64) -> Result<FileInfo> {
 }
 
 pub(super) fn by_id(tx: &impl Tables, id: &Id) -> Result<Option<ById>> {
-    let Some(table) = tx.table(BY_ID)? else {
+    by_id_in(tx.table(BY_ID)?.as_ref(), id)
+}
+
+pub(super) fn by_id_in(
+    table: Option<&impl ReadableTable<&'static [u8], &'static [u8]>>,
+    id: &Id,
+) -> Result<Option<ById>> {
+    let Some(table) = table else {
         return Ok(None);
     };
     let Some(row) = table.get(id.as_slice())? else {
@@ -103,7 +110,15 @@ pub(super) fn erase_id(tx: &WriteTransaction, id: &Id) -> Result<()> {
 }
 
 pub(super) fn at_height(tx: &impl Tables, stream: Stream, height: u32) -> Result<Vec<Applied>> {
-    let Some(rows) = tx.table(FRAMES)? else {
+    at_height_in(tx.table(FRAMES)?.as_ref(), stream, height)
+}
+
+pub(super) fn at_height_in(
+    rows: Option<&impl ReadableTable<&'static [u8], &'static [u8]>>,
+    stream: Stream,
+    height: u32,
+) -> Result<Vec<Applied>> {
+    let Some(rows) = rows else {
         return Ok(vec![]);
     };
     let key = Applied::seek(stream, height);

@@ -28,15 +28,16 @@ use ergo_crypto::difficulty::{
     epoch_length_for_height, get_target, next_n_bits, previous_heights_for_recalculation,
     DifficultyParams,
 };
-use ergo_crypto::merkle::{extension_root, transactions_root};
+use ergo_crypto::merkle::extension_root;
 use ergo_mempool::{pool::Entry, MempoolReadSnapshot};
 use ergo_primitives::digest::{blake2b256, Digest32};
 use ergo_primitives::reader::VlqReader;
+#[cfg(test)]
 use ergo_primitives::writer::VlqWriter;
 use ergo_ser::autolykos::AutolykosSolution;
-use ergo_ser::block_transactions::{
-    block_form, write_block_transactions_with_version, BlockTransactions,
-};
+use ergo_ser::block_transactions::block_form;
+#[cfg(test)]
+use ergo_ser::block_transactions::{write_block_transactions_with_version, BlockTransactions};
 use ergo_ser::ergo_box::ErgoBox;
 use ergo_ser::extension::read_extension;
 use ergo_ser::header::{read_header, serialize_header_without_pow, Header};
@@ -45,7 +46,7 @@ use ergo_validation::active_params::active_params_to_extension_fields;
 use ergo_validation::popow::algos::{is_genesis, unpack_interlinks};
 use ergo_validation::voting::validation_settings::validation_settings_update_to_extension_fields;
 use ergo_validation::{
-    compute_epoch_votes, compute_next_params, validate_transaction_parsed,
+    compute_epoch_votes, compute_next_params, validate_transaction_parsed_with_group_elements,
     voting::{derive_activated_script_version, select_candidate_votes_seeded},
     ActiveProtocolParameters, ChainHeaderReader, ChainHeaderReaderError, CheckedTransaction,
     CostAccumulator, ErgoValidationSettings, ErgoValidationSettingsUpdate, HeaderView, JitCost,
@@ -53,7 +54,7 @@ use ergo_validation::{
     UtxoView, VotingSettings,
 };
 use num_bigint::BigUint;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Rule 215 (`hdrVotesUnknown`). When this rule is soft-fork-disabled (mainnet
 /// 6.0 carries `rules_to_disable=[215,409]`) an epoch-start header may seed
@@ -73,26 +74,26 @@ fn trim_after_fee_tx_failure(user_txs: usize, prioritized: usize, trims_done: us
     user_txs > prioritized && trims_done < MAX_FEE_TX_TRIMS
 }
 
+use crate::assembled_block::TransactionSection;
 use crate::candidate_failures::CandidateFailures;
-use crate::candidate_proof::upcoming_transactions_proof;
+use crate::candidate_proof::candidate_commitment;
 use crate::candidate_selection::{
-    rent_protection, select_requested_txs_recording_passes,
-    select_user_txs_after_prefix_cancellable, CandidateOverlay, SelectionMemory,
+    plan_after_prefix, select_requested_txs_recording_passes, CandidateOverlay, SelectionMemory,
 };
-use crate::coinbase::{build_fee_tx, build_pre_eip27_emission_tx};
+use crate::coinbase::{build_fee_tx_from_boxes, build_pre_eip27_emission_tx};
 use crate::emission_box::lookup_emission_box_from_parent;
 use crate::emission_rules::{miners_reward_at_height, MonetarySettings};
 use crate::error::{check_build_cancelled, MiningError};
-use crate::extension_builder::build_candidate_extension_fields;
+use crate::extension_builder::{prepare_candidate_extension, prepare_extension_bytes};
 use crate::inspection::{CandidateObservation, ExcludedTransaction, TransactionObservation};
 use crate::policy::BlockPolicy;
 use crate::reemission::{
     build_activation_emission_tx, build_post_eip27_emission_tx, ReemissionSettings,
 };
 use crate::state_view::CandidateStateView;
-use crate::storage_rent_claim::build_budget_bounded_rent_claim_with_policy;
+use crate::storage_rent_claim::bounded_rent_claim;
 use crate::tx_selection::block_cost_safety_gap;
-use crate::work_message::{CandidateMetrics, WorkMessage};
+use crate::work_message::{CandidateMetrics, UpcomingTransactionsProof, WorkMessage};
 use ergo_validation::pre_header::{
     build_last_block_utxo_root, CandidatePreHeader, CandidateValidationContext,
 };
@@ -625,24 +626,9 @@ fn build_candidate<V: CandidateStateView>(
 ) -> Result<Option<(Candidate, WorkMessage, PhaseTimings)>, MiningError> {
     check_build_cancelled(should_cancel)?;
     policy.validate()?;
-    let kept = (!left_out.transactions.is_empty() || left_out.everything_optional).then(|| {
-        let keep = |entry: &Entry| {
-            !left_out.everything_optional && !left_out.transactions.contains(&entry.tx_id)
-        };
-        (
-            mempool.filtered(keep),
-            private_transactions
-                .iter()
-                .filter(|entry| keep(entry))
-                .cloned()
-                .collect::<Vec<_>>(),
-        )
-    });
-    let (mempool, private_transactions) = kept
-        .as_ref()
-        .map_or((mempool, private_transactions), |(pool, private)| {
-            (pool, private.as_slice())
-        });
+    let keep = |entry: &Entry| {
+        !left_out.everything_optional && !left_out.transactions.contains(&entry.tx_id)
+    };
     let eligible_rent_boxes = if left_out.rent || left_out.everything_optional {
         &[]
     } else {
@@ -650,6 +636,7 @@ fn build_candidate<V: CandidateStateView>(
     };
     let private_ids: HashSet<_> = private_transactions
         .iter()
+        .filter(|entry| keep(entry))
         .map(|entry| entry.tx_id)
         .collect();
     let mut observation = CandidateObservation {
@@ -815,8 +802,15 @@ fn build_candidate<V: CandidateStateView>(
     } else {
         let epoch_len = epoch_length_for_height(candidate_height, chain_config);
         let needed_heights = previous_heights_for_recalculation(candidate_height, epoch_len);
-        let epoch_headers = load_epoch_headers(view, &needed_heights, &parent_header)?;
-        next_n_bits(candidate_height, &epoch_headers, chain_config).map_err(|e| {
+        let history;
+        let epoch_headers = if parent_header.height != 0 && needed_heights == [parent_header.height]
+        {
+            std::slice::from_ref(&parent_header)
+        } else {
+            history = load_epoch_headers(view, &needed_heights, &parent_header)?;
+            &history
+        };
+        next_n_bits(candidate_height, epoch_headers, chain_config).map_err(|e| {
             MiningError::IdComputation {
                 op: "difficulty_retarget",
                 reason: e.to_string(),
@@ -848,13 +842,6 @@ fn build_candidate<V: CandidateStateView>(
     let activated_script_version = derive_activated_script_version(pre_header.version);
     let last_block_utxo_root = build_last_block_utxo_root(parent_header.state_root);
 
-    let validation_ctx = CandidateValidationContext {
-        pre_header: pre_header.clone(),
-        activated_script_version,
-        last_headers: last_headers.clone(),
-        last_block_utxo_root,
-    };
-
     // 7. Build extension fields: interlinks always, plus — at an epoch
     //    boundary — the recomputed `0x00` parameter map (with the carried-
     //    forward `proposed_update` at id 124) and the `0x02` cumulative
@@ -862,26 +849,19 @@ fn build_candidate<V: CandidateStateView>(
     //    the validator runs, so the serialized extension re-parses to the same
     //    params/settings the validator recomputes.
     let mut parent_extension = None;
-    let extension_fields = if genesis {
+    let (extension_fields, mut extension_bytes) = if genesis {
         crate::extension_builder::validate_custom_extension_fields(custom_extension_fields)?;
         let fields = custom_extension_fields
             .iter()
             .map(|(k, v)| (k.to_vec(), v.clone()))
             .collect();
         // The builder below applies this section cap itself; genesis bypasses it.
-        crate::extension_builder::validate_candidate_extension_size(&fields)?;
-        fields
+        let bytes = prepare_extension_bytes(&fields)?;
+        (fields, bytes)
     } else {
-        let parent_extension_bytes = read_parent_extension_bytes(view, &parent_header)?;
-        let parent_interlinks = unpack_interlinks_from_extension(&parent_extension_bytes)?;
-        parent_extension = Some(
-            read_extension(&mut VlqReader::new(&parent_extension_bytes)).map_err(|e| {
-                MiningError::Decode {
-                    op: "parent_extension",
-                    reason: format!("{e:?}"),
-                }
-            })?,
-        );
+        let bytes = read_parent_extension_bytes(view, &parent_header, &parent_id)?;
+        let (extension, parent_interlinks) = decode_parent_extension(&bytes)?;
+        parent_extension = Some(extension);
         // A non-genesis parent must carry interlinks; an empty set means its stored
         // extension is malformed or missing them. Fail the build with a typed error
         // here rather than panicking the engine task downstream (`update_interlinks`
@@ -897,7 +877,7 @@ fn build_candidate<V: CandidateStateView>(
             .map(|p| p.extension_fields())
             .transpose()?
             .unwrap_or_default();
-        build_candidate_extension_fields(
+        prepare_candidate_extension(
             &parent_header,
             &parent_interlinks,
             candidate_height,
@@ -977,6 +957,7 @@ fn build_candidate<V: CandidateStateView>(
         pre_header_votes: candidate_votes.into(),
     };
 
+    let mut section = TransactionSection::new(pre_header.version)?;
     let validated_emission = match built_emission {
         Some((emission_tx, emission_inputs)) => {
             // Validated in the form the block carries.
@@ -993,23 +974,20 @@ fn build_candidate<V: CandidateStateView>(
                 },
             };
             let checked = form.map_err(|e| e.to_string()).and_then(|form| {
-                validate_transaction_parsed(
+                validate_transaction_parsed_with_group_elements(
                     form.transaction,
                     &form.bytes,
+                    &form.group_elements,
                     emission_inputs,
                     Vec::new(),
                     false,
                     &mut tx_ctx,
                 )
+                .inspect(|_| section.push(form.bytes))
                 .map_err(|e| format!("{e:?}"))
             });
             match checked {
-                Ok(checked) => Some((
-                    checked.transaction().clone(),
-                    checked,
-                    emission_size,
-                    emission_cost_acc,
-                )),
+                Ok(checked) => Some((checked, emission_size, emission_cost_acc)),
                 Err(error) => {
                     warn_emission_omitted(candidate_height, "validate", &error);
                     None
@@ -1018,14 +996,12 @@ fn build_candidate<V: CandidateStateView>(
         }
         None => None,
     };
-    let (emission_tx, checked_emission, emission_size, emission_cost_acc) = match validated_emission
-    {
-        Some((tx, checked, size, cost)) => (Some(tx), Some(checked), size, cost),
-        None => (None, None, 0, CostAccumulator::new(block_cap)),
+    let (checked_emission, emission_size, emission_cost_acc) = match validated_emission {
+        Some((checked, size, cost)) => (Some(checked), size, cost),
+        None => (None, 0, CostAccumulator::new(block_cap)),
     };
     let emission_cost = emission_cost_acc.total_block_cost();
     let mut final_validation_cost = emission_cost;
-    let mut final_section_size = None;
     timings.emission = phase_start.elapsed();
     check_build_cancelled(should_cancel)?;
 
@@ -1078,6 +1054,7 @@ fn build_candidate<V: CandidateStateView>(
             policy,
             true,
             failures.as_deref_mut(),
+            Some(&mut section),
             should_cancel,
         )?;
         prioritized_count = priority.checked.len();
@@ -1086,115 +1063,86 @@ fn build_candidate<V: CandidateStateView>(
             .iter()
             .map(|(tx, _)| Digest32::from_bytes(*tx.tx_id()))
             .collect();
-        // Already included request members satisfy operator requirements and
-        // must not reserve rent budget or be selected a second time.
-        let remaining = (!priority.checked.is_empty()).then(|| {
-            let included: HashSet<_> = priority
-                .checked
-                .iter()
-                .map(|(tx, _)| hex::encode(tx.tx_id()))
-                .collect();
-            let pending = |id: &String| !included.contains(&id.to_ascii_lowercase());
-            let mut remaining_policy = policy.clone();
-            remaining_policy.required_tx_ids.retain(pending);
-            for bundle in &mut remaining_policy.required_bundles {
-                bundle.retain(pending);
-            }
-            remaining_policy
-                .required_bundles
-                .retain(|bundle| !bundle.is_empty());
-            let pending_entry =
-                |entry: &&Entry| !included.contains(&hex::encode(entry.tx_id.as_bytes()));
-            (
-                mempool.filtered(|entry| pending_entry(&entry)),
-                private_transactions
-                    .iter()
-                    .filter(pending_entry)
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                remaining_policy,
-            )
-        });
-        let (mempool, private_transactions, selection_policy) = remaining.as_ref().map_or(
-            (mempool, private_transactions, policy),
-            |(pool, private, policy)| (pool, private.as_slice(), policy),
-        );
+        // Plan once. Requests already in the block satisfy requirements
+        // without competing for the rent reserve or being selected again.
         let phase_start = std::time::Instant::now();
-        // Rent is built before user selection, so it must leave room for the
-        // operator work selected first: the private reservation while private
-        // or required transactions wait, and at least the measured size and
-        // admission cost of the available requirements and their ancestors.
-        let protection = rent_protection(mempool, private_transactions, selection_policy)?;
-        let operator_work_waiting = !private_transactions.is_empty() || protection.required_waiting;
-        let rent_cost_ceiling = BlockPolicy::rent_ceiling(
-            max_block_cost,
-            safety_gap
-                .saturating_add(emission_cost)
-                .saturating_add(priority.total_cost),
-            policy.rent_max_cost_basis_points,
-            policy.private_reserved_cost_basis_points,
-            operator_work_waiting,
-            protection.required_cost,
-        );
-        let rent_size_ceiling = BlockPolicy::rent_ceiling(
-            max_block_size,
-            emission_size
-                .saturating_add(BLOCK_ASSEMBLY_SIZE_RESERVE)
-                .saturating_add(priority.total_size),
-            policy.rent_max_size_basis_points,
-            policy.private_reserved_size_basis_points,
-            operator_work_waiting,
-            protection.required_size,
-        );
-        // A box a pooled transaction spends is left to that transaction: its
-        // owner pays a fee to move it, and claiming it first would drop that
-        // transaction and its fee.
-        let pooled_inputs: HashSet<Digest32> = mempool
-            .iter()
-            .chain(private_transactions.iter())
-            .flat_map(|entry| entry.inputs.iter().copied())
-            .collect();
-        let rent_boxes: Vec<_> = eligible_rent_boxes
-            .iter()
-            .filter(|box_| {
-                box_.box_id().is_ok_and(|id| {
-                    !protection.inputs.contains(&id)
-                        && !overlay.is_spent(&id)
-                        && !pooled_inputs.contains(&id)
-                })
-            })
-            .cloned()
-            .collect();
-        // A rent claim is optional: a build error leaves it out, never the
-        // whole candidate.
-        let (checked_rent, rent_cost, rent_size) = match build_budget_bounded_rent_claim_with_policy(
-            &rent_boxes,
-            candidate_height,
-            &params,
-            rent_boxes.len(),
-            miner_pk,
-            &ctx,
-            last_headers.as_slice(),
-            rent_cost_ceiling,
-            rent_size_ceiling,
-            reemission_rules,
-            policy.rent_token_policy,
-            &mut observation.rent_skipped_preservation,
-        ) {
-            Ok(Some((checked, cost, size))) => {
-                overlay.apply_checked(&checked);
-                (Some(checked), cost, size)
-            }
-            Ok(None) => (None, 0, 0),
-            Err(MiningError::BuildCancelled) => return Err(MiningError::BuildCancelled),
-            Err(error) => {
-                warn_rent_claim_omitted(candidate_height, &error);
-                observation.rent_skipped_preservation = 0;
-                (None, 0, 0)
-            }
+        let included: HashSet<_> = observation.requested_ids.iter().copied().collect();
+        let plan = plan_after_prefix(mempool, private_transactions, policy, &included, keep)?;
+        timings.select = phase_start.elapsed();
+        check_build_cancelled(should_cancel)?;
+        let (checked_rent, rent_cost, rent_size) = if eligible_rent_boxes.is_empty() {
+            (None, 0, 0)
+        } else {
+            let phase_start = std::time::Instant::now();
+            let protection = plan.required_work();
+            let pending = |entry: &Entry| keep(entry) && !included.contains(&entry.tx_id);
+            let operator_work_waiting =
+                private_transactions.iter().any(pending) || protection.required_waiting;
+            let rent_cost_ceiling = BlockPolicy::rent_ceiling(
+                max_block_cost,
+                safety_gap
+                    .saturating_add(emission_cost)
+                    .saturating_add(priority.total_cost),
+                policy.rent_max_cost_basis_points,
+                policy.private_reserved_cost_basis_points,
+                operator_work_waiting,
+                protection.required_cost,
+            );
+            let rent_size_ceiling = BlockPolicy::rent_ceiling(
+                max_block_size,
+                emission_size
+                    .saturating_add(BLOCK_ASSEMBLY_SIZE_RESERVE)
+                    .saturating_add(priority.total_size),
+                policy.rent_max_size_basis_points,
+                policy.private_reserved_size_basis_points,
+                operator_work_waiting,
+                protection.required_size,
+            );
+            // A box a pooled transaction spends is left to that transaction: its
+            // owner pays a fee to move it, and claiming it first would drop that
+            // transaction and its fee.
+            let pooled_inputs: HashSet<Digest32> = mempool
+                .iter()
+                .chain(private_transactions.iter())
+                .filter(|entry| pending(entry))
+                .flat_map(|entry| entry.inputs.iter().copied())
+                .collect();
+            // A rent claim is optional: a build error leaves it out, never the
+            // whole candidate.
+            let rent = match bounded_rent_claim(
+                eligible_rent_boxes,
+                candidate_height,
+                &params,
+                None,
+                miner_pk,
+                &ctx,
+                last_headers.as_slice(),
+                rent_cost_ceiling,
+                rent_size_ceiling,
+                reemission_rules,
+                policy.rent_token_policy,
+                &mut observation.rent_skipped_preservation,
+                |id| !overlay.is_spent(id) && !pooled_inputs.contains(id),
+                should_cancel,
+            ) {
+                Ok(Some((checked, cost, bytes))) => {
+                    let size = bytes.len() as u64;
+                    section.push(bytes);
+                    overlay.apply_checked(&checked);
+                    (Some(checked), cost, size)
+                }
+                Ok(None) => (None, 0, 0),
+                Err(MiningError::BuildCancelled) => return Err(MiningError::BuildCancelled),
+                Err(error) => {
+                    warn_rent_claim_omitted(candidate_height, &error);
+                    observation.rent_skipped_preservation = 0;
+                    (None, 0, 0)
+                }
+            };
+            timings.rent = phase_start.elapsed();
+            rent
         };
         final_rent_cost = rent_cost;
-        timings.rent = phase_start.elapsed();
         check_build_cancelled(should_cancel)?;
 
         // 9d. Select mempool transactions into the budget remaining after the
@@ -1214,22 +1162,20 @@ fn build_candidate<V: CandidateStateView>(
             .saturating_sub(rent_size)
             .saturating_sub(BLOCK_ASSEMBLY_SIZE_RESERVE);
 
-        let selected = select_user_txs_after_prefix_cancellable(
+        let selected = plan.select(
             &mut overlay,
-            mempool,
             &ctx,
             &params,
             last_headers.as_slice(),
             cost_budget,
             size_budget,
             reemission_rules,
-            private_transactions,
-            selection_policy,
             failures.map(|failures| SelectionMemory {
                 failures,
                 whole_budget: priority.total_cost == 0 && rent_cost == 0,
             }),
             priority.fee_boxes,
+            Some(&mut section),
             should_cancel,
         )?;
 
@@ -1245,16 +1191,22 @@ fn build_candidate<V: CandidateStateView>(
         //     (rule 306). `candidate_dry_run` checks neither. Selection kept the
         //     fee tx's cost free, so there is something to trim only when fee
         //     boxes carry tokens or the section size does not fit. The fee tx is
-        //     validated against a FRESH overlay
-        //     rebuilt from the kept set, so a trimmed tx never leaves a stale
-        //     spend behind. A fee tx that fails validation trims the same way
+        //     validated against the selection overlay. Undo each trim before
+        //     trying again, so a removed tx never leaves a stale spend or fee
+        //     output behind. A fee tx that fails validation trims the same way
         //     (reason `fee_collection_invalid`), at most MAX_FEE_TX_TRIMS
         //     times, and then builds without fee collection instead of
         //     failing the build.
         observation.excluded.extend(selected.excluded);
         let required_ids = selected.required;
-        let mut user_checked = priority.checked;
-        user_checked.extend(selected.checked);
+        let mut user_cost = priority.total_cost.saturating_add(selected.total_cost);
+        let mut user_checked = if priority.checked.is_empty() {
+            selected.checked
+        } else {
+            let mut users = priority.checked;
+            users.extend(selected.checked);
+            users
+        };
         let cost_ceiling = max_block_cost.saturating_sub(safety_gap);
         // Set once the fee tx fails validation with nothing left to trim, or
         // after MAX_FEE_TX_TRIMS trims did not fix it: the block is then built
@@ -1265,47 +1217,21 @@ fn build_candidate<V: CandidateStateView>(
         let mut fee_tx_trims = 0usize;
         let checked_fee = loop {
             check_build_cancelled(should_cancel)?;
-            let user_raw: Vec<Transaction> = user_checked
-                .iter()
-                .map(|(c, _)| c.transaction().clone())
-                .collect();
+            let mut fee_inputs = Vec::new();
             let fee_tx_opt = if skip_fee_tx {
                 None
             } else {
-                build_fee_tx(&user_raw, miner_pk, candidate_height, &params)?
+                let boxes = overlay.unspent_fee_boxes();
+                fee_inputs.reserve(boxes.size_hint().1.unwrap_or_default());
+                build_fee_tx_from_boxes(boxes, miner_pk, candidate_height, &params, |b| {
+                    fee_inputs.push(b.clone())
+                })?
             };
             check_build_cancelled(should_cancel)?;
-
-            // Fresh overlay over [emission, rent, kept user txs] so the fee tx's
-            // inputs resolve against exactly the block's contents.
-            let mut fee_overlay = CandidateOverlay::new(base);
-            if let Some(tx) = &checked_emission {
-                fee_overlay.apply_checked(tx);
-            }
-            for (c, _) in user_checked.iter().take(prioritized_count) {
-                check_build_cancelled(should_cancel)?;
-                fee_overlay.apply_checked(c);
-            }
-            if let Some(cr) = &checked_rent {
-                fee_overlay.apply_checked(cr);
-            }
-            for (c, _) in user_checked.iter().skip(prioritized_count) {
-                check_build_cancelled(should_cancel)?;
-                fee_overlay.apply_checked(c);
-            }
 
             let (checked_fee, fee_cost) = match &fee_tx_opt {
                 Some(fee_tx) => {
                     let fee_form = block_form(fee_tx, pre_header.version);
-                    let (fee_inputs, fee_data_inputs) =
-                        fee_overlay.resolve_tx(fee_tx).ok_or_else(|| {
-                            MiningError::IdComputation {
-                                op: "fee_tx_resolve",
-                                reason:
-                                    "fee-proposition box not resolvable against in-block overlay"
-                                        .into(),
-                            }
-                        })?;
                     let mut fee_cost_acc = CostAccumulator::new(block_cap);
                     check_build_cancelled(should_cancel)?;
                     let validated = fee_form.map_err(|e| e.to_string()).and_then(|form| {
@@ -1318,14 +1244,16 @@ fn build_candidate<V: CandidateStateView>(
                                 reemission: reemission_rules,
                             },
                         };
-                        validate_transaction_parsed(
+                        validate_transaction_parsed_with_group_elements(
                             form.transaction,
                             &form.bytes,
+                            &form.group_elements,
                             fee_inputs,
-                            fee_data_inputs,
+                            Vec::new(),
                             false,
                             &mut fee_ctx,
                         )
+                        .inspect(|_| section.push(form.bytes))
                         .map_err(|e| e.to_string())
                     });
                     match validated {
@@ -1342,7 +1270,10 @@ fn build_candidate<V: CandidateStateView>(
                                 fee_tx_trims,
                             ) {
                                 skip_fee_tx = true;
-                            } else if let Some((transaction, _)) = user_checked.pop() {
+                            } else if let Some((transaction, cost)) = user_checked.pop() {
+                                section.pop();
+                                overlay.pop_user(&transaction);
+                                user_cost -= cost;
                                 fee_tx_trims += 1;
                                 let id = Digest32::from_bytes(*transaction.tx_id());
                                 observation.excluded.push(ExcludedTransaction::new(
@@ -1358,24 +1289,14 @@ fn build_candidate<V: CandidateStateView>(
                 None => (None, 0),
             };
 
-            let user_cost: u64 = user_checked.iter().map(|(_, cost)| *cost).sum();
             let total_cost = emission_cost
                 .saturating_add(rent_cost)
                 .saturating_add(user_cost)
                 .saturating_add(fee_cost);
 
-            let mut probe: Vec<Transaction> = Vec::with_capacity(3 + user_raw.len());
-            probe.extend(emission_tx.iter().cloned());
-            probe.extend(user_raw.iter().take(prioritized_count).cloned());
-            if let Some(cr) = &checked_rent {
-                probe.push(cr.transaction().clone());
-            }
-            probe.extend(user_raw.into_iter().skip(prioritized_count));
-            if let Some(ft) = &fee_tx_opt {
-                probe.push(ft.clone());
-            }
-            check_build_cancelled(should_cancel)?;
-            let section_size = block_transactions_section_size(&probe, pre_header.version)?;
+            // Rule 306 measures the exact block encoding, including the
+            // version marker, count and the final fee transaction.
+            let section_size = section.size();
             check_build_cancelled(should_cancel)?;
 
             // CandidateGenerator uses a strict cost ceiling.
@@ -1391,7 +1312,6 @@ fn build_candidate<V: CandidateStateView>(
                 }
                 final_fee_cost = fee_cost;
                 final_validation_cost = total_cost;
-                final_section_size = Some(section_size as u64);
                 break checked_fee;
             }
             if user_checked.len() <= prioritized_count {
@@ -1402,7 +1322,13 @@ fn build_candidate<V: CandidateStateView>(
             // Selection ordered requirements first, so a required transaction
             // is trimmed only after every optional one; it is then reported
             // rather than withholding the candidate.
-            if let Some((transaction, _)) = user_checked.last() {
+            if checked_fee.is_some() {
+                section.pop();
+            }
+            if let Some((transaction, cost)) = user_checked.pop() {
+                section.pop();
+                overlay.pop_user(&transaction);
+                user_cost -= cost;
                 let id = Digest32::from_bytes(*transaction.tx_id());
                 observation.excluded.push(ExcludedTransaction::new(
                     id,
@@ -1410,15 +1336,15 @@ fn build_candidate<V: CandidateStateView>(
                     required_ids.contains(&id),
                 ));
             }
-            user_checked.pop();
         };
-        timings.select = phase_start.elapsed();
+        timings.select += phase_start.elapsed();
 
         (checked_rent, user_checked, checked_fee)
     };
 
     // 9f. Assemble the final tx list in block order:
     //     emission, supplied transactions, rent, mempool transactions, fee.
+    let requested_start = usize::from(checked_emission.is_some());
     let selected_transaction_count = user_checked.len().saturating_sub(prioritized_count) as u32;
     let fees_nano_erg = checked_fee.as_ref().map_or(0, |fee| {
         fee.transaction()
@@ -1428,6 +1354,7 @@ fn build_candidate<V: CandidateStateView>(
             .sum()
     });
     let mut checked: Vec<CheckedTransaction> = Vec::with_capacity(3 + user_checked.len());
+    observation.transactions.reserve(checked.capacity());
     if let Some(emission) = checked_emission {
         observation.transactions.push(TransactionObservation {
             category: "emission",
@@ -1470,13 +1397,26 @@ fn build_candidate<V: CandidateStateView>(
         });
         checked.push(cr);
     }
+    // Index only retained IDs. Stop as soon as each has its first fee
+    // (public before private), even when the pool dwarfs the candidate.
+    let mut fees: HashMap<_, _> = user_checked
+        .as_slice()
+        .iter()
+        .map(|(tx, _)| (Digest32::from_bytes(*tx.tx_id()), None))
+        .collect();
+    let mut missing = fees.len();
+    for entry in mempool.iter().chain(private_transactions) {
+        if missing == 0 {
+            break;
+        }
+        if let Some(slot @ None) = fees.get_mut(&entry.tx_id) {
+            *slot = Some(entry.fee);
+            missing -= 1;
+        }
+    }
     for (c, cost) in user_checked {
         let id = Digest32::from_bytes(*c.tx_id());
-        let fee = mempool
-            .iter()
-            .chain(private_transactions)
-            .find(|entry| entry.tx_id == id)
-            .map_or(0, |entry| entry.fee);
+        let fee = fees[&id].unwrap_or(0);
         observation.transactions.push(TransactionObservation {
             category: if private_ids.contains(&id) {
                 "private"
@@ -1503,19 +1443,15 @@ fn build_candidate<V: CandidateStateView>(
     if checked.is_empty() {
         return Ok(None);
     }
-    let raw_txs: Vec<Transaction> = checked.iter().map(|c| c.transaction().clone()).collect();
-    // Full builds already measured the final section in the trim loop. Minimal
-    // builds measure their emission-only section once, outside the serve path.
-    let transactions_size_bytes = match final_section_size {
-        Some(size) => size,
-        None => block_transactions_section_size(&raw_txs, pre_header.version)? as u64,
-    };
+    let mut section = section.finish();
+    let transactions_size_bytes = section.wire.len() as u64;
 
     // 10. Dry-run AVL+ to obtain new_state_root + raw_proof_bytes.
     check_build_cancelled(should_cancel)?;
     let phase_start = std::time::Instant::now();
-    let (new_state_root, ad_proof_bytes, snapshot_tip_id) =
-        view.candidate_dry_run(&checked).map_err(state_err)?;
+    let (new_state_root, ad_proof_bytes, snapshot_tip_id) = view
+        .candidate_dry_run_prepared(&section.prepared(&checked))
+        .map_err(state_err)?;
     timings.dryrun = phase_start.elapsed();
     check_build_cancelled(should_cancel)?;
 
@@ -1528,32 +1464,11 @@ fn build_candidate<V: CandidateStateView>(
     let phase_start = std::time::Instant::now();
     let ad_proofs_root = Digest32::from_bytes(*blake2b256(&ad_proof_bytes).as_bytes());
 
-    // Every entry passed consensus validation under this candidate's context.
-    // Its id is immutable and already derived from exactly these transaction
-    // bytes; reuse it instead of serializing bytes-to-sign again.
-    let tx_ids_owned: Vec<[u8; 32]> = checked.iter().map(|tx| *tx.tx_id()).collect();
-    let witness_ids_owned: Vec<Vec<u8>> = if pre_header.version >= 2 {
-        raw_txs
-            .iter()
-            .map(|tx| {
-                let mut all_proofs = Vec::new();
-                for input in &tx.inputs {
-                    all_proofs.extend_from_slice(&input.spending_proof.proof);
-                }
-                blake2b256(&all_proofs).as_bytes()[1..].to_vec()
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let tx_id_slices: Vec<&[u8]> = tx_ids_owned.iter().map(|id| id.as_slice()).collect();
-    let wit_slices: Vec<&[u8]> = witness_ids_owned.iter().map(|w| w.as_slice()).collect();
-    let transactions_root_bytes = if pre_header.version >= 2 {
-        transactions_root(&tx_id_slices, Some(&wit_slices))
-    } else {
-        transactions_root(&tx_id_slices, None)
-    };
+    let (transactions_root_bytes, tx_proofs) = candidate_commitment(
+        &checked,
+        pre_header.version,
+        requested_start..requested_start + prioritized_count,
+    );
 
     let extension_field_refs: Vec<(&[u8], &[u8])> = extension_fields
         .iter()
@@ -1587,11 +1502,13 @@ fn build_candidate<V: CandidateStateView>(
     //      Publishing work for a block this node refuses would waste it.
     //      The first block of a devnet has no parent to be judged against and
     //      is applied by a path of its own.
-    if !genesis {
+    let raw_txs = if genesis {
+        checked.iter().map(|c| c.transaction().clone()).collect()
+    } else {
         crate::assembled_block::check_assembled_block(
             &header,
-            &raw_txs,
-            &extension_fields,
+            &mut section.wire,
+            &mut extension_bytes,
             &crate::assembled_block::AssembledBlockContext {
                 parent: &parent_header,
                 parent_extension: parent_extension.as_ref(),
@@ -1619,8 +1536,8 @@ fn build_candidate<V: CandidateStateView>(
                 named: fault.transaction.is_some(),
                 reason: fault.reason,
             }
-        })?;
-    }
+        })?
+    };
     check_build_cancelled(should_cancel)?;
 
     // 14. Compute work message + target.
@@ -1635,7 +1552,10 @@ fn build_candidate<V: CandidateStateView>(
         target: target.clone(),
         height: candidate_height,
         pk: *miner_pk,
-        proof: upcoming_transactions_proof(&header, &raw_txs, prioritized)?,
+        proof: (!prioritized.is_empty()).then_some(UpcomingTransactionsProof {
+            msg_preimage: header_without_pow_bytes,
+            tx_proofs,
+        }),
         metrics: CandidateMetrics {
             transaction_count: raw_txs.len() as u32,
             selected_transaction_count,
@@ -1650,7 +1570,12 @@ fn build_candidate<V: CandidateStateView>(
     // 16. Pack the cached candidate.
     let candidate = Candidate {
         header,
-        validation_ctx,
+        validation_ctx: CandidateValidationContext {
+            pre_header,
+            activated_script_version,
+            last_headers,
+            last_block_utxo_root,
+        },
         observation,
         transactions: raw_txs,
         ad_proof_bytes,
@@ -1659,8 +1584,6 @@ fn build_candidate<V: CandidateStateView>(
         target,
         parent_id,
     };
-
-    let _ = (validation_settings,); // reserved for v2 user-tx validation
 
     check_build_cancelled(should_cancel)?;
     timings.assembly = build_start.elapsed().saturating_sub(
@@ -1678,7 +1601,7 @@ fn build_candidate<V: CandidateStateView>(
 
 /// Headroom reserved under `max_block_size` when budgeting mempool
 /// selection, leaving room for the fee tx + section framing. The exact
-/// `block_transactions_section_size` guard trims the assembly if it still
+/// `TransactionSection::size` guard trims the assembly if it still
 /// overruns, so this only reduces how often that trim loop runs.
 const BLOCK_ASSEMBLY_SIZE_RESERVE: u64 = 32_768;
 
@@ -1766,29 +1689,6 @@ fn warn_rent_claim_omitted(height: u32, error: &MiningError) {
             "mining: storage-rent claim left out of the candidate",
         );
     }
-}
-
-/// Serialized length of the `BlockTransactions` section (the rule-306
-/// input). Mirrors `ergo-validation::check_block_transactions_size`, which
-/// re-serializes via `write_block_transactions_with_version`. The header id
-/// is a placeholder — only the byte length matters, and that is independent
-/// of the 32-byte id's value.
-fn block_transactions_section_size(
-    txs: &[Transaction],
-    block_version: u8,
-) -> Result<usize, MiningError> {
-    let bt = BlockTransactions {
-        header_id: Digest32::from_bytes([0u8; 32]).into(),
-        transactions: txs.to_vec(),
-    };
-    let mut w = VlqWriter::new();
-    write_block_transactions_with_version(&mut w, &bt, block_version).map_err(|e| {
-        MiningError::IdComputation {
-            op: "block_transactions_size",
-            reason: format!("{e:?}"),
-        }
-    })?;
-    Ok(w.result().len())
 }
 
 fn state_err(e: ergo_state::store::StateError) -> MiningError {
@@ -1930,12 +1830,11 @@ fn compute_epoch_payload(
         )));
     }
     // Carry forward the in-flight proposal; never reset to empty.
-    let proposed = active_params.proposed_update.clone();
     let (computed, activated_update) = compute_next_params(
         active_params,
         epoch_votes,
         false, // we never emit a soft-fork (120) vote
-        &proposed,
+        &active_params.proposed_update,
         candidate_height,
         voting_settings,
     )
@@ -2002,17 +1901,12 @@ fn load_epoch_headers<V: CandidateStateView>(
 fn read_parent_extension_bytes<V: CandidateStateView>(
     view: &V,
     parent_header: &Header,
+    parent_header_id: &[u8; 32],
 ) -> Result<Vec<u8>, MiningError> {
     use ergo_ser::modifier_id::{compute_section_id, TYPE_EXTENSION};
-    let parent_header_id: [u8; 32] = {
-        // header_id is blake2b256 of full serialized header. We have the
-        // parent in hand; re-serialize to compute.
-        let (_, id) = ergo_ser::header::serialize_header(parent_header)?;
-        *id.as_bytes()
-    };
     let ext_section_id = compute_section_id(
         TYPE_EXTENSION,
-        &parent_header_id,
+        parent_header_id,
         parent_header.extension_root.as_bytes(),
     );
     view.block_section(&ext_section_id)
@@ -2026,9 +1920,15 @@ fn read_parent_extension_bytes<V: CandidateStateView>(
         })
 }
 
-fn unpack_interlinks_from_extension(
+fn decode_parent_extension(
     extension_bytes: &[u8],
-) -> Result<Vec<ergo_primitives::digest::ModifierId>, MiningError> {
+) -> Result<
+    (
+        ergo_ser::extension::Extension,
+        Vec<ergo_primitives::digest::ModifierId>,
+    ),
+    MiningError,
+> {
     // The parent's Extension section is stored in the canonical Scala wire
     // format — `[32-byte header_id][u16 n_fields]` then per field
     // `[2-byte key][u8 val_len][val]` — the exact shape `write_extension`
@@ -2037,7 +1937,7 @@ fn unpack_interlinks_from_extension(
     // fields) align with how blocks are actually written; a bespoke parser
     // would mis-frame every field.
     let mut r = VlqReader::new(extension_bytes);
-    let ext = ergo_ser::extension::read_extension(&mut r).map_err(|e| MiningError::Decode {
+    let ext = read_extension(&mut r).map_err(|e| MiningError::Decode {
         op: "parent_extension",
         reason: format!("{e:?}"),
     })?;
@@ -2045,13 +1945,15 @@ fn unpack_interlinks_from_extension(
     // any others (voted params, etc.).
     let pairs: Vec<(Vec<u8>, Vec<u8>)> = ext
         .fields
-        .into_iter()
-        .map(|f| (f.key.to_vec(), f.value))
+        .iter()
+        .filter(|f| f.key[0] == 0x01)
+        .map(|f| (f.key.to_vec(), f.value.clone()))
         .collect();
-    unpack_interlinks(&pairs).map_err(|e| MiningError::Decode {
+    let links = unpack_interlinks(&pairs).map_err(|e| MiningError::Decode {
         op: "interlinks",
         reason: format!("{e:?}"),
-    })
+    })?;
+    Ok((ext, links))
 }
 
 #[cfg(test)]
@@ -3520,8 +3422,7 @@ mod tests {
         let interlinks = vec![genesis, a, a, a, b];
 
         let bytes = canonical_extension_bytes([0x9Au8; 32], &interlinks);
-        let recovered =
-            unpack_interlinks_from_extension(&bytes).expect("canonical extension parses");
+        let (_, recovered) = decode_parent_extension(&bytes).expect("canonical extension parses");
 
         assert_eq!(
             recovered, interlinks,
@@ -3553,8 +3454,8 @@ mod tests {
         write_extension(&mut w, &ext).expect("write extension");
         let bytes = w.result();
 
-        let recovered = unpack_interlinks_from_extension(&bytes)
-            .expect("non-interlinks extension parses without error");
+        let (_, recovered) =
+            decode_parent_extension(&bytes).expect("non-interlinks extension parses without error");
         assert!(
             recovered.is_empty(),
             "an extension with no interlinks-prefixed fields yields no interlinks",
@@ -3596,7 +3497,7 @@ mod tests {
         write_extension(&mut w, &ext).expect("write extension");
         let bytes = w.result();
 
-        let recovered = unpack_interlinks_from_extension(&bytes).expect("mixed extension parses");
+        let (_, recovered) = decode_parent_extension(&bytes).expect("mixed extension parses");
         assert_eq!(
             recovered, interlinks,
             "the parser must keep only the interlinks-prefixed fields and ignore \
@@ -3649,8 +3550,8 @@ mod tests {
         write_extension(&mut w, &ext).expect("write extension");
         let bytes = w.result();
 
-        let recovered =
-            unpack_interlinks_from_extension(&bytes).expect("real mainnet extension parses");
+        let (_, recovered) =
+            decode_parent_extension(&bytes).expect("real mainnet extension parses");
         assert!(
             !recovered.is_empty(),
             "a block with 7 captured interlinks fields yields a non-empty vector",

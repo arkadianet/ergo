@@ -604,7 +604,7 @@ fn validate_full_block_parallel_impl(
     } else {
         overlay.shared_box_values(txs)
     };
-    let layering = build_tx_layers(txs, &shared)?;
+    let layering = build_tx_layers(txs, &shared, &overlay)?;
 
     // Same Scala-parity truncation as the sequential path above.
     let raw_last_headers: Vec<ergo_ser::header::Header> = eval_last_headers(ctx.last_headers);

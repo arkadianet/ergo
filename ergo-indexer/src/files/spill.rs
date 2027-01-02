@@ -50,12 +50,12 @@ impl Spill {
         prefix: &impl Live,
         snapshot: &impl Snapshot,
         genesis: &[Id],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(old) = slot else {
-            return Ok(());
+            return Ok(false);
         };
         match old.db.try_begin_write() {
-            Ok(tx) => return tx.abort().map_err(Error::other),
+            Ok(tx) => return tx.abort().map(|()| false).map_err(Error::other),
             Err(redb::TransactionError::Storage(redb::StorageError::PreviousIo)) => {}
             Err(e) => return Err(Error::other(e)),
         }
@@ -71,7 +71,7 @@ impl Spill {
             }
         }
         *slot = replay.spill;
-        Ok(())
+        Ok(true)
     }
 
     pub fn tip(&self) -> Tip {
@@ -174,11 +174,15 @@ impl Spill {
         base: Tip,
         layers: impl Iterator<Item = &'a Layer> + Clone,
     ) -> Result<Arc<Self>> {
-        let (db, mut tips) = if let Some(spill) = old {
-            (spill.db.clone(), spill.tips.clone())
+        let (db, prior) = if let Some(spill) = old {
+            (spill.db.clone(), spill.tips.as_slice())
         } else {
-            (Self::temporary(dir)?, Vec::new())
+            (Self::temporary(dir)?, &[][..])
         };
+        // Every append extends the pinned prefix. Leave space for the
+        // incoming batch when copying the old tips, even for one block.
+        let mut tips = Vec::with_capacity(prior.len() + layers.size_hint().0);
+        tips.extend_from_slice(prior);
         let txn = Self::begin_write(&db, old)?;
         {
             let mut rows = txn.open_table(ROWS).map_err(Error::other)?;

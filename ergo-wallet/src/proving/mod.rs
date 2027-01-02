@@ -22,6 +22,7 @@ pub mod miner_reward;
 pub mod node_position;
 pub mod prover;
 pub mod randomness;
+mod reduction;
 pub mod schnorr;
 pub mod secrets;
 pub mod sigma;

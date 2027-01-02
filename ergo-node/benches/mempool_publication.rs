@@ -171,16 +171,22 @@ fn bench_admission(initial_pool: usize, size: usize, subscriber_count: usize) {
         let mut pool = Mempool::new(
             MempoolConfig {
                 max_pool_size: initial_pool + ADMISSIONS + 1,
+                // Setup and sampling run without a block boundary. At the
+                // 5,000-unit minimum, 5,256 admissions cost 26,280,000.
+                // Keep accounting active for this synthetic workload.
+                global_cost_budget: 27_000_000,
                 ..MempoolConfig::default()
             },
             Box::new(ByCost),
         );
-        for bytes in &payloads[..initial_pool] {
-            assert!(matches!(
-                pool.process(bytes, TxSource::Api, Instant::now(), &ctx, &validator)
-                    .0,
-                AdmissionOutcome::Admitted { .. }
-            ));
+        for (i, bytes) in payloads[..initial_pool].iter().enumerate() {
+            let outcome = pool
+                .process(bytes, TxSource::Api, Instant::now(), &ctx, &validator)
+                .0;
+            assert!(
+                matches!(outcome, AdmissionOutcome::Admitted { .. }),
+                "failed to prepare transaction {i} of {initial_pool}: {outcome:?}"
+            );
         }
         let handle = RealtimeHandle::blocks_and_mempool();
         let mut subs = subscribers(&handle, subscriber_count);

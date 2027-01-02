@@ -614,10 +614,10 @@ pub(crate) mod memo {
     use std::any::Any;
     use std::cell::RefCell;
     use std::collections::HashMap;
-    use std::hash::{BuildHasherDefault, Hasher};
     use std::rc::Weak;
 
     use super::Mode;
+    use crate::evaluator::cache::AddressMap;
     use crate::evaluator::types::{CollItems, EvalError, Items, PrimColl, Value};
     use ergo_ser::sigma_type::SigmaType;
 
@@ -641,35 +641,9 @@ pub(crate) mod memo {
     /// values themselves free to go. Shared storage is never written to.
     type Guard = Weak<dyn Any>;
 
-    /// Mixes the few words of a [`Key`]; addresses are not chosen by a script.
-    #[derive(Default)]
-    pub(super) struct WordHasher(u64);
-
-    impl Hasher for WordHasher {
-        fn finish(&self) -> u64 {
-            self.0
-        }
-        fn write(&mut self, bytes: &[u8]) {
-            for b in bytes {
-                self.write_u64(u64::from(*b));
-            }
-        }
-        fn write_u32(&mut self, n: u32) {
-            self.write_u64(u64::from(n));
-        }
-        fn write_usize(&mut self, n: usize) {
-            self.write_u64(n as u64);
-        }
-        fn write_u64(&mut self, n: u64) {
-            self.0 = (self.0 ^ n)
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                .rotate_left(29);
-        }
-    }
-
     #[derive(Default)]
     struct Memo {
-        results: HashMap<Key, (bool, Guard, Guard), BuildHasherDefault<WordHasher>>,
+        results: AddressMap<Key, (bool, Guard, Guard)>,
         /// Element types an array of which takes every item of a collection.
         fitting: HashMap<View, (Vec<SigmaType>, Guard)>,
         /// Comparisons and evaluations in progress on this thread.
@@ -698,7 +672,7 @@ pub(crate) mod memo {
                 m.users -= 1;
                 if m.users == 0 {
                     if m.results.capacity() > 0 {
-                        m.results = HashMap::default();
+                        m.results = AddressMap::default();
                     }
                     if m.fitting.capacity() > 0 {
                         m.fitting = HashMap::default();
@@ -815,7 +789,7 @@ pub(crate) fn resolve_box<'a>(
     ctx: &'a ReductionContext<'_>,
 ) -> Result<&'a EvalBox, EvalError> {
     match val {
-        Value::SelfBox => ctx.self_box.ok_or(EvalError::TypeError {
+        Value::SelfBox => ctx.self_box.ok_or_else(|| EvalError::TypeError {
             expected: "SELF box in context",
             got: "no self_box".into(),
         }),

@@ -14,6 +14,7 @@ use ergo_mempool::{weight, MempoolConfig};
 use ergo_state::CacheBudget;
 use tracing_subscriber::EnvFilter;
 
+use super::profile::ExplicitSettings;
 use super::toml_sections::*;
 use super::{
     announced_agent_name, validate_supported, Cli, LoggingConfig, LoggingFileConfig, LoggingFormat,
@@ -22,10 +23,20 @@ use super::{
 
 /// Parse the file and name the keys it holds that no setting reads.
 pub(super) fn parse(contents: &str) -> Result<(TomlConfig, Vec<String>), toml::de::Error> {
+    let table = toml::de::DeTable::parse(contents)?;
+    let explicit = ExplicitSettings::from_table(table.get_ref());
     let mut unknown = Vec::new();
-    let config = serde_ignored::deserialize(toml::Deserializer::parse(contents)?, |path| {
-        unknown.push(path.to_string());
-    })?;
+    let mut config: TomlConfig =
+        serde_ignored::deserialize(toml::Deserializer::from(table), |path| {
+            unknown.push(path.to_string());
+        })
+        .map_err(|mut error| {
+            // Deserializing an already parsed table preserves spans but needs
+            // the original text for line/column diagnostics.
+            error.set_input(Some(contents));
+            error
+        })?;
+    config.explicit = explicit;
     Ok((config, unknown))
 }
 
@@ -66,15 +77,33 @@ impl NodeConfig {
     /// This does not create directories, open databases, or start networking.
     pub fn from_toml(contents: &str) -> Result<Self, String> {
         use clap::Parser;
-        let toml_cfg = toml::from_str::<TomlConfig>(contents)
-            .map_err(|e| format!("failed to parse generated config: {e}"))?;
+        let (toml_cfg, _) =
+            parse(contents).map_err(|e| format!("failed to parse generated config: {e}"))?;
         Self::resolve(Cli::parse_from(["ergo-node"]), toml_cfg)
     }
 
-    fn resolve(cli: Cli, toml_cfg: TomlConfig) -> Result<Self, String> {
-        // 3. Merge: CLI overrides TOML overrides defaults
+    fn resolve(cli: Cli, mut toml_cfg: TomlConfig) -> Result<Self, String> {
+        let profile = cli
+            .network
+            .as_ref()
+            .and_then(|args| args.profile)
+            .or(toml_cfg.node.profile);
+        // Resolve the force-on flag before deriving dependent miner defaults.
+        toml_cfg.mining.enabled |= cli.mining_enabled;
+        let Some(profile) = profile else {
+            return Self::resolve_fields(cli, toml_cfg);
+        };
+        profile.apply(&mut toml_cfg);
+        Self::resolve_fields(cli, toml_cfg)
+            .and_then(super::profile::validate_overrides)
+            .map_err(|e| format!("profile \"{}\": {e}", profile.as_str()))
+    }
+
+    fn resolve_fields(cli: Cli, toml_cfg: TomlConfig) -> Result<Self, String> {
+        // 3. Merge: CLI overrides TOML overrides profile and built-in defaults.
         let network_str = cli
             .network
+            .and_then(|args| args.name)
             .or(toml_cfg.network)
             .unwrap_or_else(|| "mainnet".into());
         let network = network_str.parse::<Network>()?;
@@ -214,8 +243,8 @@ impl NodeConfig {
             .node_name
             .unwrap_or_else(|| "ergo-rust-node".into());
         // [node] blocks_to_keep — Mode 3 pruning. Default -1 (archive).
-        // Wire sentinel -2 is reserved for the UTXO-bootstrap completed
-        // state (Mode 2, deferred); operators cannot set it directly.
+        // The handshake derives -2 from the UTXO bootstrap setting.
+        // It is never a valid retention length.
         // R2 enforcement against [indexer] enabled happens further down,
         // once both values are resolved.
         let blocks_to_keep = toml_cfg.node.blocks_to_keep.unwrap_or(-1);
@@ -319,15 +348,16 @@ impl NodeConfig {
         if indexer_enabled && blocks_to_keep >= 0 {
             return Err(format!(
                 "[indexer] enabled = true is incompatible with \
-                 [node] blocks_to_keep = {blocks_to_keep} (pruned mode); \
-                 extra-index requires the full archive."
+                 [node] blocks_to_keep = {blocks_to_keep}. Set [indexer] enabled = false \
+                 or use a full UTXO archive with blocks_to_keep = -1."
             ));
         }
         if indexer_enabled && utxo_bootstrap {
             return Err("[indexer] enabled = true is incompatible with \
                  [node.utxo] utxo_bootstrap = true; extra-index requires \
                  the full archive (UTXO bootstrap means the chain below \
-                 the snapshot height was never downloaded)."
+                 the snapshot height was never downloaded). Disable the indexer \
+                 or sync from genesis with both bootstrap flags off."
                 .to_string());
         }
         // R3 (per Scala ErgoSettingsReader.consistentSettings:191-194):
@@ -348,7 +378,8 @@ impl NodeConfig {
                 "[node.nipopow] nipopow_bootstrap = true requires either \
                  [node.utxo] utxo_bootstrap = true or \
                  [node] blocks_to_keep >= 0 (currently {blocks_to_keep}); \
-                 full archive nodes cannot also PoPoW-bootstrap."
+                 full archive nodes cannot also PoPoW-bootstrap. For an archive, \
+                 set nipopow_bootstrap = false."
             ));
         }
         // Mode 5 unsupported-subsystem gates. Mode 5
@@ -361,12 +392,12 @@ impl NodeConfig {
         // Mining: Scala `failWithError(stateType == Digest &&
         // mining)`. Candidate generation needs UTXO access to pull
         // confirmed inputs.
-        let mining_enabled_intent = toml_cfg.mining.enabled || cli.mining_enabled;
+        let mining_enabled_intent = toml_cfg.mining.enabled;
         if state_type == StateType::Digest && mining_enabled_intent {
             return Err("[mining] enabled = true is incompatible with \
                  [node] state_type = \"digest\" — candidate generation \
                  requires UTXO box state, which the digest backend does \
-                 not retain. Disable mining or switch to state_type = \"utxo\"."
+                 not retain. Disable mining (including --mining-enabled) or use a UTXO mode."
                 .to_string());
         }
         // Storage-rent self-claim requires the indexer: eligible boxes are
@@ -381,6 +412,14 @@ impl NodeConfig {
         // (spent/missing boxes skipped) before being claimed — so a lagging
         // index only under-collects, never claims an invalid box.
         if mining_enabled_intent && toml_cfg.mining.claim_storage_rent && !indexer_enabled {
+            if utxo_bootstrap || blocks_to_keep >= 0 {
+                return Err(
+                    "[mining] claim_storage_rent = true requires [indexer] enabled = true \
+                     on a full archive. Set claim_storage_rent = false for snapshot or pruned \
+                     mining, or sync from genesis with blocks_to_keep = -1 and no bootstrap."
+                        .into(),
+                );
+            }
             return Err("[mining] claim_storage_rent = true requires [indexer] \
                  enabled = true — storage-rent-eligible boxes are enumerated \
                  only from the extra-index, so the claim collects nothing \
@@ -1006,7 +1045,7 @@ impl NodeConfig {
         let idx_def = IndexerConfig::default();
         let ti = &toml_cfg.indexer;
         let indexer_config = IndexerConfig {
-            enabled: ti.enabled.unwrap_or(idx_def.enabled),
+            enabled: indexer_enabled,
             poll_idle_ms: ti.poll_idle_ms.unwrap_or(idx_def.poll_idle_ms),
             db_filename: ti.db_filename.clone().unwrap_or(idx_def.db_filename),
             // Mirrors `[node] keep_versions`: the indexer must be able to
@@ -1095,12 +1134,8 @@ impl NodeConfig {
             Some(address) => address.to_string(),
         };
 
-        // [mining] — external-miner subsystem. Defaults disabled. CLI
-        // overrides applied below.
-        let mut mining_config = toml_cfg.mining.clone();
-        if cli.mining_enabled {
-            mining_config.enabled = true;
-        }
+        // [mining] — enablement was resolved before the mode checks.
+        let mut mining_config = toml_cfg.mining;
         if let Some(pk_hex) = cli.mining_public_key.as_ref() {
             mining_config.miner_public_key_hex = Some(pk_hex.clone());
         }
@@ -1309,6 +1344,7 @@ impl NodeConfig {
             known_peers,
             peer_limits,
             allow_local,
+            block_compression: toml_cfg.peers.block_compression.unwrap_or(false),
             bind_addr,
             declared_addr,
             agent_name,

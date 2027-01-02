@@ -20,20 +20,21 @@ pub fn read_nbits(r: &mut VlqReader) -> Result<u32, ReadError> {
 /// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/core/shared/src/main/scala/sigma/util/NBitsUtils.scala#L20-L27>
 /// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/core/shared/src/main/scala/sigma/util/NBitsUtils.scala#L64-L80>
 pub fn decode_compact_bits_signed(nbits: u32) -> num_bigint::BigInt {
-    use num_bigint::{BigInt, BigUint, Sign};
-    let size = (nbits >> 24) as usize;
-    let mantissa = nbits & 0x007f_ffff;
-    let magnitude = if size <= 3 {
-        BigUint::from(mantissa >> (8 * (3 - size)))
+    let (mantissa, shift) = compact_bits_parts(nbits);
+    num_bigint::BigInt::from(mantissa) << shift
+}
+
+/// The signed mantissa and left shift in bits for [`decode_compact_bits_signed`].
+/// Apply any truncation before the sign, so negative zero is still zero.
+pub fn compact_bits_parts(nbits: u32) -> (i32, u32) {
+    let size = nbits >> 24;
+    let magnitude = ((nbits & 0x007f_ffff) >> (8 * 3u32.saturating_sub(size))) as i32;
+    let mantissa = if nbits & 0x0080_0000 != 0 {
+        -magnitude
     } else {
-        BigUint::from(mantissa) << (8 * (size - 3))
+        magnitude
     };
-    let sign = if nbits & 0x0080_0000 != 0 {
-        Sign::Minus
-    } else {
-        Sign::Plus
-    };
-    BigInt::from_biguint(sign, magnitude)
+    (mantissa, 8 * size.saturating_sub(3))
 }
 
 /// Decode the magnitude of a compact difficulty for unsigned chain arithmetic.

@@ -73,14 +73,19 @@
 //!     remembered so far, validates them (under the same rule about kept
 //!     results).
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use ergo_mempool::validator::spends_unknown_script_version;
 use ergo_mempool::{pool::Entry, MempoolReadSnapshot};
 use ergo_primitives::digest::{Digest32, ModifierId};
 use ergo_primitives::reader::VlqReader;
-use ergo_ser::block_transactions::{block_form, block_form_of_received, BlockFormError};
-use ergo_ser::ergo_box::{ErgoBox, MAX_RELAY_DATALESS_ITEMS};
+use ergo_primitives::writer::VlqWriter;
+use ergo_ser::block_transactions::{
+    block_form, block_form_of_received, BlockFormError, BlockFormTransaction,
+    INTERPRETER_60_BLOCK_VERSION,
+};
+use ergo_ser::ergo_box::{box_id_with, ErgoBox, MAX_RELAY_DATALESS_ITEMS};
 use ergo_ser::header::Header;
 use ergo_ser::transaction::{read_transaction, transaction_id, Transaction};
 use ergo_validation::block::box_bytes_depend_on_reader;
@@ -91,6 +96,7 @@ use ergo_validation::{
     ValidationError, INTERPRETER_INIT_COST,
 };
 
+use crate::assembled_block::TransactionSection;
 use crate::candidate_failures::{CandidateFailures, CostStop, Remembered};
 use crate::coinbase::{fee_collection_cost, fee_outputs};
 use crate::error::{check_build_cancelled, MiningError};
@@ -107,6 +113,10 @@ pub struct CandidateOverlay<'a> {
     spent_in_block: HashSet<Digest32>,
     /// Outputs [`box_bytes_depend_on_reader`] names.
     reader_dependent_outputs: HashSet<Digest32>,
+    /// Only user outputs, in transaction and output order. Pinned emission
+    /// and rent outputs never participate in fee collection.
+    user_fee_ids: Vec<Digest32>,
+    box_writer: VlqWriter,
 }
 
 impl<'a> CandidateOverlay<'a> {
@@ -116,6 +126,8 @@ impl<'a> CandidateOverlay<'a> {
             in_block_outputs: HashMap::new(),
             spent_in_block: HashSet::new(),
             reader_dependent_outputs: HashSet::new(),
+            user_fee_ids: Vec::new(),
+            box_writer: VlqWriter::new(),
         }
     }
 
@@ -143,20 +155,68 @@ impl<'a> CandidateOverlay<'a> {
     }
 
     fn apply_tx_with_id(&mut self, tx: &Transaction, tx_id: ModifierId) {
-        for input in &tx.inputs {
-            self.spent_in_block.insert(input.box_id);
-        }
-        for (idx, output) in tx.output_candidates.iter().enumerate() {
-            let ergo_box = ErgoBox {
+        let outputs = tx
+            .output_candidates
+            .iter()
+            .enumerate()
+            .map(|(idx, output)| ErgoBox {
                 candidate: output.clone(),
                 transaction_id: tx_id,
                 index: idx as u16,
-            };
-            if let Ok(box_id) = ergo_box.box_id() {
-                if box_bytes_depend_on_reader(&ergo_box.candidate) {
-                    self.reader_dependent_outputs.insert(box_id);
+            });
+        self.apply_outputs(tx, outputs, false);
+    }
+
+    fn apply_outputs(
+        &mut self,
+        tx: &Transaction,
+        outputs: impl Iterator<Item = ErgoBox>,
+        user_tx: bool,
+    ) {
+        self.spent_in_block
+            .extend(tx.inputs.iter().map(|i| i.box_id));
+        self.in_block_outputs.reserve(outputs.size_hint().0);
+        for output in outputs {
+            if let Ok(id) = box_id_with(&mut self.box_writer, &output) {
+                if box_bytes_depend_on_reader(&output.candidate) {
+                    self.reader_dependent_outputs.insert(id);
                 }
-                self.in_block_outputs.insert(box_id, ergo_box);
+                if user_tx
+                    && output.candidate.ergo_tree_bytes()
+                        == ergo_validation::MAINNET_FEE_PROPOSITION_BYTES
+                {
+                    self.user_fee_ids.push(id);
+                }
+                self.in_block_outputs.insert(id, output);
+            }
+        }
+    }
+
+    pub(crate) fn unspent_fee_boxes(&self) -> impl Iterator<Item = (Digest32, &ErgoBox)> {
+        self.user_fee_ids
+            .iter()
+            .filter(|id| !self.is_spent(id))
+            .filter_map(|id| self.in_block_outputs.get(id).map(|b| (*id, b)))
+    }
+
+    /// Undo the last selected user transaction. A later child has already
+    /// been trimmed, so no retained transaction spends a removed output.
+    /// Removing its spends can make an earlier fee box collectible again.
+    pub(crate) fn pop_user(&mut self, checked: &CheckedTransaction) {
+        let tx = checked.transaction();
+        for input in &tx.inputs {
+            self.spent_in_block.remove(&input.box_id);
+        }
+        let tx_id = ModifierId::from_bytes(*checked.tx_id());
+        for (index, output) in tx.output_candidates.iter().enumerate().rev() {
+            let b = ErgoBox::new(output.clone(), tx_id, index as u16);
+            if let Ok(id) = box_id_with(&mut self.box_writer, &b) {
+                self.in_block_outputs.remove(&id);
+                self.reader_dependent_outputs.remove(&id);
+                if output.ergo_tree_bytes() == ergo_validation::MAINNET_FEE_PROPOSITION_BYTES {
+                    let removed = self.user_fee_ids.pop();
+                    debug_assert_eq!(removed, Some(id));
+                }
             }
         }
     }
@@ -331,6 +391,7 @@ pub fn select_requested_txs_cancellable(
     atomic: bool,
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<Selected, MiningError> {
+    policy.validate()?;
     select_requested_txs_recording_passes(
         overlay,
         transactions,
@@ -343,6 +404,7 @@ pub fn select_requested_txs_cancellable(
         policy,
         atomic,
         None,
+        None,
         should_cancel,
     )
 }
@@ -354,7 +416,7 @@ pub fn select_requested_txs_cancellable(
 /// the prefix validates every requested transaction, whatever the memory
 /// remembers, and a requested transaction that fails refuses the request
 /// instead of counting towards eviction. The caller passes `None` for a build
-/// whose reward key is not this node's.
+/// whose reward key is not this node's. Both callers validate the policy first.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn select_requested_txs_recording_passes(
     overlay: &mut CandidateOverlay,
@@ -368,11 +430,11 @@ pub(crate) fn select_requested_txs_recording_passes(
     policy: &BlockPolicy,
     atomic: bool,
     passes: Option<&mut CandidateFailures>,
+    section: Option<&mut TransactionSection>,
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<Selected, MiningError> {
-    policy.validate()?;
     let excluded: HashSet<_> = policy.excluded_ids()?.into_iter().collect();
-    let mut entries = Vec::with_capacity(transactions.len());
+    let mut requested = Vec::with_capacity(transactions.len());
     for tx in transactions {
         check_build_cancelled(should_cancel)?;
         let form = block_form(tx, ctx.pre_header_version)
@@ -384,29 +446,13 @@ pub(crate) fn select_requested_txs_recording_passes(
                 hex::encode(id.as_bytes())
             )));
         }
-        let bytes = form.bytes;
-        let size = bytes.len() as u32;
-        entries.push(Entry::new(
-            id,
-            bytes.into(),
-            tx.inputs.iter().map(|i| i.box_id).collect(),
-            Vec::new(),
-            Vec::new(),
-            0,
-            0,
-            size,
-            0,
-            ergo_mempool::types::TxSource::Api,
-        ));
+        requested.push(form);
     }
     let selected = select_ordered_entries_cancellable(
         overlay,
         SelectionPlan {
-            ordered: entries.iter().collect(),
-            required: HashSet::new(),
-            private_lane: HashSet::new(),
-            excluded: HashSet::new(),
-            unmet: Vec::new(),
+            requested,
+            ..Default::default()
         },
         ctx,
         params,
@@ -416,6 +462,7 @@ pub(crate) fn select_requested_txs_recording_passes(
         reemission_rules,
         passes.map(MemoryUse::PassesOnly),
         0,
+        section,
         should_cancel,
     )?;
     if atomic && selected.checked.len() != transactions.len() {
@@ -559,27 +606,17 @@ pub(crate) fn select_user_txs_after_prefix_cancellable(
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<Selected, MiningError> {
     policy.validate()?;
-    let mut plan = selection_plan(snapshot, private_transactions, policy)?;
-    for entry in snapshot.iter().chain(private_transactions) {
-        if plan.excluded.contains(&entry.tx_id) {
-            plan.unmet.push(ExcludedTransaction::new(
-                entry.tx_id,
-                "excluded_by_policy",
-                plan.required.contains(&entry.tx_id),
-            ));
-        }
-    }
-    select_ordered_entries_cancellable(
+    selection_plan(snapshot, private_transactions, policy)?.select(
         overlay,
-        plan,
         ctx,
         params,
         last_headers,
         cost_budget,
         size_budget,
         reemission_rules,
-        memory.map(MemoryUse::Selection),
+        memory,
         prefix_fee_boxes,
+        None,
         should_cancel,
     )
 }
@@ -604,6 +641,7 @@ fn select_ordered_entries_cancellable(
     reemission_rules: Option<&ReemissionRuleInputs>,
     memory: Option<MemoryUse<'_>>,
     prefix_fee_boxes: usize,
+    mut section: Option<&mut TransactionSection>,
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<Selected, MiningError> {
     let (mut failures, whole_budget, mut passes) = match memory {
@@ -626,6 +664,9 @@ fn select_ordered_entries_cancellable(
         } else {
             "size_budget"
         };
+        for form in plan.requested {
+            sel.exclude(Digest32::from_bytes(*form.id.as_bytes()), reason);
+        }
         for entry in plan.ordered {
             sel.exclude(entry.tx_id, reason);
         }
@@ -644,15 +685,6 @@ fn select_ordered_entries_cancellable(
     let minimum_tx_cost = INTERPRETER_INIT_COST
         .saturating_add(params.input_cost)
         .saturating_add(params.output_cost);
-
-    // Boxes the pooled transactions under consideration create. An input that
-    // is in neither the UTXO overlay nor this set cannot be supplied by any
-    // pooled parent.
-    let pooled_outputs: HashSet<Digest32> = plan
-        .ordered
-        .iter()
-        .flat_map(|e| e.outputs.iter().copied())
-        .collect();
 
     // Transactions a remembered result puts after all other work (see
     // `CandidateFailures::demoted`) go last, and the public transactions that
@@ -687,18 +719,78 @@ fn select_ordered_entries_cancellable(
     // Kept free for the transaction that collects the fee outputs.
     let collecting = |own: usize| fee_collection_cost(prefix_fee_boxes + own, params);
 
-    for entry in ordered {
+    // A missing input needs a distinction between a skipped pooled parent
+    // and an orphan. Most candidates never need this index.
+    let pooled_outputs = OnceCell::new();
+    let pooled = |id: &Digest32| {
+        pooled_outputs
+            .get_or_init(|| {
+                ordered
+                    .iter()
+                    .flat_map(|e| e.outputs.iter().copied())
+                    .collect::<HashSet<_>>()
+            })
+            .contains(id)
+    };
+    // A large backlog should not size the overlay for every pooled tx.
+    // Use the consensus cost floor to bound the initial reservation, with
+    // one spend and up to two outputs (change and fee) per transaction.
+    let hint = (cost_budget / minimum_tx_cost.max(1))
+        .min(ordered.len() as u64)
+        .min(1024) as usize;
+    sel.checked.reserve(hint);
+    overlay.spent_in_block.reserve(hint);
+    overlay.in_block_outputs.reserve(hint * 2);
+    overlay.user_fee_ids.reserve(hint);
+
+    // Stage the very boxes used for the relay checks. On success move them
+    // into the overlay instead of sealing and cloning every output twice.
+    let mut outputs = Vec::new();
+    let mut requested_inputs = Vec::new();
+    // A requested transaction is already in block form. Borrow metadata
+    // from pooled entries and avoid manufacturing a second snapshot for
+    // a request. Keep the same cheap conflict and admission checks for both.
+    enum Source<'a> {
+        Requested(BlockFormTransaction),
+        Pooled(&'a Entry),
+    }
+    let sources = plan
+        .requested
+        .into_iter()
+        .map(Source::Requested)
+        .chain(ordered.iter().copied().map(Source::Pooled));
+    for source in sources {
         check_build_cancelled(should_cancel)?;
+        let (tx_id, size_bytes, admission_cost, fee, input_ids) = match &source {
+            Source::Pooled(entry) => (
+                entry.tx_id,
+                entry.size_bytes,
+                entry.cost,
+                entry.fee,
+                entry.inputs.as_slice(),
+            ),
+            Source::Requested(form) => {
+                requested_inputs.clear();
+                requested_inputs.extend(form.transaction.inputs.iter().map(|i| i.box_id));
+                (
+                    Digest32::from_bytes(*form.id.as_bytes()),
+                    form.bytes.len() as u32,
+                    0,
+                    0,
+                    requested_inputs.as_slice(),
+                )
+            }
+        };
         let remaining_cost = cost_budget
             .saturating_sub(sel.total_cost)
             .saturating_sub(collecting(sel.fee_boxes));
         if remaining_cost < minimum_tx_cost {
-            sel.exclude(entry.tx_id, "cost_budget");
+            sel.exclude(tx_id, "cost_budget");
             continue;
         }
         // A large priority entry must not block smaller independent entries.
-        if sel.total_size.saturating_add(u64::from(entry.size_bytes)) > size_budget {
-            sel.exclude(entry.tx_id, "size_budget");
+        if sel.total_size.saturating_add(u64::from(size_bytes)) > size_budget {
+            sel.exclude(tx_id, "size_budget");
             continue;
         }
 
@@ -707,19 +799,19 @@ fn select_ordered_entries_cancellable(
         if let Some(remembered) = failures
             .as_deref()
             .filter(|memory| !memory.current_is_empty())
-            .and_then(|memory| memory.remembered(&entry.tx_id))
+            .and_then(|memory| memory.remembered(&tx_id))
         {
             match remembered {
                 Remembered::Failed => {
-                    sel.exclude(entry.tx_id, "consensus_validation_failed");
+                    sel.exclude(tx_id, "consensus_validation_failed");
                     continue;
                 }
                 Remembered::Declined => {
-                    sel.exclude(entry.tx_id, "script_policy");
+                    sel.exclude(tx_id, "script_policy");
                     continue;
                 }
                 Remembered::NeedsMoreThan(cost) if remaining_cost <= cost => {
-                    sel.exclude(entry.tx_id, "cost_budget");
+                    sel.exclude(tx_id, "cost_budget");
                     continue;
                 }
                 Remembered::NeedsMoreThan(_) => {}
@@ -729,38 +821,48 @@ fn select_ordered_entries_cancellable(
         // Conflict / double-spend: cheap precheck on the precomputed input
         // ids before parsing. Excludes fee-bearing bot claims on a box the
         // pinned rent tx already consumed, and intra-block double-spends.
-        if entry.inputs.iter().any(|id| overlay.is_spent(id)) {
-            sel.exclude(entry.tx_id, "input_conflict");
+        if input_ids.iter().any(|id| overlay.is_spent(id)) {
+            sel.exclude(tx_id, "input_conflict");
             continue;
         }
 
-        // Work on what the block will carry: pooled bytes already are in that
-        // form for the pool's block version, other bytes are rewritten.
-        let form = match block_form_of_received(
-            &entry.bytes,
-            ctx.activated_script_version,
-            ctx.pre_header_version,
-        ) {
+        // The direct block reader and the pool reader have identical
+        // contexts at v4+ with the corresponding activation. Older blocks
+        // still require the independent activated-context compatibility pass.
+        let read = |bytes: &[u8]| {
+            block_form_of_received(bytes, ctx.activated_script_version, ctx.pre_header_version)
+        };
+        let form = match source {
+            Source::Pooled(entry) => read(&entry.bytes),
+            Source::Requested(form)
+                if (ctx.pre_header_version as i8) >= INTERPRETER_60_BLOCK_VERSION as i8
+                    && ctx.activated_script_version == ctx.pre_header_version - 1 =>
+            {
+                Ok(form)
+            }
+            Source::Requested(form) => read(&form.bytes),
+        };
+        let form = match form {
             Ok(form) => form,
             Err(BlockFormError::Received(_) | BlockFormError::Write(_)) => {
-                sel.exclude(entry.tx_id, "malformed_transaction");
+                sel.exclude(tx_id, "malformed_transaction");
                 continue;
             }
             Err(BlockFormError::ReadBack(_) | BlockFormError::Changed(_)) => {
-                sel.exclude(entry.tx_id, "serialized_form");
+                sel.exclude(tx_id, "serialized_form");
                 continue;
             }
         };
         let tx = form.transaction;
-        let size = u64::from(entry.size_bytes).max(form.bytes.len() as u64);
+        let size = u64::from(size_bytes).max(form.bytes.len() as u64);
         if sel.total_size.saturating_add(size) > size_budget {
-            sel.exclude(entry.tx_id, "size_budget");
+            sel.exclude(tx_id, "size_budget");
             continue;
         }
         // Leave the transaction for a block after the one that creates the
         // box. Local policy, not a consensus rule.
         if overlay.uses_reader_dependent_output(&tx) {
-            sel.exclude(entry.tx_id, "parent_unconfirmed");
+            sel.exclude(tx_id, "parent_unconfirmed");
             continue;
         }
         check_build_cancelled(should_cancel)?;
@@ -773,14 +875,20 @@ fn select_ordered_entries_cancellable(
             .saturating_add((tx.data_inputs.len() as u64).saturating_mul(params.data_input_cost))
             .saturating_add((tx.output_candidates.len() as u64).saturating_mul(params.output_cost));
         if structural_cost > remaining_cost {
-            sel.exclude(entry.tx_id, "cost_budget");
+            sel.exclude(tx_id, "cost_budget");
             continue;
         }
 
         // The mempool's output policy, for transactions that did not come
         // through it. A policy decline is not a suspect.
-        if has_unrelayable_output(&tx, &entry.tx_id) {
-            sel.exclude(entry.tx_id, "output_policy");
+        outputs.clear();
+        if tx.output_candidates.iter().enumerate().any(|(index, out)| {
+            let b = ErgoBox::new(out.clone(), tx_id.into(), index as u16);
+            let relayable = is_relayable_output(&b);
+            outputs.push(b);
+            !relayable
+        }) {
+            sel.exclude(tx_id, "output_policy");
             continue;
         }
 
@@ -792,14 +900,13 @@ fn select_ordered_entries_cancellable(
             // can supply will never resolve: report the tx so the node
             // re-checks it and drops it from the pool. A parent that was
             // merely not included (order, budget) is not reported.
-            if entry
-                .inputs
+            if input_ids
                 .iter()
-                .any(|id| !overlay.is_known(id) && !pooled_outputs.contains(id))
+                .any(|id| !overlay.is_known(id) && !pooled(id))
             {
-                sel.suspects.push(entry.tx_id);
+                sel.suspects.push(tx_id);
             }
-            sel.exclude(entry.tx_id, "input_unavailable");
+            sel.exclude(tx_id, "input_unavailable");
             continue;
         };
         let Some(resolved_data_inputs) = overlay.resolve_data_inputs(&tx) else {
@@ -809,11 +916,11 @@ fn select_ordered_entries_cancellable(
             if tx
                 .data_inputs
                 .iter()
-                .any(|d| !overlay.is_known(&d.box_id) && !pooled_outputs.contains(&d.box_id))
+                .any(|d| !overlay.is_known(&d.box_id) && !pooled(&d.box_id))
             {
-                sel.suspects.push(entry.tx_id);
+                sel.suspects.push(tx_id);
             }
-            sel.exclude(entry.tx_id, "data_input_unavailable");
+            sel.exclude(tx_id, "data_input_unavailable");
             continue;
         };
         check_build_cancelled(should_cancel)?;
@@ -828,7 +935,7 @@ fn select_ordered_entries_cancellable(
         if dataless > MAX_RELAY_DATALESS_ITEMS
             || spends_unknown_script_version(&resolved_inputs, ctx.activated_script_version)
         {
-            sel.exclude(entry.tx_id, "script_policy");
+            sel.exclude(tx_id, "script_policy");
             continue;
         }
 
@@ -837,12 +944,12 @@ fn select_ordered_entries_cancellable(
         // without validating it. The admission cost is not a lower bound, so
         // it may still fit: a later build on the same parent skips the stops
         // remembered so far and spends its budget further down the order.
-        let predicted_stop = entry.cost > remaining_cost;
+        let predicted_stop = admission_cost > remaining_cost;
         if predicted_stop && sel.predicted_stop_work >= predicted_stop_budget {
             if let Some(memory) = failures.as_deref_mut() {
                 memory.note_left_work();
             }
-            sel.exclude(entry.tx_id, "cost_budget");
+            sel.exclude(tx_id, "cost_budget");
             continue;
         }
         // The budget for failed validations is spent: leave script validation
@@ -852,7 +959,7 @@ fn select_ordered_entries_cancellable(
             if let Some(memory) = failures.as_deref_mut() {
                 memory.note_left_work();
             }
-            sel.exclude(entry.tx_id, "failed_work_budget");
+            sel.exclude(tx_id, "failed_work_budget");
             continue;
         }
 
@@ -900,7 +1007,7 @@ fn select_ordered_entries_cancellable(
         let checked = match validated {
             Ok(checked) => {
                 if let Some(memory) = failures.as_deref_mut().or(passes.as_deref_mut()) {
-                    memory.record_pass(&entry.tx_id);
+                    memory.record_pass(&tx_id);
                 }
                 checked
             }
@@ -924,9 +1031,9 @@ fn select_ordered_entries_cancellable(
                         }
                     };
                     if let Some(memory) = failures.as_deref_mut() {
-                        memory.record_cost_stop(entry.tx_id, remaining_cost, stop);
+                        memory.record_cost_stop(tx_id, remaining_cost, stop);
                     }
-                    sel.exclude(entry.tx_id, "cost_budget");
+                    sel.exclude(tx_id, "cost_budget");
                     continue;
                 }
                 sel.failed_work = sel.failed_work.saturating_add(spent);
@@ -934,9 +1041,9 @@ fn select_ordered_entries_cancellable(
                     // Declined by the local script policy: valid at the new
                     // tip, so not a suspect. The memory skips it for the rest
                     // of this parent and counts it towards eviction.
-                    sel.exclude(entry.tx_id, "script_policy");
+                    sel.exclude(tx_id, "script_policy");
                     if let Some(memory) = failures.as_deref_mut() {
-                        memory.record_policy_decline(entry.tx_id);
+                        memory.record_policy_decline(tx_id);
                     }
                     continue;
                 }
@@ -947,10 +1054,10 @@ fn select_ordered_entries_cancellable(
                 // the next full recheck pass. (Only this skip class is
                 // collected; see `Selected::suspects`.) The memory skips it
                 // for the rest of this parent and counts the failure.
-                sel.suspects.push(entry.tx_id);
-                sel.exclude(entry.tx_id, "consensus_validation_failed");
+                sel.suspects.push(tx_id);
+                sel.exclude(tx_id, "consensus_validation_failed");
                 if let Some(memory) = failures.as_deref_mut() {
-                    memory.record_failure(entry.tx_id);
+                    memory.record_failure(tx_id);
                 }
                 continue;
             }
@@ -974,35 +1081,46 @@ fn select_ordered_entries_cancellable(
             *work = work.saturating_add(tx_cost);
             // It passed: neither counted as a failure nor demoted.
             if let Some(memory) = failures.as_deref_mut() {
-                memory.record_cost_stop(entry.tx_id, remaining_cost, CostStop::Predicted);
+                memory.record_cost_stop(tx_id, remaining_cost, CostStop::Predicted);
             }
-            sel.exclude(entry.tx_id, "cost_budget");
+            sel.exclude(tx_id, "cost_budget");
             continue;
         }
 
-        overlay.apply_checked(&checked);
+        // The validation result, never the pool's metadata, determines
+        // output identity. An Entry can also come from a private source.
+        let id = ModifierId::from_bytes(*checked.tx_id());
+        overlay.apply_outputs(
+            checked.transaction(),
+            outputs.drain(..).map(|mut b| {
+                b.transaction_id = id;
+                b
+            }),
+            true,
+        );
         sel.total_cost = total_cost;
         sel.fee_boxes = fee_boxes;
         sel.total_size = sel.total_size.saturating_add(size);
-        sel.total_fee = sel.total_fee.saturating_add(entry.fee);
+        sel.total_fee = sel.total_fee.saturating_add(fee);
+        if let Some(section) = &mut section {
+            section.push(form.bytes);
+        }
         sel.checked.push((checked, tx_cost));
     }
 
     Ok(sel)
 }
 
-fn has_unrelayable_output(tx: &Transaction, tx_id: &Digest32) -> bool {
-    tx.output_candidates.iter().enumerate().any(|(index, out)| {
-        !is_relayable_output(&ErgoBox::new(out.clone(), (*tx_id).into(), index as u16))
-    })
-}
-
-struct SelectionPlan<'a> {
+#[derive(Default)]
+pub(crate) struct SelectionPlan<'a> {
+    /// The caller-supplied prefix has already passed the block-form check.
+    requested: Vec<BlockFormTransaction>,
     ordered: Vec<&'a Entry>,
     required: HashSet<Digest32>,
     /// Private transactions and the pooled ancestors planned with them.
     private_lane: HashSet<Digest32>,
-    excluded: HashSet<Digest32>,
+    /// Policy exclusions in snapshot-then-private observation order.
+    excluded: Vec<Digest32>,
     /// Requirements no selection could satisfy: absent from both pools, or
     /// depending on an excluded transaction.
     unmet: Vec<ExcludedTransaction>,
@@ -1030,26 +1148,73 @@ pub fn rent_protection(
     policy: &BlockPolicy,
 ) -> Result<RentProtection, MiningError> {
     let plan = selection_plan(snapshot, private, policy)?;
-    let mut protection = RentProtection {
-        inputs: private
-            .iter()
-            .flat_map(|entry| entry.inputs.iter().copied())
-            .collect(),
-        ..Default::default()
-    };
-    for entry in plan
-        .ordered
-        .into_iter()
-        .filter(|entry| plan.required.contains(&entry.tx_id))
-    {
+    let mut protection = plan.required_work();
+    protection
+        .inputs
+        .extend(private.iter().flat_map(|e| e.inputs.iter().copied()));
+    for entry in plan.required_entries() {
         protection.inputs.extend(entry.inputs.iter().copied());
-        protection.required_waiting = true;
-        protection.required_cost = protection.required_cost.saturating_add(entry.cost);
-        protection.required_size = protection
-            .required_size
-            .saturating_add(u64::from(entry.size_bytes));
     }
     Ok(protection)
+}
+
+impl SelectionPlan<'_> {
+    fn required_entries(&self) -> impl Iterator<Item = &Entry> {
+        // Requirements and their ancestors are the contiguous first lane.
+        self.ordered.iter().take(self.required.len()).copied()
+    }
+
+    /// The candidate protects every pooled input separately. It only needs
+    /// the admission budgets from this same dependency walk.
+    pub(crate) fn required_work(&self) -> RentProtection {
+        let mut protection = RentProtection::default();
+        for entry in self.required_entries() {
+            protection.required_waiting = true;
+            protection.required_cost = protection.required_cost.saturating_add(entry.cost);
+            protection.required_size = protection
+                .required_size
+                .saturating_add(u64::from(entry.size_bytes));
+        }
+        protection
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn select(
+        mut self,
+        overlay: &mut CandidateOverlay,
+        ctx: &TransactionContext,
+        params: &ProtocolParams,
+        last_headers: &[Header],
+        cost_budget: u64,
+        size_budget: u64,
+        reemission_rules: Option<&ReemissionRuleInputs>,
+        memory: Option<SelectionMemory<'_>>,
+        prefix_fee_boxes: usize,
+        section: Option<&mut TransactionSection>,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Result<Selected, MiningError> {
+        for id in self.excluded.drain(..) {
+            self.unmet.push(ExcludedTransaction::new(
+                id,
+                "excluded_by_policy",
+                self.required.contains(&id),
+            ));
+        }
+        select_ordered_entries_cancellable(
+            overlay,
+            self,
+            ctx,
+            params,
+            last_headers,
+            cost_budget,
+            size_budget,
+            reemission_rules,
+            memory.map(MemoryUse::Selection),
+            prefix_fee_boxes,
+            section,
+            should_cancel,
+        )
+    }
 }
 
 fn selection_plan<'a>(
@@ -1057,39 +1222,55 @@ fn selection_plan<'a>(
     private: &'a [Entry],
     policy: &BlockPolicy,
 ) -> Result<SelectionPlan<'a>, MiningError> {
-    let entries: HashMap<_, _> = snapshot
-        .iter()
-        .chain(private)
-        .map(|entry| (entry.tx_id, entry))
-        .collect();
-    let output_owners: HashMap<_, _> = entries
-        .values()
-        .flat_map(|entry| entry.outputs.iter().map(|id| (*id, entry.tx_id)))
-        .collect();
+    plan_after_prefix(snapshot, private, policy, &HashSet::new(), |_| true)
+}
+
+/// Borrow the pending entries directly, including on a retry. Requirements
+/// already covered by the requested prefix need no ancestry walk or reserve.
+pub(crate) fn plan_after_prefix<'a>(
+    snapshot: &'a MempoolReadSnapshot,
+    private: &'a [Entry],
+    policy: &BlockPolicy,
+    included: &HashSet<Digest32>,
+    keep: impl Fn(&Entry) -> bool,
+) -> Result<SelectionPlan<'a>, MiningError> {
+    let pending = |e: &&Entry| keep(e) && !included.contains(&e.tx_id);
+    let excluded: HashSet<_> = policy.excluded_ids()?.into_iter().collect();
+    let mut entries = HashMap::with_capacity(snapshot.len() + private.len());
+    let mut excluded_ids = Vec::new();
+    for entry in snapshot.iter().chain(private).filter(pending) {
+        if excluded.contains(&entry.tx_id) {
+            excluded_ids.push(entry.tx_id);
+        }
+        entries.insert(entry.tx_id, entry);
+    }
+    let output_count = entries.values().map(|entry| entry.outputs.len()).sum();
+    let mut output_owners = HashMap::with_capacity(output_count);
+    for entry in entries.values() {
+        output_owners.extend(entry.outputs.iter().map(|id| (*id, entry.tx_id)));
+    }
     let graph = PoolGraph {
         entries,
         output_owners,
-        excluded: policy.excluded_ids()?.into_iter().collect(),
+        excluded,
     };
     let mut plan = SelectionPlan {
         ordered: Vec::with_capacity(graph.entries.len()),
-        required: HashSet::new(),
-        private_lane: HashSet::new(),
-        excluded: HashSet::new(),
-        unmet: Vec::new(),
+        excluded: excluded_ids,
+        ..Default::default()
     };
-    let mut done = HashSet::new();
+    let mut done = HashSet::with_capacity(graph.entries.len());
     let mut requirements = HashSet::new();
+    let mut walk = Ancestry::default();
     for id in policy.required_ids()? {
-        if !requirements.insert(id) {
+        if included.contains(&id) || !requirements.insert(id) {
             continue;
         }
-        // A requirement takes priority only together with its whole available
-        // ancestry. A failed walk plans nothing, so its ancestors keep their
-        // ordinary private or public position instead of becoming required.
-        match graph.ancestry(id, true, &done)? {
-            Ok(walk) => {
-                for entry in walk {
+        // A failed mandatory walk commits nothing, including ancestors it
+        // visited before encountering an exclusion.
+        match graph.ancestry(id, true, &done, &mut walk)? {
+            Ok(()) => {
+                for entry in walk.ordered.drain(..) {
                     done.insert(entry.tx_id);
                     plan.required.insert(entry.tx_id);
                     plan.ordered.push(entry);
@@ -1097,28 +1278,41 @@ fn selection_plan<'a>(
             }
             Err(reason) => {
                 plan.unmet.push(ExcludedTransaction::new(id, reason, true));
-                // Absent, or never includable without its excluded ancestor:
-                // an ordinary walk must not try it again.
                 done.insert(id);
             }
         }
     }
     for (index, seed) in private.iter().chain(snapshot.iter()).enumerate() {
+        if !pending(&seed) || done.contains(&seed.tx_id) {
+            continue;
+        }
         // Ordinary walks skip missing and excluded transactions; they never fail.
-        let walk = graph
-            .ancestry(seed.tx_id, false, &done)?
-            .unwrap_or_default();
-        let private_seed = index < private.len();
-        for entry in walk {
+        if graph
+            .ancestry(seed.tx_id, false, &done, &mut walk)?
+            .is_err()
+        {
+            continue;
+        }
+        for entry in walk.ordered.drain(..) {
             done.insert(entry.tx_id);
-            if private_seed {
+            if index < private.len() {
                 plan.private_lane.insert(entry.tx_id);
             }
             plan.ordered.push(entry);
         }
     }
-    plan.excluded = graph.excluded;
     Ok(plan)
+}
+
+/// Reuse the DFS stack and sets across independent seeds. A failed mandatory
+/// walk is discarded in full before the next seed.
+#[derive(Default)]
+struct Ancestry<'a> {
+    ordered: Vec<&'a Entry>,
+    planned: HashSet<Digest32>,
+    active: HashSet<Digest32>,
+    stack: Vec<(Digest32, bool)>,
+    parents: Vec<Digest32>,
 }
 
 /// Dependency edges between the pooled transactions selection may use.
@@ -1137,11 +1331,20 @@ impl<'a> PoolGraph<'a> {
         seed: Digest32,
         mandatory: bool,
         done: &HashSet<Digest32>,
-    ) -> Result<Result<Vec<&'a Entry>, &'static str>, MiningError> {
-        let mut walk = Vec::new();
-        let mut planned = HashSet::new();
-        let mut stack = vec![(seed, false)];
-        let mut active = HashSet::new();
+        scratch: &mut Ancestry<'a>,
+    ) -> Result<Result<(), &'static str>, MiningError> {
+        let Ancestry {
+            ordered,
+            planned,
+            stack,
+            active,
+            parents,
+        } = scratch;
+        ordered.clear();
+        planned.clear();
+        active.clear();
+        stack.clear();
+        stack.push((seed, false));
         while let Some((id, expanded)) = stack.pop() {
             if self.excluded.contains(&id) {
                 if mandatory {
@@ -1158,7 +1361,7 @@ impl<'a> PoolGraph<'a> {
             if expanded {
                 active.remove(&id);
                 if planned.insert(id) {
-                    walk.push(*entry);
+                    ordered.push(*entry);
                 }
                 continue;
             }
@@ -1171,31 +1374,28 @@ impl<'a> PoolGraph<'a> {
                 ));
             }
             stack.push((id, true));
-            let mut parents: Vec<_> = entry
-                .inputs
-                .iter()
-                .filter_map(|box_id| self.output_owners.get(box_id).copied())
-                .collect();
-            if let Ok(tx) = parse_tx(
-                &entry.bytes,
-                ergo_ser::ergo_tree::DEFAULT_ACTIVATED_SCRIPT_VERSION,
-            ) {
+            parents.clear();
+            parents.extend(
+                entry
+                    .inputs
+                    .iter()
+                    .filter_map(|id| self.output_owners.get(id).copied()),
+            );
+            if !self.output_owners.is_empty() {
                 parents.extend(
-                    tx.data_inputs
-                        .iter()
-                        .filter_map(|input| self.output_owners.get(&input.box_id).copied()),
+                    data_inputs(entry).filter_map(|id| self.output_owners.get(&id).copied()),
                 );
             }
             parents.extend(entry.parents_in_pool.iter().copied());
             parents.sort_unstable_by_key(|id| *id.as_bytes());
             parents.dedup();
-            for parent in parents.into_iter().rev() {
+            for &parent in parents.iter().rev() {
                 if self.entries.contains_key(&parent) {
                     stack.push((parent, false));
                 }
             }
         }
-        Ok(Ok(walk))
+        Ok(Ok(()))
     }
 }
 
@@ -1219,15 +1419,7 @@ fn demote_with_dependents(
                     .parents_in_pool
                     .iter()
                     .any(|id| moved_ids.contains(id))
-                || parse_tx(
-                    &entry.bytes,
-                    ergo_ser::ergo_tree::DEFAULT_ACTIVATED_SCRIPT_VERSION,
-                )
-                .is_ok_and(|tx| {
-                    tx.data_inputs
-                        .iter()
-                        .any(|input| moved_outputs.contains(&input.box_id))
-                })
+                || data_inputs(entry).any(|id| moved_outputs.contains(&id))
         };
     for entry in ordered {
         let moves = match demoted(entry) {
@@ -1257,19 +1449,36 @@ fn stopped_by_cost_limit(error: &ValidationError, cost: &CostAccumulator, limit:
     matches!(error, ValidationError::CostExceeded { .. }) || cost.checked_peak() > limit
 }
 
-fn parse_tx(bytes: &[u8], activated_script_version: u8) -> Result<Transaction, MiningError> {
-    let mut r = VlqReader::new(bytes).with_activated_script_version(activated_script_version);
-    let tx = read_transaction(&mut r).map_err(|e| MiningError::Decode {
-        op: "mempool_tx_parse",
-        reason: format!("{e:?}"),
-    })?;
-    if !r.is_empty() {
-        return Err(MiningError::Decode {
-            op: "mempool_tx_parse",
-            reason: "trailing bytes after transaction".into(),
-        });
+/// The pool indexes regular spends but not data reads. For ordinary inputs
+/// with empty context extensions we can rule out data reads without parsing
+/// any scripts or allocating proofs. This is only a negative test for graph
+/// planning. Complex inputs and nonzero data counts use the original full
+/// reader, and selection always checks the complete block form.
+fn data_inputs(entry: &Entry) -> impl Iterator<Item = Digest32> {
+    fn no_data(bytes: &[u8]) -> Result<bool, ergo_primitives::reader::ReadError> {
+        let mut r = VlqReader::new(bytes);
+        for _ in 0..r.get_u16()? {
+            r.get_bytes(32)?; // box id
+            let proof_len = r.get_u16()?;
+            r.get_bytes(usize::from(proof_len))?;
+            if r.get_u8()? != 0 {
+                // context extension count
+                return Ok(false);
+            }
+        }
+        Ok(r.get_u16()? == 0)
     }
-    Ok(tx)
+    let mut inputs = Vec::new();
+    if !matches!(no_data(&entry.bytes), Ok(true)) {
+        let mut r = VlqReader::new(&entry.bytes)
+            .with_activated_script_version(ergo_ser::ergo_tree::DEFAULT_ACTIVATED_SCRIPT_VERSION);
+        if let Ok(tx) = read_transaction(&mut r) {
+            if r.is_empty() {
+                inputs = tx.data_inputs;
+            }
+        }
+    }
+    inputs.into_iter().map(|input| input.box_id)
 }
 
 #[cfg(test)]
@@ -1473,6 +1682,106 @@ mod tests {
     }
 
     #[test]
+    fn rolling_back_a_suffix_restores_spends_and_fee_output_order() {
+        let params = ProtocolParams::mainnet_default();
+        let context = TransactionContext {
+            miner_pubkey: MINER_PK,
+            activated_script_version: params.block_version - 1,
+            pre_header_version: params.block_version,
+            ..ctx()
+        };
+        let input = box_at(1_000_000_000, HEIGHT, 1);
+        let utxo = MapUtxo::new(std::slice::from_ref(&input));
+        let parent = fee_paying_tx(&input, &[1_000_000, 2_000_000]);
+        let change = ErgoBox::new(
+            parent.output_candidates[0].clone(),
+            transaction_id(&parent).unwrap(),
+            0,
+        );
+        let child = fee_paying_tx(&change, &[3_000_000]);
+        let mut txs = vec![parent, child];
+        let collect = |txs: &[Transaction]| {
+            crate::coinbase::build_fee_tx(txs, &MINER_PK, HEIGHT, &params).unwrap()
+        };
+        txs.push(collect(&txs).unwrap());
+        let mut overlay = CandidateOverlay::new(&utxo);
+        let selected = select_prioritized_txs_cancellable(
+            &mut overlay,
+            &txs,
+            &context,
+            &params,
+            &[],
+            params.max_block_cost,
+            u64::MAX,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(selected.checked.len(), 3, "{:?}", selected.excluded);
+        assert_eq!(overlay.unspent_fee_boxes().count(), 0);
+        for (index, (checked, _)) in selected.checked.iter().enumerate().rev() {
+            overlay.pop_user(checked);
+            let mut accepted = Vec::new();
+            let actual = crate::coinbase::build_fee_tx_from_boxes(
+                overlay.unspent_fee_boxes(),
+                &MINER_PK,
+                HEIGHT,
+                &params,
+                |b| accepted.push(b.clone()),
+            )
+            .unwrap();
+            assert_eq!(actual, collect(&txs[..index]));
+            if let Some(fee) = actual {
+                assert_eq!(accepted, overlay.resolve_inputs(&fee).unwrap());
+            } else {
+                assert!(accepted.is_empty());
+            }
+            if index == 1 {
+                assert_eq!(
+                    overlay.resolve_input(&change.box_id().unwrap()),
+                    Some(change.clone())
+                );
+            }
+        }
+        assert!(overlay.in_block_outputs.is_empty());
+        assert!(overlay.spent_in_block.is_empty());
+        assert!(overlay.reader_dependent_outputs.is_empty());
+        assert!(overlay.user_fee_ids.is_empty());
+        assert_eq!(overlay.resolve_input(&input.box_id().unwrap()), Some(input));
+    }
+
+    #[test]
+    fn planning_reads_data_dependencies_after_proofs_and_context_extensions() {
+        let spend = box_at(1_000_000_000, HEIGHT, 1);
+        let data = box_at(1_000_000_000, HEIGHT, 2);
+        let mut tx = spend_tx_with_data_input(&spend, &data, spend.candidate.value, HEIGHT);
+        tx.inputs.push(tx.inputs[0].clone());
+        tx.inputs[0].spending_proof =
+            SpendingProof::new(vec![0; 256], ContextExtension::empty()).unwrap();
+        let data_id = data.box_id().unwrap();
+        for complex in [false, true] {
+            if complex {
+                let mut extension = ContextExtension::empty();
+                extension
+                    .values
+                    .insert(7, (SigmaType::SShort, SigmaValue::Short(1)));
+                tx.inputs[1].spending_proof = SpendingProof::new(vec![9; 127], extension).unwrap();
+            }
+            tx.data_inputs = vec![DataInput { box_id: data_id }];
+            let mut entry = wire_entry(&tx, 0, 3);
+            assert_eq!(data_inputs(&entry).collect::<Vec<_>>(), [data_id]);
+            let mut bytes = entry.bytes.to_vec();
+            bytes.push(0);
+            entry.bytes = bytes.into();
+            assert_eq!(data_inputs(&entry).count(), 0, "trailing bytes");
+            entry.bytes = entry.bytes[..64].into();
+            assert_eq!(data_inputs(&entry).count(), 0, "truncated proof");
+            tx.data_inputs.clear();
+            assert_eq!(data_inputs(&wire_entry(&tx, 0, 3)).count(), 0);
+        }
+    }
+
+    #[test]
     fn requested_and_pooled_fees_are_collected_once() {
         let boxes: Vec<_> = (1..=20)
             .map(|seed| box_at(100_000_000_000, HEIGHT, seed))
@@ -1582,7 +1891,7 @@ mod tests {
     /// `Const(SBoolean, true)`) fails Scala's
     /// `CheckDeserializedScriptIsSigmaProp` and is soft-fork-wrapped into
     /// `Expr::Unparsed` on re-parse (then unspendable), so it would not
-    /// survive the serialize → `parse_tx` round-trip this selector performs.
+    /// survive the serialize → block-form round-trip this selector performs.
     fn trivial_tree() -> ErgoTree {
         ErgoTree {
             version: 0,

@@ -9,6 +9,8 @@ use super::*;
 use ergo_mempool::MempoolConfig;
 use ergo_state::CacheBudget;
 
+mod profiles;
+
 fn parse(toml_str: &str) -> TomlConfig {
     toml::from_str::<TomlConfig>(toml_str).expect("parse TOML")
 }
@@ -2299,6 +2301,31 @@ fn peers_allow_local_defaults_off_and_parses_when_set() {
         NodeConfig::load(cli).expect("load").allow_local,
         "an explicit allow_local = true must reach NodeConfig",
     );
+}
+
+#[test]
+fn block_compression_requires_explicit_opt_in() {
+    let path = default_toml();
+    assert!(
+        !NodeConfig::load(minimal_cli(Some(&path)))
+            .unwrap()
+            .block_compression
+    );
+    for enabled in [true, false] {
+        let config = format!(
+            r#"[peers]
+known = ["127.0.0.1:9030"]
+block_compression = {enabled}
+"#
+        );
+        let path = write_toml(&config);
+        assert_eq!(
+            NodeConfig::load(minimal_cli(Some(&path)))
+                .unwrap()
+                .block_compression,
+            enabled
+        );
+    }
 }
 
 // ----- [chain] checkpoint (header-level, Scala ergo.node.checkpoint) -----

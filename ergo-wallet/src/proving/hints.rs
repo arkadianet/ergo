@@ -306,14 +306,31 @@ impl TransactionHintsBag {
     /// Low-level compatibility API: callers must never reuse an own nonce
     /// across signing operations. Native callers should use bound commitments.
     pub fn all_for_input(&self, index: u32) -> HintsBag {
-        let mut combined = HintsBag::empty();
-        if let Some(s) = self.secret_hints.get(&index) {
-            combined.hints.extend(s.hints.iter().cloned());
+        self.for_proving(index).into_owned()
+    }
+
+    /// Provers only read these hints. A single partition can be borrowed,
+    /// avoiding an extra copy of each proof or nonce.
+    pub(super) fn for_proving(&self, index: u32) -> std::borrow::Cow<'_, HintsBag> {
+        use std::borrow::Cow;
+        let secret = self
+            .secret_hints
+            .get(&index)
+            .filter(|b| !b.hints.is_empty());
+        let public = self
+            .public_hints
+            .get(&index)
+            .filter(|b| !b.hints.is_empty());
+        match (secret, public) {
+            (None, None) => Cow::Owned(HintsBag::empty()),
+            (Some(bag), None) | (None, Some(bag)) => Cow::Borrowed(bag),
+            (Some(s), Some(p)) => {
+                let mut hints = Vec::with_capacity(s.hints.len() + p.hints.len());
+                hints.extend_from_slice(&s.hints);
+                hints.extend_from_slice(&p.hints);
+                Cow::Owned(HintsBag { hints })
+            }
         }
-        if let Some(p) = self.public_hints.get(&index) {
-            combined.hints.extend(p.hints.iter().cloned());
-        }
-        combined
     }
 }
 

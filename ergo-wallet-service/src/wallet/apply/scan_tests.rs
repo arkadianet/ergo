@@ -237,6 +237,50 @@ fn rollback_removes_boxes_created_in_the_block() {
 }
 
 #[test]
+fn rewind_crosses_batches_and_keeps_earlier_memberships_of_the_same_box() {
+    let (_d, db) = temp_db();
+    let inputs: Vec<_> = (0..=u8::MAX).map(|id| [id; 32]).collect();
+    let mut matches: Vec<_> = (0..=u8::MAX)
+        .map(|id| match_rec(id, vec![11, 12], 9 + u32::from(id % 2)))
+        .collect();
+    matches.push(match_rec(1, vec![13], 8));
+    let tx = BlockTx {
+        tx_id: [0x42; 32],
+        inputs: &inputs,
+        outputs: &[],
+    };
+    apply(&db, &matches, &[tx], 12);
+    assert_eq!(scan_txs(&db).len(), 1);
+    let w = db.begin_write().unwrap();
+    rewind_scans_from_height(&w, 10).unwrap();
+    w.commit().unwrap();
+
+    assert!(scan_txs(&db).is_empty());
+    let read = crate::wallet::WalletStore::read(&db).unwrap();
+    for scan in [11, 12] {
+        let rows = read.scan_boxes(scan).unwrap();
+        assert_eq!(rows.len(), 128);
+        for row in rows {
+            assert_eq!(row.box_id[0] % 2, 0);
+            assert_eq!(row.status, ScanBoxStatus::Unspent);
+            assert_eq!(row.box_bytes, [0xab, 0xcd]);
+        }
+    }
+    assert_eq!(
+        read.scan_boxes(13).unwrap()[0].status,
+        ScanBoxStatus::Unspent
+    );
+    for id in inputs {
+        let expected: &[u16] = match id[0] {
+            1 => &[13],
+            n if n % 2 == 0 => &[11, 12],
+            _ => &[],
+        };
+        assert_eq!(read.scans_of_box(&id).unwrap(), expected);
+    }
+}
+
+#[test]
 fn clear_scan_tracking_drops_all_scan_rows() {
     let (_d, db) = temp_db();
     let tree = Vec::new();

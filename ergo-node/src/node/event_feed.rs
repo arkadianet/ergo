@@ -11,6 +11,7 @@
 //! entries (gaps mean eviction — the client shows "…" and moves on).
 
 use std::collections::{HashSet, VecDeque};
+use std::net::SocketAddr;
 
 /// One operator-visible event.
 #[derive(Debug, Clone)]
@@ -90,7 +91,7 @@ pub(crate) struct FeedPrev {
     // The public feed can only retract headers it actually announced.
     // Keep this separate from the full diagnostic tail.
     announced: HashSet<String>,
-    pub(crate) peers: std::collections::HashSet<String>,
+    pub(crate) peers: HashSet<SocketAddr>,
     pub(crate) indexer_status: Option<String>,
     /// Stuck-tip id of the last-reported deep-fork wedge, so the standing
     /// wedge (re-observed every tick) emits once per distinct stuck tip.
@@ -123,7 +124,7 @@ pub(crate) struct FeedObservation<'a> {
     pub(crate) tip_id: String,
     /// Recent committed blocks, newest first: (height, header_id_hex, txs, size).
     pub(crate) recent: &'a [(u32, String, u32, u64)],
-    pub(crate) peers: Vec<String>,
+    pub(crate) peers: HashSet<SocketAddr>,
     /// Extra-index status label + optional halt detail; `None` = disabled.
     pub(crate) indexer_status: Option<(String, Option<String>)>,
     /// Deep-fork wedge `(stuck_height, stuck_id_hex)`; `None` = not wedged.
@@ -134,7 +135,16 @@ pub(crate) struct FeedObservation<'a> {
     /// Mempool/peer enrichment for the most recent rollback, recorded on
     /// the tip-change path (`handle_mempool_tick`). Matched to a detected
     /// reorg BY TIP ID — a non-matching (stale) enrichment attaches nothing.
-    pub(crate) reorg_enrichment: Option<super::state::ReorgEnrichment>,
+    pub(crate) reorg_enrichment: Option<&'a super::state::ReorgEnrichment>,
+}
+
+/// The feed keys peers by their displayed endpoints. IPv6 flow information
+/// is not part of the displayed address, but the scope id is.
+pub(crate) fn peer_key(mut addr: SocketAddr) -> SocketAddr {
+    if let SocketAddr::V6(v6) = &mut addr {
+        v6.set_flowinfo(0);
+    }
+    addr
 }
 
 fn recent_tail(recent: &[(u32, String, u32, u64)]) -> Vec<(u32, String)> {
@@ -191,7 +201,7 @@ fn push_reorg(
     prev: &mut FeedPrev,
 ) {
     let unix_ms = obs.unix_ms;
-    let enrichment = obs.reorg_enrichment.as_ref();
+    let enrichment = obs.reorg_enrichment;
     let dropped_header_ids = dropped_header_ids(prev, obs.recent);
     let depth = dropped_header_ids.len() as u32;
     let orphans_truncated = dropped_header_ids.len() >= RECENT_BLOCKS_CAP;
@@ -303,28 +313,21 @@ pub(crate) fn derive_events(
             );
         }
 
-        // Peer set diff, bounded per tick. Sorted before capping so WHICH
-        // events survive a churn burst is deterministic (lowest addresses),
-        // not hash-order luck; the overflow is dropped, not deferred — the
-        // feed is a glanceable, not an audit log.
-        let now: std::collections::HashSet<String> = obs.peers.iter().cloned().collect();
-        let mut connected: Vec<&String> = now.difference(&prev.peers).collect();
-        connected.sort();
-        for addr in connected.into_iter().take(MAX_PEER_EVENTS_PER_TICK) {
-            ring.push(
-                obs.unix_ms,
-                FeedEventKind::PeerConnected { addr: addr.clone() },
-            );
+        // Format only the changes. Sort by displayed address before
+        // capping, even when numeric port order would differ. Overflow
+        // is dropped, not deferred.
+        let changes = |to: &HashSet<SocketAddr>, from: &HashSet<SocketAddr>| {
+            let mut addresses: Vec<_> = to.difference(from).map(ToString::to_string).collect();
+            addresses.sort_unstable();
+            addresses.into_iter().take(MAX_PEER_EVENTS_PER_TICK)
+        };
+        for addr in changes(&obs.peers, &prev.peers) {
+            ring.push(obs.unix_ms, FeedEventKind::PeerConnected { addr });
         }
-        let mut dropped: Vec<&String> = prev.peers.difference(&now).collect();
-        dropped.sort();
-        for addr in dropped.into_iter().take(MAX_PEER_EVENTS_PER_TICK) {
-            ring.push(
-                obs.unix_ms,
-                FeedEventKind::PeerDisconnected { addr: addr.clone() },
-            );
+        for addr in changes(&prev.peers, &obs.peers) {
+            ring.push(obs.unix_ms, FeedEventKind::PeerDisconnected { addr });
         }
-        prev.peers = now;
+        prev.peers = obs.peers;
 
         // Indexer status transition (skips the disabled=None case entirely).
         if let Some((status, detail)) = &obs.indexer_status {
@@ -382,17 +385,28 @@ pub(crate) fn derive_events(
         }
     } else {
         prev.primed = true;
-        prev.peers = obs.peers.iter().cloned().collect();
+        prev.peers = obs.peers;
         prev.indexer_status = obs.indexer_status.as_ref().map(|(s, _)| s.clone());
         // Seed the wedge key too: a node that BOOTS wedged should still
         // report it, so deliberately do NOT seed silently — leaving prev
         // empty makes the first primed tick emit the standing wedge.
         prev.sync_wedged = None;
     }
+    // A transient gap can heal without changing the tip. Compare the
+    // complete retained tail before skipping the copy and announcement scan.
+    if prev.tip_height != obs.tip_height
+        || prev.tip_id != obs.tip_id
+        || !prev.recent.iter().map(|(h, id)| (h, id)).eq(obs
+            .recent
+            .iter()
+            .take(RECENT_BLOCKS_CAP)
+            .map(|(h, id, ..)| (h, id)))
+    {
+        prev.recent = recent_tail(obs.recent);
+        prev.announced
+            .retain(|id| prev.recent.iter().any(|(_, current)| current == id));
+    }
     prev.tip_height = obs.tip_height;
-    prev.recent = recent_tail(obs.recent);
-    prev.announced
-        .retain(|id| prev.recent.iter().any(|(_, current)| current == id));
     if !obs.tip_id.is_empty() {
         prev.tip_id = obs.tip_id;
     }
@@ -553,7 +567,7 @@ mod tests {
             header_height: tip.0,
             tip_id: tip.1.to_string(),
             recent,
-            peers: peers.iter().map(|s| s.to_string()).collect(),
+            peers: peers.iter().map(|s| peer_key(s.parse().unwrap())).collect(),
             indexer_status: indexer.map(|(s, d)| (s.to_string(), d.map(|x| x.to_string()))),
             sync_wedged: None,
             shadow_diverged: None,
@@ -684,24 +698,27 @@ mod tests {
         let first = [blk(798, "a")];
         derive_events(&mut ring, &mut prev, obs((798, "a"), &first, &[], None));
         let past = [blk(799, "b"), blk(798, "a")];
-        let mut tick = obs((799, "b"), &past, &["peer"], None);
+        let mut tick = obs((799, "b"), &past, &["192.0.2.1:9030"], None);
         tick.header_height = 1_000;
         derive_events(&mut ring, &mut prev, tick);
-        assert_eq!(kinds(&ring), ["peer+:peer"]);
+        assert_eq!(kinds(&ring), ["peer+:192.0.2.1:9030"]);
         assert_eq!(prev.tip_height, 799);
 
         // The first of three new blocks falls outside the last 200.
         let crossing = [blk(802, "e"), blk(801, "d"), blk(800, "c"), blk(799, "b")];
-        let mut tick = obs((802, "e"), &crossing, &["peer"], None);
+        let mut tick = obs((802, "e"), &crossing, &["192.0.2.1:9030"], None);
         tick.header_height = 1_000;
         derive_events(&mut ring, &mut prev, tick);
-        assert_eq!(kinds(&ring), ["peer+:peer", "block:801", "block:802"]);
+        assert_eq!(
+            kinds(&ring),
+            ["peer+:192.0.2.1:9030", "block:801", "block:802"]
+        );
         assert_eq!(prev.tip_height, 802);
         // A header rollback alone does not replay the skipped blocks.
         derive_events(
             &mut ring,
             &mut prev,
-            obs((802, "e"), &crossing, &["peer"], None),
+            obs((802, "e"), &crossing, &["192.0.2.1:9030"], None),
         );
         assert_eq!(ring.latest_seq(), 3);
     }
@@ -720,12 +737,13 @@ mod tests {
         // Tip replaced at the same height WITH a matching enrichment.
         let r2 = [blk(10, "B")];
         let mut o = obs((10, "B"), &r2, &[], None);
-        o.reorg_enrichment = Some(super::super::state::ReorgEnrichment {
+        let enrichment = super::super::state::ReorgEnrichment {
             tip_id: "B".to_string(),
             returned_tx_ids: vec!["t1".into(), "t2".into()],
             returned_txs_total: 2,
             delivered_by: Some("9.9.9.9:9030".into()),
-        });
+        };
+        o.reorg_enrichment = Some(&enrichment);
         derive_events(&mut ring, &mut prev, o);
         match &ring.latest(usize::MAX)[0].kind {
             FeedEventKind::Reorg {
@@ -748,12 +766,13 @@ mod tests {
         // attaches to the new tip C's event.
         let r3 = [blk(10, "C")];
         let mut o = obs((10, "C"), &r3, &[], None);
-        o.reorg_enrichment = Some(super::super::state::ReorgEnrichment {
+        let enrichment = super::super::state::ReorgEnrichment {
             tip_id: "B".to_string(),
             returned_tx_ids: vec!["t1".into()],
             returned_txs_total: 1,
             delivered_by: None,
-        });
+        };
+        o.reorg_enrichment = Some(&enrichment);
         derive_events(&mut ring, &mut prev, o);
         match &ring.latest(usize::MAX)[1].kind {
             FeedEventKind::Reorg {
@@ -945,6 +964,39 @@ mod tests {
         assert_eq!(kinds(&ring), vec!["reorg:10", "block:11"]);
     }
 
+    #[test]
+    fn peer_key_tracks_the_displayed_ipv6_endpoint() {
+        use std::net::{Ipv6Addr, SocketAddrV6};
+        let endpoint =
+            |flow, scope| SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 9030, flow, scope));
+        assert_eq!(peer_key(endpoint(0, 1)), peer_key(endpoint(42, 1)));
+        assert_ne!(peer_key(endpoint(0, 1)), peer_key(endpoint(0, 2)));
+        assert_eq!(
+            peer_key(endpoint(42, 1)).to_string(),
+            endpoint(42, 1).to_string()
+        );
+    }
+
+    #[test]
+    fn unchanged_tip_still_updates_a_repaired_tail() {
+        let mut prev = FeedPrev::default();
+        let mut ring = EventFeedRing::new();
+        let complete = [blk(10, "X"), blk(9, "Y")];
+        derive_events(
+            &mut ring,
+            &mut prev,
+            obs((10, "X"), &complete[..1], &[], None),
+        );
+        assert_eq!(prev.recent.len(), 1);
+        derive_events(&mut ring, &mut prev, obs((10, "X"), &complete, &[], None));
+        assert_eq!(prev.recent, vec![(10, "X".to_owned()), (9, "Y".to_owned())]);
+        derive_events(
+            &mut ring,
+            &mut prev,
+            obs((10, "X"), &complete, &["192.0.2.1:9030"], None),
+        );
+        assert_eq!(kinds(&ring), ["peer+:192.0.2.1:9030"]);
+    }
     /// Peer set diffs emit deterministically (sorted) and honor the cap.
     #[test]
     fn peer_diffs_sorted_and_capped() {
@@ -953,23 +1005,35 @@ mod tests {
         derive_events(
             &mut ring,
             &mut prev,
-            obs((0, ""), &[], &["b:1", "a:1"], None),
+            obs((0, ""), &[], &["192.0.2.1:3", "192.0.2.1:1"], None),
         );
         assert!(kinds(&ring).is_empty(), "prime tick");
-        // b:1 drops; c:1 and d:1 join
+        // Port 3 drops. Port 10 sorts before port 2 on the wire.
         derive_events(
             &mut ring,
             &mut prev,
-            obs((0, ""), &[], &["a:1", "d:1", "c:1"], None),
+            obs(
+                (0, ""),
+                &[],
+                &["192.0.2.1:1", "192.0.2.1:2", "192.0.2.1:10"],
+                None,
+            ),
         );
-        assert_eq!(kinds(&ring), vec!["peer+:c:1", "peer+:d:1", "peer-:b:1"]);
+        assert_eq!(
+            kinds(&ring),
+            vec![
+                "peer+:192.0.2.1:10",
+                "peer+:192.0.2.1:2",
+                "peer-:192.0.2.1:3"
+            ]
+        );
         // a churn burst beyond the cap emits exactly MAX_PEER_EVENTS_PER_TICK
-        let many: Vec<String> = (0..40).map(|i| format!("z{i:02}:1")).collect();
+        let many: Vec<String> = (0..40).map(|i| format!("192.0.2.2:{i}")).collect();
         let many_refs: Vec<&str> = many.iter().map(|s| s.as_str()).collect();
         let before = ring.latest_seq();
         derive_events(&mut ring, &mut prev, obs((0, ""), &[], &many_refs, None));
         let emitted = (ring.latest_seq() - before) as usize;
-        // 40 connects capped at 16, plus 3 disconnects (a/c/d)
+        // 40 connects capped at 16, plus 3 disconnects
         assert_eq!(emitted, MAX_PEER_EVENTS_PER_TICK + 3);
     }
 

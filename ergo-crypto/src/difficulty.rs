@@ -1,10 +1,16 @@
 use ergo_ser::difficulty::{
-    decode_compact_bits, decode_compact_bits_signed, encode_compact_bits, normalize_difficulty,
+    compact_bits_parts, decode_compact_bits, decode_compact_bits_signed, encode_compact_bits,
+    normalize_difficulty,
 };
 use ergo_ser::header::Header;
+use k256::elliptic_curve::{
+    bigint::{Limb, NonZero},
+    Curve,
+};
+use k256::{Secp256k1, U256};
 use num_bigint::BigUint;
+use std::num::NonZeroU32;
 
-use crate::autolykos::v1::secp256k1_order;
 use crate::pow::{DifficultyError, PowError};
 
 pub use ergo_chain_spec::DifficultyParams;
@@ -21,21 +27,26 @@ const PRECISION: u64 = 1_000_000_000;
 
 /// Compute PoW target b from encoded nBits: b = q / decode_compact_bits(nBits).
 pub fn get_target(nbits: u32) -> BigUint {
-    get_target_checked(nbits).unwrap_or_default()
+    get_target_checked(nbits)
+        .map(|target| BigUint::from_bytes_le(&target.to_le_bytes()))
+        .unwrap_or_default()
 }
 
-pub(crate) fn get_target_checked(nbits: u32) -> Result<BigUint, PowError> {
-    let difficulty = decode_compact_bits_signed(nbits);
+pub(crate) fn get_target_checked(nbits: u32) -> Result<U256, PowError> {
+    let (mantissa, shift) = compact_bits_parts(nbits);
     // Deliberately distinguish the reference's division-by-zero exception from
     // a negative target's false PoW verdict, for consensus script evaluation.
     // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/pow/Autolykos2PowValidation.scala#L165-L179
-    match difficulty.sign() {
-        num_bigint::Sign::NoSign => Err(PowError::ZeroDifficulty),
-        num_bigint::Sign::Minus => Err(PowError::InvalidSolution(
+    if mantissa < 0 {
+        return Err(PowError::InvalidSolution(
             "negative difficulty from nBits".into(),
-        )),
-        num_bigint::Sign::Plus => Ok(secp256k1_order() / difficulty.into_parts().1),
+        ));
     }
+    let divisor = NonZeroU32::new(mantissa as u32).ok_or(PowError::ZeroDifficulty)?;
+    // floor(q / (m * 2^s)) = floor(q / m) >> s. The public exponent
+    // can exceed 256 bits, in which case the target is zero.
+    let (quotient, _) = Secp256k1::ORDER.div_rem_limb(NonZero::<Limb>::from_u32(divisor));
+    Ok(quotient.unbounded_shr_vartime(shift))
 }
 
 /// Get the epoch length for a height using network-specific config.
@@ -770,6 +781,39 @@ mod tests {
     fn get_target_returns_nonzero_for_valid_nbits() {
         let target = get_target(0x1a_01_76_5e);
         assert!(target > BigUint::ZERO);
+    }
+
+    #[test]
+    fn target_matches_mpi_bytes_and_biguint_division_for_every_exponent() {
+        // Build the signed magnitude from the reference's byte layout,
+        // independently of compact_bits_parts. Include short mantissas
+        // that truncate to zero and exponents wider than the group order.
+        let order = crate::autolykos::v1::secp256k1_order();
+        for size in 0..=u8::MAX {
+            for mantissa in [0u32, 1, 0xff, 0x100, 0xffff, 0x10000, 0x123456, 0x7fffff] {
+                let mut bytes = vec![0; usize::from(size)];
+                let len = bytes.len().min(3);
+                bytes[..len].copy_from_slice(&mantissa.to_be_bytes()[1..1 + len]);
+                let magnitude = BigUint::from_bytes_be(&bytes);
+                let bits = (u32::from(size) << 24) | mantissa;
+                let negative = bits | 0x0080_0000;
+                if magnitude == BigUint::ZERO {
+                    for zero in [bits, negative] {
+                        assert!(matches!(
+                            get_target_checked(zero),
+                            Err(PowError::ZeroDifficulty)
+                        ));
+                    }
+                } else {
+                    assert_eq!(get_target(bits), &order / magnitude, "{bits:#010x}");
+                    assert!(matches!(
+                        get_target_checked(negative),
+                        Err(PowError::InvalidSolution(_))
+                    ));
+                }
+                assert_eq!(get_target(negative), BigUint::ZERO);
+            }
+        }
     }
 
     #[test]

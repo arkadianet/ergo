@@ -45,8 +45,10 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 type Id = [u8; 32];
 type Result<T> = std::result::Result<T, StateError>;
+// Only new or empty stores adopt this dictionary. See docs/storage-format.md
+// for the training corpus and the measurements behind this choice.
 const BUILTIN: &[u8] = include_bytes!("mainnet.dict");
-const BUILTIN_HASH: &str = "b1f0a5b28a03848b31a7c81a116de78bad07278c5fa1885ed32f2e16d7556b24";
+const BUILTIN_HASH: &str = "950d3d32e53a56ed043640683aaffd2e726526c0e0a030eee49d454dd241c9a0";
 
 fn bad(reason: &str) -> StateError {
     StateError::DbCorruption {

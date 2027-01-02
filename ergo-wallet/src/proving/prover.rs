@@ -66,10 +66,8 @@ impl Prover {
         // Reject caller-built message amplification before cloning participants
         // or allocating distinct-token tables. This is the offline API's
         // resource policy; the consensus transaction writer remains unchanged.
-        crate::reduced_message::bytes_to_sign_bounded(
-            tx,
-            crate::reduced::MAX_REDUCED_TRANSACTION_BYTES,
-        )?;
+        let mut transaction = crate::tx_context::ReductionTransaction::new(tx);
+        transaction.checked_id()?;
         if boxes
             .iter()
             .chain(data_boxes)
@@ -101,15 +99,17 @@ impl Prover {
                     .ok_or_else(|| WalletError::TxBuild("cost overflow".into()))?,
             )?;
         }
-        let input_distinct: BTreeSet<_> = boxes
+        let input_distinct = boxes
             .iter()
-            .flat_map(|b| b.candidate.tokens.iter().map(|t| *t.token_id.as_bytes()))
-            .collect();
-        let output_distinct: BTreeSet<_> = tx
+            .flat_map(|b| b.candidate.tokens.iter().map(|t| t.token_id.as_bytes()))
+            .collect::<BTreeSet<_>>()
+            .len();
+        let output_distinct = tx
             .output_candidates
             .iter()
-            .flat_map(|b| b.tokens.iter().map(|t| *t.token_id.as_bytes()))
-            .collect();
+            .flat_map(|b| b.tokens.iter().map(|t| t.token_id.as_bytes()))
+            .collect::<BTreeSet<_>>()
+            .len();
         let token_entries = boxes
             .iter()
             .map(|b| b.candidate.tokens.len())
@@ -118,8 +118,8 @@ impl Prover {
                 .iter()
                 .map(|b| b.tokens.len())
                 .sum::<usize>()
-            + input_distinct.len()
-            + output_distinct.len();
+            + input_distinct
+            + output_distinct;
         add(
             &mut cost,
             (token_entries as u64)
@@ -128,8 +128,8 @@ impl Prover {
         )?;
         // Build and check every participant once. Each input shares these frozen
         // outputs/data/header values; only SELF and its extension change.
-        let mut owned = context.build_reduction_owned_for_tx(
-            tx,
+        let owned = context.build_reduction(
+            transaction,
             0,
             boxes,
             data_boxes,
@@ -142,12 +142,9 @@ impl Prover {
             if cost.total() >= limit {
                 return Err(WalletError::TxBuild("reduction cost limit reached".into()));
             }
-            owned.self_box = owned.inputs[idx].clone();
-            owned.self_creation_height = b.candidate.creation_height;
-            owned.extension = tx.inputs[idx].extension.values.clone();
             let sigma = ergo_sigma::reduce::reduce_ergo_tree_with_context_and_cost(
                 b.candidate.ergo_tree(),
-                &owned.as_borrowed(),
+                &owned.for_input(idx),
                 &mut cost,
             )
             .map_err(|e| {
@@ -199,8 +196,8 @@ impl Prover {
     ) -> Result<Transaction, WalletError> {
         use ergo_primitives::cost::JitCost;
         // Apply wire/depth bounds even to caller-built structures.
-        let bytes = reduced.to_bytes()?;
-        let checked = crate::ReducedTransaction::from_bytes(&bytes, self.params.block_version)?;
+        let checked =
+            crate::ReducedTransaction::from_bytes(&reduced.to_bytes()?, self.params.block_version)?;
         checked.validate_for_proving()?;
         let message = crate::reduced_message::bytes_to_sign_bounded(
             &checked.unsigned_transaction,
@@ -227,7 +224,7 @@ impl Prover {
         for (idx, (input, reduction)) in checked
             .unsigned_transaction
             .inputs
-            .iter()
+            .into_iter()
             .zip(&checked.reduced_inputs)
             .enumerate()
         {
@@ -240,12 +237,12 @@ impl Prover {
                 &reduction.sigma,
                 &self.secrets,
                 &message,
-                &hints.all_for_input(idx as u32),
+                &hints.for_proving(idx as u32),
                 &mut OsRngBackend,
             )?;
             inputs.push(Input {
                 box_id: input.box_id,
-                spending_proof: SpendingProof::new(proof, input.extension.clone())
+                spending_proof: SpendingProof::new(proof, input.extension)
                     .map_err(|e| WalletError::TxBuild(e.to_string()))?,
             });
         }
@@ -284,14 +281,15 @@ impl Prover {
         state_context: &BlockchainStateContext,
         commitments: crate::proving::hints::BoundTransactionHints,
     ) -> Result<Transaction, WalletError> {
-        let message = Self::bytes_to_sign_for_tx(unsigned_tx)?;
-        let hints = commitments.into_for_message(&message)?;
-        self.sign(
+        let prepared = Self::prepare_signing(unsigned_tx)?;
+        let hints = commitments.into_for_message(&prepared.1)?;
+        self.sign_synthetic(
             unsigned_tx,
             boxes_to_spend,
             data_boxes,
             state_context,
             &hints,
+            Some(prepared),
         )
     }
 
@@ -320,9 +318,14 @@ impl Prover {
         hints: &TransactionHintsBag,
     ) -> Result<Transaction, WalletError> {
         match context.into() {
-            crate::tx_context::ProverSigningContext::Synthetic(context) => {
-                self.sign_synthetic(unsigned_tx, boxes_to_spend, data_boxes, context, hints)
-            }
+            crate::tx_context::ProverSigningContext::Synthetic(context) => self.sign_synthetic(
+                unsigned_tx,
+                boxes_to_spend,
+                data_boxes,
+                context,
+                hints,
+                None,
+            ),
             crate::tx_context::ProverSigningContext::Explicit(context) => self.sign_reduced(
                 &self.reduce_transaction(unsigned_tx, boxes_to_spend, data_boxes, &context)?,
                 hints,
@@ -337,10 +340,9 @@ impl Prover {
         // reaching the (synthetic-context) self-verify.
         for (idx, input_box) in boxes.iter().enumerate() {
             let ergo_tree = input_box.candidate.ergo_tree();
-            let is_trivially_reducible = ergo_sigma::reduce::trivial_reduce(ergo_tree).is_ok();
-            let is_miner_reward =
-                extract_miner_reward_pubkey(input_box.candidate.ergo_tree_bytes()).is_some();
-            if !is_trivially_reducible && !is_miner_reward {
+            if ergo_sigma::reduce::trivial_reduce(ergo_tree).is_err()
+                && extract_miner_reward_pubkey(input_box.candidate.ergo_tree_bytes()).is_none()
+            {
                 return Err(WalletError::TxBuild(format!(
                     "input {idx} has an unsupported script family; \
                      only bare ProveDlog/ProveDHTuple and matured miner-reward \
@@ -359,6 +361,7 @@ impl Prover {
         data_boxes: &[ErgoBox],
         state_context: &BlockchainStateContext,
         hints: &TransactionHintsBag,
+        prepared: Option<(Transaction, Vec<u8>)>,
     ) -> Result<Transaction, WalletError> {
         if unsigned_tx.inputs.len() != boxes_to_spend.len() {
             return Err(WalletError::TxBuild(format!(
@@ -377,81 +380,37 @@ impl Prover {
 
         Self::require_context_independent_scripts(boxes_to_spend)?;
 
-        let message = Self::bytes_to_sign_for_tx(unsigned_tx)?;
-
-        // Collect all input extensions once; `build_reduction_owned`
-        // borrows the full slice for `input_extensions`.
-        let all_input_extensions: Vec<ergo_ser::input::ContextExtension> = unsigned_tx
-            .inputs
-            .iter()
-            .map(|ui| ui.extension.clone())
-            .collect();
-
-        let mut signed_inputs = Vec::with_capacity(unsigned_tx.inputs.len());
+        let (mut signed, message) = match prepared {
+            Some(prepared) => prepared,
+            None => Self::prepare_signing(unsigned_tx)?,
+        };
+        let reduction = super::reduction::SyntheticReduction::new(
+            state_context,
+            boxes_to_spend,
+            data_boxes,
+            &unsigned_tx.output_candidates,
+            |i| &unsigned_tx.inputs[i].extension,
+        );
         let _policy = ergo_sigma::policy::ScriptPolicyScope::local(
             ergo_sigma::policy::LocalScriptPolicy::STANDARD,
         );
 
-        for (idx, (unsigned_input, input_box)) in unsigned_tx
-            .inputs
-            .iter()
-            .zip(boxes_to_spend.iter())
-            .enumerate()
-        {
-            let hints_for_input = hints.all_for_input(idx as u32);
-
-            let owned_rc = state_context.build_reduction_owned(
-                input_box,
-                &unsigned_input.extension,
-                boxes_to_spend,
-                data_boxes,
-                &unsigned_tx.output_candidates,
-                &all_input_extensions,
-            );
-            let reduction_ctx = owned_rc.as_borrowed();
-
-            // Cost enforcement is handled by the bridge self-verify gate
-            // (self_verify_signed_tx), which uses chain-parity accounting.
-            // An unbounded accumulator suffices here — it will never reject.
+        for (idx, input) in signed.inputs.iter_mut().enumerate() {
+            // Legacy host self-verification handles the consensus cost budget.
             let mut reduce_cost = CostAccumulator::recording_only();
-
-            let ergo_tree = input_box.candidate.ergo_tree();
-            let residual_sigma = match ergo_sigma::reduce::trivial_reduce(ergo_tree) {
-                Ok(prop) => prop,
-                Err(ergo_sigma::reduce::ReductionError::NotTriviallyReducible)
-                | Err(ergo_sigma::reduce::ReductionError::BodyConstantNotSigmaProp(_)) => {
-                    ergo_sigma::evaluator::reduce_expr_with_cost(
-                        &ergo_tree.body,
-                        &reduction_ctx,
-                        &ergo_tree.constants,
-                        &mut reduce_cost,
-                    )
-                    .map_err(|e| WalletError::TxBuild(format!("reduce: {e:?}")))?
-                }
-                Err(e) => return Err(WalletError::TxBuild(format!("trivial_reduce: {e:?}"))),
-            };
-
-            let (proof, _prove_cost) = prove_sigma(
+            let residual_sigma = reduction.reduce(idx, &mut reduce_cost)?;
+            let (proof, _) = prove_sigma(
                 &residual_sigma,
                 &self.secrets,
                 &message,
-                &hints_for_input,
+                &hints.for_proving(idx as u32),
                 &mut OsRngBackend,
             )?;
-
-            let spending_proof = SpendingProof::new(proof, unsigned_input.extension.clone())
-                .map_err(|e| WalletError::TxBuild(format!("SpendingProof::new: {e:?}")))?;
-            signed_inputs.push(Input {
-                box_id: unsigned_input.box_id,
-                spending_proof,
-            });
+            // The canonical extension and its wire cache were constructed
+            // together before serialization. Only proof bytes change.
+            input.spending_proof.proof = proof;
         }
-
-        Ok(Transaction {
-            inputs: signed_inputs,
-            data_inputs: unsigned_tx.data_inputs.clone(),
-            output_candidates: unsigned_tx.output_candidates.clone(),
-        })
+        Ok(signed)
     }
 
     /// Compute the Fiat-Shamir message for `unsigned_tx`.
@@ -460,6 +419,13 @@ impl Prover {
     pub(crate) fn bytes_to_sign_for_tx(
         unsigned_tx: &UnsignedTransaction,
     ) -> Result<Vec<u8>, WalletError> {
+        Self::prepare_signing(unsigned_tx).map(|(_, message)| message)
+    }
+
+    /// Keep the same transaction whose zero-proof serialization is signed.
+    fn prepare_signing(
+        unsigned_tx: &UnsignedTransaction,
+    ) -> Result<(Transaction, Vec<u8>), WalletError> {
         let placeholder_tx = Transaction {
             inputs: unsigned_tx
                 .inputs
@@ -476,8 +442,9 @@ impl Prover {
             data_inputs: unsigned_tx.data_inputs.clone(),
             output_candidates: unsigned_tx.output_candidates.clone(),
         };
-        bytes_to_sign(&placeholder_tx)
-            .map_err(|e| WalletError::TxBuild(format!("bytes_to_sign: {e:?}")))
+        let message = bytes_to_sign(&placeholder_tx)
+            .map_err(|e| WalletError::TxBuild(format!("bytes_to_sign: {e:?}")))?;
+        Ok((placeholder_tx, message))
     }
 
     /// Compute the canonical Fiat-Shamir message of a signed transaction while

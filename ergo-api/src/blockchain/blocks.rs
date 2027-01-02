@@ -159,7 +159,7 @@ fn build_indexed_full_block_response(
         size,
     } = scala_block;
 
-    let header_id_hex = block_transactions.header_id.clone();
+    let header_id_hex = block_transactions.header_id;
     let bt_size = block_transactions.size;
     if state
         .indexer
@@ -171,17 +171,22 @@ fn build_indexed_full_block_response(
         return Ok(None);
     }
 
-    let mut transactions = Vec::with_capacity(block_transactions.transactions.len());
-    for stx in &block_transactions.transactions {
-        let Some(tx_id_bytes) = parse_modifier_id(&stx.id) else {
-            return Ok(None);
-        };
-        let tx_id = TxId::from_bytes(tx_id_bytes);
-        let Some(indexed_tx) = state.indexer.tx_by_id(&tx_id)? else {
-            return Ok(None);
-        };
-        transactions.push(indexed_tx);
+    // Drop the chain's parsed transactions before fetching the indexed
+    // rows. Look up only the valid prefix so a later malformed ID cannot
+    // hide an earlier index read error.
+    let count = block_transactions.transactions.len();
+    let ids = block_transactions
+        .transactions
+        .into_iter()
+        .map_while(|tx| parse_modifier_id(&tx.id).map(TxId::from_bytes))
+        .collect::<Vec<_>>();
+    let Some(transactions) = state.indexer.txs_by_ids(&ids)? else {
+        return Ok(None);
+    };
+    if ids.len() != count || transactions.len() != count {
+        return Ok(None);
     }
+    drop(ids);
     let indexed_txs =
         build_indexed_tx_responses(state, &transactions).collect::<Result<Vec<_>, _>>()?;
 

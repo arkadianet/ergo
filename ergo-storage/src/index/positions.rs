@@ -8,6 +8,9 @@ use crate::{
 use std::io::Result;
 use std::ops::Range;
 
+// Two lengths, the ID, the layout flag and three counts.
+const MIN_TX: usize = 38;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Block {
     pub head: [u8; 32],
@@ -87,7 +90,22 @@ fn small(c: &mut Cursor<'_>) -> Result<u32> {
     u32::try_from(c.var()?).map_err(|_| invalid("directory integer overflows u32"))
 }
 
-fn sum_len(lengths: impl Iterator<Item = u32>) -> Result<u32> {
+fn sum_len(lengths: impl ExactSizeIterator<Item = u32> + Clone) -> Result<u32> {
+    // Sum each length as (length - 1), then restore the count. A zero
+    // becomes u32::MAX before widening and forces the sum out of range.
+    // The u16 count bound keeps the wide sum below 2^48.
+    if lengths.len() >= 8 {
+        let count = lengths.len() as u64;
+        let total = count
+            + lengths
+                .clone()
+                .map(|n| u64::from(n.wrapping_sub(1)))
+                .sum::<u64>();
+        if let Ok(total) = u32::try_from(total) {
+            return Ok(total);
+        }
+    }
+    // Keep small lists cheap and preserve the first error on invalid ones.
     let mut sum = 0;
     for n in lengths {
         if n == 0 {
@@ -243,24 +261,40 @@ impl Block {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
-        self.sizes()?;
-        let mut b = self.head.to_vec();
+        self.encode_counted().map(|(bytes, _)| bytes)
+    }
+
+    // The directory also needs the box count checked by sizes().
+    pub(super) fn encode_counted(&self) -> Result<(Vec<u8>, u32)> {
+        let (_, boxes) = self.sizes()?;
+        // Every output has a length, every input a length and number.
+        // Skip the smaller allocations in the normal doubling sequence
+        // without a separate pass over all variable-width fields.
+        let header = self.head.len() + 3; // version, preamble length and count
+        let min = self.transactions.iter().fold(header, |n, tx| {
+            n + MIN_TX + tx.outputs.len() + 2 * tx.inputs.len()
+        });
+        let mut b = Vec::with_capacity(min.next_power_of_two());
+        b.extend_from_slice(&self.head);
         b.push(self.version);
         put_var(&mut b, u64::from(self.preamble));
         put_var(&mut b, self.transactions.len() as u64);
         for t in &self.transactions {
             t.append(&mut b);
         }
-        Ok(b)
+        Ok((b, boxes))
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Self::decode_counted(bytes).map(|(block, _)| block)
+    }
+
+    pub(super) fn decode_counted(bytes: &[u8]) -> Result<(Self, u32)> {
         let mut c = Cursor::new(bytes);
         let head = c.array()?;
         let version = c.u8()?;
         let preamble = small(&mut c)?;
-        // The shortest transaction takes 38 bytes in a directory record.
-        let count = c.size(c.left() / 38)?;
+        let count = c.size(c.left() / MIN_TX)?;
         let mut transactions = Vec::new();
         transactions
             .try_reserve_exact(count)
@@ -275,7 +309,39 @@ impl Block {
             preamble,
             transactions,
         };
-        b.sizes()?;
-        Ok(b)
+        let (_, boxes) = b.sizes()?;
+        Ok((b, boxes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_sums_match_checked_addition_and_keep_the_first_error() {
+        for n in [0, 1, 7, 8, 9, 15, 16, 17, 32, 129, u16::MAX as usize] {
+            let total = |v: &[u32]| sum_len(v.iter().copied()).map_err(|e| e.to_string());
+            let mut lengths: Vec<_> = (0..n).map(|i| 1 + (i % 509) as u32).collect();
+            assert_eq!(total(&lengths), Ok(lengths.iter().sum()));
+            lengths.fill(1);
+            if n == 0 {
+                continue;
+            }
+            lengths[n - 1] = u32::MAX - (n - 1) as u32;
+            assert_eq!(total(&lengths), Ok(u32::MAX));
+            lengths[n - 1] = 0;
+            let empty = "empty input or output in directory".to_string();
+            assert_eq!(total(&lengths), Err(empty.clone()));
+            if n >= 3 {
+                lengths[0] = u32::MAX;
+                assert_eq!(
+                    total(&lengths),
+                    Err("directory position overflow".to_string())
+                );
+                lengths[1] = 0;
+                assert_eq!(total(&lengths), Err(empty));
+            }
+        }
     }
 }

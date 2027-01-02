@@ -111,7 +111,19 @@ pub(crate) fn equal_sigma_boolean(
 }
 
 pub(crate) fn add_cost(cost: &mut CostAccumulator, opcode: u8) -> Result<(), EvalError> {
-    let delta = cost_table::opcode_cost(opcode)?.compute(0)?;
+    // Resolve the zero-item price once from the same rows as opcode_cost.
+    // Keep dynamic, unsupported and failing rows on their original error path.
+    static PRICES: std::sync::LazyLock<[Option<JitCost>; 256]> = std::sync::LazyLock::new(|| {
+        let mut prices = [None; 256];
+        for &(op, kind) in cost_table::static_rows() {
+            prices[op as usize] = kind.compute(0).ok();
+        }
+        prices
+    });
+    let delta = match PRICES[opcode as usize] {
+        Some(delta) => delta,
+        None => cost_table::opcode_cost(opcode)?.compute(0)?,
+    };
     cost.add(delta)?;
     #[cfg(feature = "cost-trace")]
     crate::cost_trace::record(
@@ -601,29 +613,21 @@ fn compare_outer(
         // `descriptors` entry): outer `MatchType`, then per-token
         // `equalDataValues` short-circuiting at the FIRST unequal token, then
         // `EQ_Coll(10,2,1)` over the number of tokens actually compared.
-        // Materialize each token as a `Tuple(Coll[Byte], Long)` and reuse the
-        // Tuple / CollBytes / Long arms, which already reproduce — with full
-        // short-circuit at every level — the per-token cost: `EQ_Tuple(4)` +
-        // token-id (`MatchType(1)` + `EQ_COA_Byte` over the compared byte
-        // prefix) + amount (`EQ_Prim(3)`, skipped by the tuple's `&&` when the
-        // id already differs). A token collection can arrive on the right as
-        // either `Tokens` or the `CollGeneric` tuple carrier (the two are
-        // bridged by `PartialEq`), so normalize both carriers.
+        // Compare two native arrays directly. A collection on the right
+        // can also arrive as boxed pairs, which still use the general walk.
         Value::Tokens(a) => {
             cost.add(JitCost::from_jit(cost_table::MATCH_TYPE))?;
-            let a = CollItems::new(token_tuple_values(a));
-            let b = match right {
-                Value::Tokens(b) => CollItems::new(token_tuple_values(b)),
-                Value::CollGeneric(b, _) | Value::CollLegacyPair(b, _, _) => b.clone(),
-                // The operands have one type; any other right
-                // carrier is unreachable. The case-2 MatchType is charged;
-                // defer the boolean to the uncosted authority.
-                _ => return equal(super::helpers::values_equal(left, right, ctx)),
-            };
-            if a.len() != b.len() {
-                return equal(Ok(false)); // Scala returns false after the lone MatchType
+            match right {
+                Value::Tokens(b) => equal(tokens_equal(a, b, cost)),
+                Value::CollGeneric(b, _) | Value::CollLegacyPair(b, _, _) => {
+                    if a.len() != b.len() {
+                        return equal(Ok(false));
+                    }
+                    let a = CollItems::new(token_tuple_values(a));
+                    Ok(Compared::Items(Unfinished::Collections(a, b.clone(), 0)))
+                }
+                _ => equal(super::helpers::values_equal(left, right, ctx)),
             }
-            Ok(Compared::Items(Unfinished::Collections(a, b, 0)))
         }
         // `equalDataValues` has no case for a function and throws.
         // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/data/DataValueComparer.scala#L409-L410
@@ -723,10 +727,39 @@ fn eq_coll_fallback(
     Ok(Compared::Items(Unfinished::Collections(a.clone(), b, 0)))
 }
 
+/// `equalColls` for two native token arrays after the outer MatchType.
+/// Keep every charge separate and in the order of the boxed-pair walk, even
+/// for a budget that runs out partway through an id or before the amount.
+fn tokens_equal(
+    a: &[([u8; 32], u64)],
+    b: &[([u8; 32], u64)],
+    cost: &mut CostAccumulator,
+) -> Result<bool, EvalError> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    let mut compared = 0;
+    let mut equal = true;
+    for ((id, amount), (other_id, other_amount)) in a.iter().zip(b) {
+        compared += 1;
+        cost.add(JitCost::from_jit(cost_table::EQ_TUPLE))?;
+        if !prim_coll_eq(cost, id, other_id, 128)? {
+            equal = false;
+            break;
+        }
+        cost.add(JitCost::from_jit(cost_table::EQ_PRIM))?;
+        if amount != other_amount {
+            equal = false;
+            break;
+        }
+    }
+    cost.add(cost_table::EQ_COLL.compute(compared)?)?;
+    Ok(equal)
+}
+
 /// Materialize a `Value::Tokens` payload as the `Coll[(Coll[Byte], Long)]`
 /// tuple view Scala's `equalColls` walks — one `Tuple(Coll[Byte], Long)` per
-/// token. Lets the token-equality cost reuse the Tuple / CollBytes / Long
-/// short-circuit arms instead of a bespoke (and previously divergent) charge.
+/// token. Used when the other side is a boxed collection.
 pub(crate) fn token_tuple_values(tokens: &[([u8; 32], u64)]) -> Vec<Value> {
     tokens
         .iter()
@@ -1220,6 +1253,38 @@ mod token_eq_tests {
         let (c, eq) = cost_eq(&base, &id_diff);
         assert!(!eq);
         assert_eq!(c, 35);
+    }
+
+    #[test]
+    fn native_token_comparison_matches_boxed_pairs_at_every_budget() {
+        let ctx = ReductionContext::minimal(500_000, 0);
+        let boxed = |ts: &[([u8; 32], u64)]| {
+            let pair = SigmaType::tuple(vec![SigmaType::coll(SigmaType::SByte), SigmaType::SLong]);
+            Value::CollGeneric(token_tuple_values(ts).into(), pair.into())
+        };
+        let compare = |a: &Value, b: &Value, limit| {
+            let mut cost = CostAccumulator::new(JitCost::from_jit(limit));
+            let result = eq_with_cost(a, b, &ctx, &mut cost).map_err(|e| format!("{e:?}"));
+            (result, cost.total(), cost.checked_peak())
+        };
+        let left = vec![tok(1, u64::MAX), tok(2, 20), tok(3, 30)];
+        for right in [
+            left.clone(),
+            vec![],
+            vec![tok(0, 1), tok(2, 20), tok(3, 30)],
+            vec![tok(1, u64::MAX), tok(2, 21), tok(3, 30)],
+            vec![tok(1, u64::MAX), tok(2, 20), tok(4, 30)],
+        ] {
+            let a = Value::Tokens(left.clone().into());
+            let b = Value::Tokens(right.clone().into());
+            let (pairs_a, pairs_b) = (boxed(&left), boxed(&right));
+            for limit in 0..=cost_eq(&pairs_a, &pairs_b).0 {
+                let expected = compare(&pairs_a, &pairs_b, limit);
+                assert_eq!(compare(&a, &b, limit), expected, "limit {limit}");
+                assert_eq!(compare(&a, &pairs_b, limit), expected, "limit {limit}");
+                assert_eq!(compare(&pairs_a, &b, limit), expected, "limit {limit}");
+            }
+        }
     }
 
     // ----- cross-carrier (CollGeneric tuple carrier vs Tokens) -----

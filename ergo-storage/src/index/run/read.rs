@@ -40,21 +40,51 @@ impl Value {
     }
 }
 
-struct Leaf {
-    first: Vec<u8>,
-    last: Vec<u8>,
+// A canonical unsigned base-128 length never needs a second byte for
+// these keys. Reject the continuation bit along with other oversize lengths.
+const _: () = assert!(MAX_KEY < 128);
+
+// A separator or reconstructed key never outlives a lookup or cursor.
+// Its encoded length is already bounded by MAX_KEY.
+#[derive(Clone)]
+struct Key {
+    bytes: [u8; MAX_KEY],
+    len: usize,
+}
+
+impl Key {
+    fn empty() -> Self {
+        Self {
+            bytes: [0; MAX_KEY],
+            len: 0,
+        }
+    }
+
+    fn replace_suffix(&mut self, prefix: usize, suffix: &[u8]) {
+        self.len = prefix + suffix.len();
+        self.bytes[prefix..self.len].copy_from_slice(suffix);
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+struct Leaf<'a> {
+    first: &'a [u8],
+    last: Key,
     count: u64,
     next: u32,
 }
 
 /// Reconstruct keys in one bounded scratch buffer. Never trust a recorded
 /// length to skip to an unrelated page, even for a value not requested.
-fn leaf(
-    page: &Page,
+fn leaf<'a>(
+    page: &'a Page,
     index: u32,
     pages: u32,
     mut visit: impl FnMut(&[u8], Value) -> Result<()>,
-) -> Result<Leaf> {
+) -> Result<Leaf<'a>> {
     let bytes = page.expect(LEAF)?;
     let mut c = Cursor::new(bytes);
     let count = u64::from(c.u16()?);
@@ -62,18 +92,21 @@ fn leaf(
         return Err(invalid("invalid leaf entry count"));
     }
     let mut next = index + 1;
-    let mut first = Vec::new();
-    let mut key = Vec::with_capacity(MAX_KEY);
+    let mut first = &[][..];
+    let mut key = Key::empty();
     for i in 0..count {
-        let prefix = c.size(key.len())?;
-        let suffix = c.blob(MAX_KEY - prefix)?;
-        if suffix.is_empty() || (prefix < key.len() && suffix[0] <= key[prefix]) {
+        let [prefix, len] = c.array::<2>()?.map(usize::from);
+        if prefix > key.len || prefix + len > MAX_KEY {
+            return Err(invalid("length exceeds storage format limit"));
+        }
+        let suffix = c.take(len)?;
+        if suffix.is_empty() || (prefix < key.len && suffix[0] <= key.bytes[prefix]) {
             return Err(invalid("unordered or noncanonical leaf key"));
         }
-        key.truncate(prefix);
-        key.extend_from_slice(suffix);
+        key.replace_suffix(prefix, suffix);
         if i == 0 {
-            first.extend_from_slice(&key);
+            // The first prefix can only be zero.
+            first = suffix;
         }
         let code = c.size(MAX_VALUE + 1)?;
         let value = if code == 0 {
@@ -92,7 +125,7 @@ fn leaf(
             next += n;
             Value::Large { first, len }
         };
-        visit(&key, value)?;
+        visit(key.as_slice(), value)?;
     }
     c.end()?;
     Ok(Leaf {
@@ -112,17 +145,53 @@ enum Target<'a> {
 struct Found {
     page: Page,
     index: u32,
-    first: Option<Vec<u8>>,
+    first: Key,
     count: u64,
     before: u64,
 }
 
 impl Found {
-    fn check(&self, l: &Leaf) -> Result<()> {
-        if l.count != self.count || self.first.as_ref().is_some_and(|f| *f != l.first) {
+    fn check(&self, l: &Leaf<'_>) -> Result<()> {
+        if l.count != self.count || (self.first.len != 0 && self.first.as_slice() != l.first) {
             return Err(invalid("leaf disagrees with its branch"));
         }
         Ok(())
+    }
+}
+
+// A root child is valid from its separator up to (but excluding) the
+// next one. A valid separator is nonempty, so the empty upper bound
+// unambiguously denotes the last child.
+struct Route {
+    first: Key,
+    upper: Key,
+    index: u32,
+    count: u64,
+    before: u64,
+}
+
+impl Route {
+    fn contains(&self, key: &[u8]) -> bool {
+        self.first.as_slice() <= key && (self.upper.len == 0 || key < self.upper.as_slice())
+    }
+}
+
+/// Point reads pinned to one immutable run for the duration of one batch.
+/// Up to four root children are retained, under 1 KiB per visited run.
+pub struct PointReader<'a> {
+    run: &'a Run,
+    routes: Vec<Route>,
+}
+
+impl PointReader<'_> {
+    pub fn get(&mut self, key: &[u8]) -> Result<Option<Record>> {
+        let target = Target::Key(key);
+        Ok(self
+            .run
+            .locate_using(target, true, || {
+                self.run.walk(target, |_| {}, Some(&mut self.routes))
+            })?
+            .1)
     }
 }
 
@@ -139,6 +208,15 @@ impl Run {
         Ok(Self { data })
     }
 
+    /// Read several keys as one operation. Reuse verified root
+    /// separators within this batch. Re-read and verify each leaf.
+    pub fn point_reader(&self) -> PointReader<'_> {
+        PointReader {
+            run: self,
+            routes: Vec::new(),
+        }
+    }
+
     pub fn header(&self) -> Header {
         self.data.header()
     }
@@ -148,18 +226,41 @@ impl Run {
     }
 
     fn descend(&self, target: Target<'_>) -> Result<Option<Found>> {
+        self.descend_with(target, |_| {})
+    }
+
+    // Report the first separator to the right of each chosen child.
+    // A second key below every such fence follows exactly the same path.
+    fn descend_with(&self, target: Target<'_>, fence: impl FnMut(&[u8])) -> Result<Option<Found>> {
+        self.walk(target, fence, None)
+    }
+
+    fn walk(
+        &self,
+        target: Target<'_>,
+        mut fence: impl FnMut(&[u8]),
+        mut routes: Option<&mut Vec<Route>>,
+    ) -> Result<Option<Found>> {
         let h = self.header();
         if h.root == 0 {
             return Ok(None);
         }
-        let mut found = Found {
-            page: self.data.read(h.root)?,
-            index: h.root,
-            first: None,
-            count: h.records,
-            before: 0,
+        let route = match (target, routes.as_deref()) {
+            (Target::Key(key), Some(known)) => known.iter().find(|r| r.contains(key)),
+            _ => None,
         };
-        for depth in 1..=MAX_DEPTH {
+        let (start, index, first, count, before) = match route {
+            Some(r) => (2, r.index, r.first.clone(), r.count, r.before),
+            None => (1, h.root, Key::empty(), h.records, 0),
+        };
+        let mut found = Found {
+            page: self.data.read(index)?,
+            index,
+            first,
+            count,
+            before,
+        };
+        for depth in start..=MAX_DEPTH {
             if found.page.kind == LEAF {
                 return Ok(Some(found));
             }
@@ -172,25 +273,35 @@ impl Run {
             let mut prev_page = 0;
             let mut at = found.before;
             let mut chosen = None;
+            let mut right = None;
             for i in 0..n {
-                let key = c.blob(MAX_KEY)?;
+                let len = usize::from(c.u8()?);
+                if len > MAX_KEY {
+                    return Err(invalid("length exceeds storage format limit"));
+                }
+                let key = c.take(len)?;
                 let index = c.u32()?;
                 let count = c.u64()?;
                 if key <= previous
                     || index <= prev_page
                     || index >= found.index
                     || count == 0
-                    || (i == 0 && found.first.as_ref().is_some_and(|k| k != key))
+                    || (i == 0 && found.first.len != 0 && found.first.as_slice() != key)
                 {
                     return Err(invalid("invalid index branch entry"));
                 }
+                // Keys and child ranks increase strictly. After crossing
+                // the target, keep validating without comparing it again.
                 if i == 0
-                    || match target {
-                        Target::Key(k) => key <= k,
-                        Target::Rank(r) => at <= r,
-                    }
+                    || (right.is_none()
+                        && match target {
+                            Target::Key(k) => key <= k,
+                            Target::Rank(r) => at <= r,
+                        })
                 {
                     chosen = Some((key, index, count, at));
+                } else if right.is_none() {
+                    right = Some(key);
                 }
                 previous = key;
                 prev_page = index;
@@ -202,36 +313,68 @@ impl Run {
             if at - found.before != found.count {
                 return Err(invalid("wrong branch subtree count"));
             }
+            if let Some(key) = right {
+                fence(key);
+            }
             let (key, index, count, before) = chosen.expect("nonempty branch");
-            found = Found {
-                page: self.data.read(index)?,
-                index,
-                first: Some(key.to_vec()),
-                count,
-                before,
-            };
+            found.first.replace_suffix(0, key);
+            if depth == 1 {
+                if let Some(entries) = routes.take().filter(|v| v.len() < 4) {
+                    let mut upper = Key::empty();
+                    if let Some(high) = right {
+                        upper.replace_suffix(0, high);
+                    }
+                    entries.push(Route {
+                        first: found.first.clone(),
+                        upper,
+                        index,
+                        count,
+                        before,
+                    });
+                }
+            }
+            self.data.reload(index, &mut found.page)?;
+            found.index = index;
+            found.count = count;
+            found.before = before;
         }
         Err(invalid("index branch depth limit exceeded"))
     }
 
     fn locate(&self, target: Target<'_>, load: bool) -> Result<(u64, Option<Record>)> {
-        let Some(found) = self.descend(target)? else {
+        self.locate_using(target, load, || self.descend(target))
+    }
+
+    fn locate_using(
+        &self,
+        target: Target<'_>,
+        load: bool,
+        seek: impl FnOnce() -> Result<Option<Found>>,
+    ) -> Result<(u64, Option<Record>)> {
+        let Some(found) = seek()? else {
             return Ok((0, None));
         };
         let mut rank = found.before;
         let mut matched = None;
+        let mut passed = false;
         let l = leaf(&found.page, found.index, self.pages(), |key, value| {
+            if passed {
+                return Ok(());
+            }
             let order = match target {
                 Target::Key(k) => key.cmp(k),
                 Target::Rank(r) => rank.cmp(&r),
             };
             if order.is_lt() {
                 rank += 1;
-            } else if order.is_eq() && matched.is_none() && load {
-                matched = Some(Record {
-                    key: key.to_vec(),
-                    value: value.load(&self.data, &found.page)?,
-                });
+            } else {
+                passed = true;
+                if order.is_eq() && load {
+                    matched = Some(Record {
+                        key: key.to_vec(),
+                        value: value.load(&self.data, &found.page)?,
+                    });
+                }
             }
             Ok(())
         })?;
@@ -244,9 +387,121 @@ impl Run {
         Ok(self.locate(Target::Key(key), true)?.1)
     }
 
+    /// Visit matches in nondecreasing key order, including duplicate requests
+    /// and deletions. Missing keys are skipped. As with `inspect`, use the
+    /// results only after the full operation succeeds.
+    pub fn visit_sorted<K: AsRef<[u8]>>(
+        &self,
+        mut keys: &[K],
+        mut visit: impl FnMut(&K, Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
+        if !keys.is_sorted_by(|a, b| a.as_ref() <= b.as_ref()) {
+            return Err(invalid("unsorted index lookup"));
+        }
+        while let Some(first) = keys.first() {
+            // Every key below all of these separators takes the same path.
+            let mut n = keys.len();
+            let Some(found) = self.descend_with(Target::Key(first.as_ref()), |right| {
+                n = 1 + keys[1..n].partition_point(|k| k.as_ref() < right);
+            })?
+            else {
+                break;
+            };
+            let (mut requests, rest) = keys.split_at(n);
+            let l = leaf(&found.page, found.index, self.pages(), |key, value| {
+                while requests.first().is_some_and(|k| k.as_ref() < key) {
+                    requests = &requests[1..];
+                }
+                if requests.first().is_some_and(|k| k.as_ref() == key) {
+                    let overflow;
+                    let bytes = match value {
+                        Value::Inline(range) => Some(&found.page.bytes()[range]),
+                        Value::Deleted => None,
+                        Value::Large { .. } => {
+                            overflow = value.load(&self.data, &found.page)?;
+                            overflow.as_deref()
+                        }
+                    };
+                    while let Some(k) = requests.first().filter(|k| k.as_ref() == key) {
+                        visit(k, bytes)?;
+                        requests = &requests[1..];
+                    }
+                }
+                Ok(())
+            })?;
+            found.check(&l)?;
+            keys = rest;
+        }
+        Ok(())
+    }
+
     /// Number of entries strictly below a lexicographic key.
     pub fn before(&self, key: &[u8]) -> Result<u64> {
         Ok(self.locate(Target::Key(key), false)?.0)
+    }
+
+    /// Physical ranks of the half-open interval [lo, hi). Most index
+    /// prefixes fit in one leaf, including prefixes with no matches.
+    /// Check the whole leaf and its branch even when both bounds coincide.
+    pub fn bounds(&self, lo: &[u8], hi: &[u8]) -> Result<Range<u64>> {
+        self.interval(lo, hi, |_, _| {}, |_| {})
+    }
+
+    /// All rows in [lo, hi), in physical key order or its reverse. When
+    /// both keys land on the same leaf, keep the checked page and its
+    /// matching entries. Overflow values are still loaded on demand.
+    pub fn between(&self, lo: &[u8], hi: &[u8], descending: bool) -> Result<Ranked<'_>> {
+        let mut rows = self.ranks(0..0, descending)?;
+        rows.range = self.interval(
+            lo,
+            hi,
+            |key, value| rows.queue.push_back((key.to_vec(), value)),
+            |page| rows.page = Some(page),
+        )?;
+        Ok(rows)
+    }
+
+    fn interval(
+        &self,
+        lo: &[u8],
+        hi: &[u8],
+        mut keep: impl FnMut(&[u8], Value),
+        keep_page: impl FnOnce(Page),
+    ) -> Result<Range<u64>> {
+        if hi < lo {
+            return Err(invalid("inverted key bounds"));
+        }
+        let mut together = true;
+        let Some(found) = self.descend_with(Target::Key(lo), |key| together &= hi < key)? else {
+            return Ok(0..0);
+        };
+        let mut start = 0;
+        let mut end = 0;
+        let l = leaf(&found.page, found.index, self.pages(), |key, value| {
+            if key < lo {
+                start += 1;
+                end += 1;
+            } else if together && key < hi {
+                end += 1;
+                keep(key, value);
+            }
+            Ok(())
+        })?;
+        found.check(&l)?;
+        let start = found.before + start;
+        let end = if together {
+            let end = found.before + end;
+            if start < end {
+                keep_page(found.page);
+            }
+            end
+        } else {
+            self.before(hi)?
+        };
+        if end < start {
+            return Err(invalid("inverted history bounds"));
+        }
+        Ok(start..end)
     }
 
     pub fn at(&self, rank: u64) -> Result<Option<Record>> {
@@ -284,7 +539,7 @@ impl Run {
             queue: VecDeque::new(),
             next: 0,
             remaining: 0,
-            last: vec![],
+            last: Key::empty(),
         };
         if let Some(found) = self.descend(Target::Key(key))? {
             let mut remaining = self.header().records - found.before;
@@ -315,16 +570,16 @@ impl Run {
         let mut count = 0;
         let mut index = 1;
         let mut children = Vec::new();
-        let mut previous = Vec::new();
+        let mut previous = Key::empty();
         let mut used = 0;
         while count < self.header().records {
             let page = self.data.read(index)?;
             let mut first = true;
             let l = leaf(&page, index, self.pages(), |key, value| {
                 if first
-                    && !previous.is_empty()
+                    && previous.len != 0
                     && (key <= previous.as_slice()
-                        || used + leaf_cost(&previous, key, value.code()) <= PAYLOAD)
+                        || used + leaf_cost(previous.as_slice(), key, value.code()) <= PAYLOAD)
                 {
                     return Err(invalid("unordered or prematurely split index leaf"));
                 }
@@ -335,7 +590,7 @@ impl Run {
                 })
             })?;
             children.push(Child {
-                key: l.first,
+                key: l.first.to_vec(),
                 page: index,
                 count: l.count,
             });
@@ -367,7 +622,7 @@ pub struct Records<'a> {
     queue: VecDeque<(Vec<u8>, Value)>,
     next: u32,
     remaining: u64,
-    last: Vec<u8>,
+    last: Key,
 }
 
 impl Records<'_> {
@@ -378,7 +633,7 @@ impl Records<'_> {
                 self.queue.push_back((k.to_vec(), v));
                 Ok(())
             })?;
-            if l.first <= self.last || l.count > self.remaining {
+            if l.first <= self.last.as_slice() || l.count > self.remaining {
                 return Err(invalid("invalid leaf sequence"));
             }
             self.next = l.next;
@@ -420,6 +675,11 @@ pub struct Ranked<'a> {
 }
 
 impl Ranked<'_> {
+    /// Whether all rows in this interval have been consumed.
+    pub fn is_empty(&self) -> bool {
+        self.range.is_empty()
+    }
+
     fn read_one(&mut self) -> Result<Record> {
         if self.queue.is_empty() {
             let rank = if self.descending {
@@ -442,6 +702,17 @@ impl Ranked<'_> {
                 Ok(())
             })?;
             found.check(&l)?;
+            // Within each page leaf() checked consecutive keys. When
+            // crossing a page we enter at its first or last rank.
+            if self.last.as_deref().is_some_and(|last| {
+                if self.descending {
+                    last <= l.last.as_slice()
+                } else {
+                    last >= l.first
+                }
+            }) {
+                return Err(invalid("out-of-order ranked entries"));
+            }
             self.page = Some(found.page);
         }
         let pair = if self.descending {
@@ -452,16 +723,9 @@ impl Ranked<'_> {
             self.queue.pop_front()
         };
         let (key, value) = pair.ok_or_else(|| invalid("missing ranked entry"))?;
-        if self.last.as_ref().is_some_and(|last| {
-            if self.descending {
-                last <= &key
-            } else {
-                last >= &key
-            }
-        }) {
-            return Err(invalid("out-of-order ranked entries"));
+        if self.queue.is_empty() && !self.range.is_empty() {
+            self.last = Some(key.clone());
         }
-        self.last = Some(key.clone());
         let value = value.load(&self.run.data, self.page.as_ref().expect("current leaf"))?;
         Ok(Record { key, value })
     }

@@ -20,6 +20,7 @@ use super::{
     IndexedErgoBoxResponse, SpendingProofEntry,
 };
 use crate::compat::types::ScalaFullBlock;
+use crate::types::hex32;
 
 /// JSON wire shape for `IndexedErgoTransaction` per `openapi.yaml`. All
 /// fields are `required` per the schema, so none of the `Option` fields
@@ -124,18 +125,20 @@ pub(crate) fn build_indexed_tx_responses<'a>(
         }
         let (batch, rest) = remaining.split_at(count);
         remaining = rest;
-        Some(batch)
+        Some((batch, size))
     })
-    .flat_map(move |batch| {
+    .flat_map(move |(batch, size)| {
         let rows = (|| {
-            let numbers = batch
+            let mut numbers = Vec::with_capacity(size);
+            for &n in batch
                 .iter()
                 .flat_map(|tx| tx.input_nums.iter().chain(&tx.output_nums))
-                .map(|&n| {
+            {
+                numbers.push(
                     u64::try_from(n)
-                        .map_err(|_| IndexerReadError::new(format!("negative box index {n}")))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+                        .map_err(|_| IndexerReadError::new(format!("negative box index {n}")))?,
+                );
+            }
             let rows = state.indexer.transaction_boxes(&numbers)?;
             if rows.len() != numbers.len() {
                 return Err(IndexerReadError::new("incomplete transaction box batch"));
@@ -182,7 +185,7 @@ fn render_transaction(
         .data_inputs
         .iter()
         .map(|id| DataInputEntry {
-            box_id: hex::encode(id.as_bytes()),
+            box_id: hex32(id.as_bytes()),
         })
         .collect();
 
@@ -194,7 +197,7 @@ fn render_transaction(
     // The index follows the applied chain. The best header there can already be
     // of another branch, whose blocks are still to come.
     let block_id = if let Some(id) = pinned {
-        hex::encode(id.as_bytes())
+        hex32(id.as_bytes())
     } else {
         match super::applied_id(chain.as_ref(), height_u32) {
             Ok(applied) => applied,
@@ -207,30 +210,25 @@ fn render_transaction(
         format!("header {block_id} missing despite indexed tx at height {height_u32}")
     })?;
 
-    let mut boxes = |numbers: &[i64], role: BoxRole| {
-        numbers
-            .iter()
-            .enumerate()
-            .map(|(place, &number)| {
-                match rows
-                    .next()
-                    .ok_or_else(|| "incomplete transaction box batch".to_string())?
-                {
-                    Some(record) => build_indexed_box_response(state.network, &record),
-                    None => chain
-                        .try_full_block_by_id(&block_id)
-                        .map_err(|error| error.to_string())?
-                        .and_then(|block| {
-                            box_of_block(state.network, &block, tx, role, place, number)
-                        })
-                        .ok_or_else(|| {
-                            format!(
-                                "{role:?} box at global index {number} cannot be read by this node"
-                            )
-                        }),
-                }
-            })
-            .collect::<Result<Vec<_>, String>>()
+    let mut boxes = |numbers: &[i64], role: BoxRole| -> Result<_, String> {
+        let mut replies = Vec::with_capacity(numbers.len());
+        for (place, &number) in numbers.iter().enumerate() {
+            let reply = match rows
+                .next()
+                .ok_or_else(|| "incomplete transaction box batch".to_string())?
+            {
+                Some(record) => build_indexed_box_response(state.network, &record),
+                None => chain
+                    .try_full_block_by_id(&block_id)
+                    .map_err(|error| error.to_string())?
+                    .and_then(|block| box_of_block(state.network, &block, tx, role, place, number))
+                    .ok_or_else(|| {
+                        format!("{role:?} box at global index {number} cannot be read by this node")
+                    }),
+            }?;
+            replies.push(reply);
+        }
+        Ok(replies)
     };
     let inputs = boxes(&tx.input_nums, BoxRole::Input)?;
     let outputs = boxes(&tx.output_nums, BoxRole::Output)?;
@@ -249,7 +247,7 @@ fn render_transaction(
     let num_confirmations = raw_confirmations.max(0).min(i32::MAX as i64) as i32;
 
     Ok(IndexedErgoTransactionResponse {
-        id: hex::encode(tx.id.as_bytes()),
+        id: hex32(tx.id.as_bytes()),
         inputs,
         data_inputs,
         outputs,
@@ -281,7 +279,7 @@ fn box_of_block(
     global_index: i64,
 ) -> Option<IndexedErgoBoxResponse> {
     let transactions = &block.block_transactions.transactions;
-    let tx_id = hex::encode(tx.id.as_bytes());
+    let tx_id = hex32(tx.id.as_bytes());
     let this = transactions.iter().find(|shown| shown.id == tx_id)?;
     let box_id = match role {
         BoxRole::Input => &this.inputs.get(place)?.box_id,

@@ -39,7 +39,8 @@ enum Answer {
 }
 
 impl Answer {
-    fn cover(&mut self, part: &Part, frame: &ReadFrame, q: &Request) -> Result<()> {
+    fn cover(&mut self, slot: usize, frame: &ReadFrame, q: &Request) -> Result<()> {
+        let part = &frame.parts()[slot];
         let end = part.offset + part.length;
         let assembly = match self {
             Self::Legacy if part.offset == 0 && part.section.length <= 64 << 20 => {
@@ -62,7 +63,7 @@ impl Answer {
                 let wanted = q.range.clone().unwrap_or(0..part.section.length);
                 *assembly = Some(decode(Assembly::new(part.section, wanted, 64 << 20))?);
             }
-            decode(assembly.as_mut().expect("created above").add(f))?;
+            decode(assembly.as_mut().expect("created above").add_at(f, slot))?;
         }
         Ok(())
     }
@@ -95,7 +96,35 @@ enum Mode {
 
 enum Source {
     Id(Section),
-    Height(Applied, u32),
+    // The frame map already owns the physical location.
+    Height {
+        stream: Stream,
+        first: u32,
+        last: u32,
+        height: u32,
+    },
+}
+
+// A frame may have many short sections. Rule out unrelated IDs by
+// the first four bytes and check the full ID on a prefix match.
+fn locate(parts: &[Part], id: &Id) -> Option<usize> {
+    parts.iter().position(|p| {
+        let key = &p.section.id;
+        key[..4] == id[..4] && key == id
+    })
+}
+
+// Open each table at most once per group of requests. Keep a missing
+// table distinct from a failed open, including on a write transaction.
+fn table_once<T>(
+    slot: &mut Option<Option<T>>,
+    open: impl FnOnce() -> Result<Option<T>>,
+) -> Result<Option<&T>> {
+    let table = match slot {
+        Some(table) => table,
+        None => slot.insert(open()?),
+    };
+    Ok(table.as_ref())
 }
 
 impl BlockFiles {
@@ -129,27 +158,44 @@ impl BlockFiles {
 
     fn resolve(&self, tx: &impl Tables, queries: &[Request], mode: Mode) -> Result<Vec<Answer>> {
         let mut answers: Vec<_> = queries.iter().map(|_| Answer::default()).collect();
-        let mut frames: BTreeMap<Location, Vec<(usize, Source)>> = BTreeMap::new();
+        let mut frames: BTreeMap<Location, Vec<(Range<usize>, Source)>> = BTreeMap::new();
         let mut rows = BTreeMap::new();
+        let mut ids = None;
+        let mut heights = None;
+        let mut applied = None;
+        let mut tag = crate::store::sections::tag_reader(tx);
         let removed = prune::intervals(tx)?;
         let hidden = |height| removed.iter().any(|r| r.contains(&height));
-        for (i, q) in queries.iter().enumerate() {
-            match catalog::by_id(tx, &q.id)? {
-                Some(ById::Deleted) => answers[i] = Answer::Deleted,
+        // A transaction page often needs many pieces of one section.
+        // Resolve its catalogue entry once in this snapshot. Each piece
+        // still checks its own range, assembly and complete coverage.
+        let mut start = 0;
+        for group in queries.chunk_by(|a, b| a.id == b.id && a.expected == b.expected) {
+            let slots = start..start + group.len();
+            start = slots.end;
+            let q = &group[0];
+            let by_id = table_once(&mut ids, || tx.table(catalog::BY_ID))?;
+            match catalog::by_id_in(by_id, &q.id)? {
+                Some(ById::Deleted) => answers[slots].fill_with(|| Answer::Deleted),
                 Some(ById::Present {
                     section,
                     frames: refs,
                 }) => {
                     if hidden(section.height) {
-                        answers[i] = Answer::Deleted;
+                        answers[slots].fill_with(|| Answer::Deleted);
                         continue;
                     }
                     for at in refs {
-                        frames.entry(at).or_default().push((i, Source::Id(section)));
+                        frames
+                            .entry(at)
+                            .or_default()
+                            .push((slots.clone(), Source::Id(section)));
                     }
                 }
                 None => {
-                    let Some(heights) = tx.table(SECTION_HEIGHT_INDEX)? else {
+                    let Some(heights) =
+                        table_once(&mut heights, || tx.table(SECTION_HEIGHT_INDEX))?
+                    else {
                         continue;
                     };
                     let Some(h) = heights.get(q.id.as_slice())? else {
@@ -160,7 +206,7 @@ impl BlockFiles {
                         continue;
                     }
                     if hidden(height) {
-                        answers[i] = Answer::Deleted;
+                        answers[slots].fill_with(|| Answer::Deleted);
                         continue;
                     }
                     if q.expected.is_some_and(|(expected, _)| expected != height) {
@@ -168,7 +214,7 @@ impl BlockFiles {
                     }
                     let known = match q.expected {
                         Some((_, kind)) => Some(kind),
-                        None => crate::store::sections::tag_of(tx, &q.id)?,
+                        None => tag(&q.id)?,
                     };
                     for stream in [Stream::Body, Stream::Proof] {
                         if let Some(kind @ (102 | 104 | 108)) = known {
@@ -179,19 +225,27 @@ impl BlockFiles {
                         let entries = match rows.entry((stream, height)) {
                             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                             std::collections::btree_map::Entry::Vacant(e) => {
-                                e.insert(catalog::at_height(tx, stream, height)?)
+                                let catalog =
+                                    table_once(&mut applied, || tx.table(catalog::FRAMES))?;
+                                e.insert(catalog::at_height_in(catalog, stream, height)?)
                             }
                         };
                         for row in entries {
-                            frames
-                                .entry(row.at)
-                                .or_default()
-                                .push((i, Source::Height(*row, height)));
+                            frames.entry(row.at).or_default().push((
+                                slots.clone(),
+                                Source::Height {
+                                    stream: row.stream,
+                                    first: row.first,
+                                    last: row.last,
+                                    height,
+                                },
+                            ));
                         }
                     }
                 }
             }
         }
+        drop((ids, heights, applied, tag, rows));
         if !frames.is_empty() {
             let mut decoder = match mode {
                 Mode::Presence => None,
@@ -206,12 +260,12 @@ impl BlockFiles {
                 // writer itself. Only enqueue a hint here. Maintenance
                 // must recheck a current reference before any repair.
                 let damage = |info: FileInfo, e: &std::io::Error| {
-                    let (i, source) = &targets[0];
+                    let (slots, source) = &targets[0];
                     let height = match source {
                         Source::Id(s) => s.height,
-                        Source::Height(_, h) => *h,
+                        Source::Height { height, .. } => *height,
                     };
-                    self.note_damage(at, info, height, queries[*i].id, e);
+                    self.note_damage(at, info, height, queries[slots.start].id, e);
                 };
                 if file.as_ref().is_none_or(|(num, _, _)| *num != at.number) {
                     let info = catalog::info(tx, at.number)?;
@@ -229,19 +283,23 @@ impl BlockFiles {
                         .read(*info, at, decoder, true)
                         .map(ReadFrame::Decoded),
                     Some((decoder, false)) => reader.read_if(*info, at, decoder, |parts| {
-                        targets.iter().any(|(i, _)| {
-                            let q = &queries[*i];
-                            let Some(r) = &q.range else {
+                        targets.iter().any(|(slots, _)| {
+                            let group = &queries[slots.clone()];
+                            if group[0].range.is_none() {
                                 return true;
-                            };
-                            // An empty range still needs proof that a section
-                            // exists. Assembly validates both bounds.
-                            r.is_empty()
-                                || parts.iter().any(|p| {
-                                    p.section.id == q.id
-                                        && p.offset < r.end
-                                        && r.start < p.offset + p.length
+                            }
+                            // One checked part per section ID. All ranges in
+                            // this group ask for that same part, if present.
+                            let part = locate(parts, &group[0].id).map(|i| &parts[i]);
+                            group.iter().any(|q| {
+                                // Empty ranges still require proof of existence.
+                                q.range.as_ref().is_none_or(|r| {
+                                    r.is_empty()
+                                        || part.is_some_and(|p| {
+                                            p.offset < r.end && r.start < p.offset + p.length
+                                        })
                                 })
+                            })
                         })
                     }),
                     None => reader.read_parts(*info, at).map(ReadFrame::Parts),
@@ -251,21 +309,27 @@ impl BlockFiles {
                 let parts = frame.parts();
                 let low = parts.iter().map(|p| p.section.height).min().unwrap();
                 let high = parts.iter().map(|p| p.section.height).max().unwrap();
-                for (i, source) in targets {
-                    let q = &queries[i];
-                    let found = parts.iter().find(|p| p.section.id == q.id);
+                for (slots, source) in targets {
+                    let q = &queries[slots.start];
+                    let found = locate(parts, &q.id);
                     let section = match source {
                         Source::Id(s) => {
-                            if found.is_none_or(|part| part.section != s) {
+                            if found.is_none_or(|slot| parts[slot].section != s) {
                                 return Err(bad("by-ID reference does not name this section"));
                             }
                             s
                         }
-                        Source::Height(row, height) => {
-                            if row.stream != info.stream || low > row.first || high < row.last {
+                        Source::Height {
+                            stream,
+                            first,
+                            last,
+                            height,
+                        } => {
+                            if stream != info.stream || low > first || high < last {
                                 return Err(bad("applied row outside physical frame interval"));
                             }
-                            let Some(p) = found else { continue };
+                            let Some(slot) = found else { continue };
+                            let p = &parts[slot];
                             if p.section.height != height || p.section.kind == 0 {
                                 return Err(bad("wrong applied section height or kind"));
                             }
@@ -277,7 +341,10 @@ impl BlockFiles {
                     {
                         return Err(bad("block does not own requested section"));
                     }
-                    answers[i].cover(found.expect("checked by source"), &frame, q)?;
+                    let slot = found.expect("checked by source");
+                    for i in slots {
+                        answers[i].cover(slot, &frame, &queries[i])?;
+                    }
                 }
             }
         }

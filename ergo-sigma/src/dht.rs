@@ -2,13 +2,14 @@
 // 0x05 included, is refused as by Scala's `GroupElementSerializer` (#683).
 use ergo_crypto::group_element::decode_point;
 use k256::elliptic_curve::ops::LinearCombination;
-use k256::elliptic_curve::PrimeField;
 use k256::{ProjectivePoint, Scalar};
-use num_bigint::BigUint;
 use thiserror::Error;
 
 use super::{GROUP_SIZE, SOUNDNESS_BYTES};
-use crate::blake2b256;
+use crate::leaf::{
+    bytes_to_scalar, challenge_matches, challenge_to_scalar, hash_leaf, point_to_bytes, Challenge,
+};
+use ergo_primitives::digest::Blake2b256;
 
 /// Failure modes for [`verify_dht`] / `compute_dht_commitment`.
 #[derive(Debug, Error)]
@@ -64,40 +65,22 @@ pub fn verify_dht(
         });
     }
 
-    let challenge = &proof_bytes[..SOUNDNESS_BYTES];
-    let z_bytes = &proof_bytes[SOUNDNESS_BYTES..SOUNDNESS_BYTES + GROUP_SIZE];
-
-    let g = decode_point(g_bytes).ok_or(DhtError::InvalidPoint { which: "g" })?;
-    let h = decode_point(h_bytes).ok_or(DhtError::InvalidPoint { which: "h" })?;
-    let u = decode_point(u_bytes).ok_or(DhtError::InvalidPoint { which: "u" })?;
-    let v = decode_point(v_bytes).ok_or(DhtError::InvalidPoint { which: "v" })?;
-
-    let z_scalar = bytes_to_scalar(z_bytes).ok_or(DhtError::InvalidResponse)?;
-    let e_scalar = challenge_to_scalar(challenge);
-
-    // a = g^z * u^(-e)
-    let commitment_a = dht_commitment(&g, &u, &e_scalar, &z_scalar);
-    // b = h^z * v^(-e)
-    let commitment_b = dht_commitment(&h, &v, &e_scalar, &z_scalar);
-
-    let a_bytes = point_to_bytes(&commitment_a);
-    let b_bytes = point_to_bytes(&commitment_b);
-
-    // Commitment bytes = a(33) ++ b(33) = 66 bytes
-    let mut commitment_bytes = Vec::with_capacity(66);
-    commitment_bytes.extend_from_slice(&a_bytes);
-    commitment_bytes.extend_from_slice(&b_bytes);
-
-    let fs_bytes =
-        fiat_shamir_dht_leaf_bytes(g_bytes, h_bytes, u_bytes, v_bytes, &commitment_bytes);
-
-    let mut hash_input = Vec::with_capacity(fs_bytes.len() + message.len());
-    hash_input.extend_from_slice(&fs_bytes);
-    hash_input.extend_from_slice(message);
-    let hash = blake2b256(&hash_input);
-    let expected_challenge = &hash[..SOUNDNESS_BYTES];
-
-    if challenge == expected_challenge {
+    let (challenge, rest) = proof_bytes.split_first_chunk::<SOUNDNESS_BYTES>().unwrap();
+    let commitment = compute_dht_commitment(
+        g_bytes,
+        h_bytes,
+        u_bytes,
+        v_bytes,
+        challenge,
+        &rest[..GROUP_SIZE],
+    )?;
+    let mut hash = Blake2b256::default();
+    hash_leaf(
+        &mut hash,
+        &dht_tree_bytes(g_bytes, h_bytes, u_bytes, v_bytes),
+        &commitment,
+    );
+    if challenge_matches(hash, message, challenge) {
         Ok(())
     } else {
         Err(DhtError::ChallengeMismatch)
@@ -112,9 +95,9 @@ pub(crate) fn compute_dht_commitment(
     h_bytes: &[u8; 33],
     u_bytes: &[u8; 33],
     v_bytes: &[u8; 33],
-    challenge: &[u8],
+    challenge: &Challenge,
     z_bytes: &[u8],
-) -> Result<Vec<u8>, DhtError> {
+) -> Result<[u8; 66], DhtError> {
     let g = decode_point(g_bytes).ok_or(DhtError::InvalidPoint { which: "g" })?;
     let h = decode_point(h_bytes).ok_or(DhtError::InvalidPoint { which: "h" })?;
     let u = decode_point(u_bytes).ok_or(DhtError::InvalidPoint { which: "u" })?;
@@ -125,9 +108,9 @@ pub(crate) fn compute_dht_commitment(
     let a = dht_commitment(&g, &u, &e_scalar, &z_scalar);
     let b = dht_commitment(&h, &v, &e_scalar, &z_scalar);
 
-    let mut commitment = Vec::with_capacity(66);
-    commitment.extend_from_slice(&point_to_bytes(&a));
-    commitment.extend_from_slice(&point_to_bytes(&b));
+    let mut commitment = [0; 66];
+    commitment[..33].copy_from_slice(&point_to_bytes(&a));
+    commitment[33..].copy_from_slice(&point_to_bytes(&b));
     Ok(commitment)
 }
 
@@ -143,26 +126,6 @@ fn dht_commitment(
     ProjectivePoint::lincomb_vartime(&[(*base, *z), (*public, -*e)])
 }
 
-/// Build Fiat-Shamir leaf bytes for ProveDHTuple.
-fn fiat_shamir_dht_leaf_bytes(
-    g: &[u8; 33],
-    h: &[u8; 33],
-    u: &[u8; 33],
-    v: &[u8; 33],
-    commitment_bytes: &[u8],
-) -> Vec<u8> {
-    const LEAF_PREFIX: u8 = 1;
-    let prop_bytes = build_prove_dht_ergo_tree(g, h, u, v);
-
-    let mut result = Vec::with_capacity(1 + 2 + prop_bytes.len() + 2 + commitment_bytes.len());
-    result.push(LEAF_PREFIX);
-    result.extend_from_slice(&(prop_bytes.len() as i16).to_be_bytes());
-    result.extend_from_slice(&prop_bytes);
-    result.extend_from_slice(&(commitment_bytes.len() as i16).to_be_bytes());
-    result.extend_from_slice(commitment_bytes);
-    result
-}
-
 /// Build ErgoTree bytes for ProveDHTuple(g,h,u,v) with constant segregation.
 pub fn build_prove_dht_ergo_tree(
     g: &[u8; 33],
@@ -170,61 +133,29 @@ pub fn build_prove_dht_ergo_tree(
     u: &[u8; 33],
     v: &[u8; 33],
 ) -> Vec<u8> {
-    // header=0x10 (v0 + segregation), count=1
-    // Constant: type=0x08 (SSigmaProp), value=SigmaBoolean(ProveDHTuple)
-    // ProveDHTuple tag=0xCE, then g(33) h(33) u(33) v(33)
-    // Body: ConstantPlaceholder(0) = 0x73 0x00
-    let mut bytes = Vec::with_capacity(1 + 1 + 1 + 1 + 4 * 33 + 2);
-    bytes.push(0x10); // header
-    bytes.push(1); // 1 constant
-    bytes.push(0x08); // SSigmaProp
-    bytes.push(0xCE); // ProveDHTuple tag
-    bytes.extend_from_slice(g);
-    bytes.extend_from_slice(h);
-    bytes.extend_from_slice(u);
-    bytes.extend_from_slice(v);
-    bytes.push(0x73); // ConstantPlaceholder opcode
-    bytes.push(0x00); // index 0
-    bytes
+    dht_tree_bytes(g, h, u, v).to_vec()
 }
 
-fn point_to_bytes(point: &ProjectivePoint) -> [u8; 33] {
-    use k256::elliptic_curve::group::GroupEncoding;
-    point.to_affine().to_bytes().into()
-}
-
-fn bytes_to_scalar(bytes: &[u8]) -> Option<Scalar> {
-    let mut padded = [0u8; 32];
-    if bytes.len() > 32 {
-        return None;
+pub(crate) fn dht_tree_bytes(g: &[u8; 33], h: &[u8; 33], u: &[u8; 33], v: &[u8; 33]) -> [u8; 138] {
+    let mut tree = [0; 138];
+    // v0 with segregation, one SSigmaProp constant, ProveDHTuple.
+    tree[..4].copy_from_slice(&[0x10, 1, 0x08, 0xce]);
+    for (slot, point) in tree[4..136]
+        .as_chunks_mut::<33>()
+        .0
+        .iter_mut()
+        .zip([g, h, u, v])
+    {
+        slot.copy_from_slice(point);
     }
-    padded[32 - bytes.len()..].copy_from_slice(bytes);
-    let field_bytes = k256::FieldBytes::from(padded);
-    // The reference reads an unchecked unsigned response of up to 32 bytes.
-    // BouncyCastle's point multiplication reduces it modulo the group order;
-    // match that deliberately for consensus, including noncanonical responses.
-    // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/interpreter/shared/src/main/scala/sigmastate/SigSerializer.scala#L197-L207
-    // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/interpreter/shared/src/main/scala/sigmastate/crypto/DiffieHellmanTupleProtocol.scala#L119-L140
-    Some(<Scalar as k256::elliptic_curve::ops::Reduce<
-        k256::FieldBytes,
-    >>::reduce(&field_bytes))
-}
-
-fn challenge_to_scalar(challenge: &[u8]) -> Scalar {
-    let e = BigUint::from_bytes_be(challenge);
-    let mut out = [0u8; 32];
-    let bytes = e.to_bytes_be();
-    out[32 - bytes.len()..].copy_from_slice(&bytes);
-    let field_bytes = k256::FieldBytes::from(out);
-    // Challenge is at most SOUNDNESS_BYTES (24) bytes wide, i.e. < 2^192,
-    // and the secp256k1 group order q ≈ 2^256, so the scalar always
-    // reduces in-range.
-    Scalar::from_repr(field_bytes).expect("challenge < group order by construction")
+    tree[136..].copy_from_slice(&[0x73, 0]); // ConstantPlaceholder(0)
+    tree
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blake2b256;
 
     /// The variable-time commitment is the point the constant-time
     /// arithmetic gives, including where a term or the sum is the identity.
@@ -256,7 +187,7 @@ mod tests {
             cases.push((
                 base,
                 public,
-                challenge_to_scalar(&seed[..SOUNDNESS_BYTES]),
+                challenge_to_scalar(seed.first_chunk().unwrap()),
                 z,
             ));
         }
@@ -286,14 +217,5 @@ mod tests {
         assert_eq!(tree[1], 1);
         assert_eq!(tree[2], 0x08);
         assert_eq!(tree[3], 0xCE);
-    }
-}
-
-#[cfg(test)]
-mod response_length_tests {
-    #[test]
-    fn response_longer_than_group_width_is_rejected() {
-        assert!(super::bytes_to_scalar(&[0; 33]).is_none());
-        assert!(super::bytes_to_scalar(&[0; 32]).is_some());
     }
 }

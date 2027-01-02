@@ -358,6 +358,7 @@ fn project_peer(
                     });
                     ergo_p2p::handshake::FEATURE_MODE
                 }
+                PeerFeature::P2pExtensions(_) => ergo_p2p::handshake::FEATURE_P2P_EXTENSIONS,
                 PeerFeature::Unknown { feature_id, .. } => *feature_id,
             };
             details.feature_ids.push(id);

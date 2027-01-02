@@ -10,6 +10,7 @@ use ergo_primitives::cost::CostAccumulator;
 
 use super::super::cost::add_method_cost;
 use super::super::eval_ctx::EvalCtx;
+use super::super::static_types::with_node_type;
 use super::super::types::{EvalError, Value};
 
 /// Scala numeric-cast cost is `TypeBasedCost`: a widening/narrowing to a
@@ -77,25 +78,11 @@ pub(in crate::evaluator) fn check_numeric_operand_class(
     value: &Value,
     v3_tree: bool,
 ) -> Result<(), EvalError> {
-    let declared = match crate::evaluator::static_types::node_type(operand) {
-        Some(
-            t @ (SigmaType::SByte
-            | SigmaType::SShort
-            | SigmaType::SInt
-            | SigmaType::SLong
-            | SigmaType::SBigInt
-            | SigmaType::SUnsignedBigInt),
-        ) => t,
-        _ => return Ok(()),
+    let Some(declared) = with_node_type(operand, numeric_type).flatten() else {
+        return Ok(());
     };
-    let own = match value {
-        Value::Byte(_) => SigmaType::SByte,
-        Value::Short(_) => SigmaType::SShort,
-        Value::Int(_) => SigmaType::SInt,
-        Value::Long(_) => SigmaType::SLong,
-        Value::BigInt(_) => SigmaType::SBigInt,
-        Value::UnsignedBigInt(_) => SigmaType::SUnsignedBigInt,
-        _ => return Ok(()),
+    let Some(own) = numeric_class(value) else {
+        return Ok(());
     };
     // Below v3 the reader widens the narrower operand of an arithmetic node,
     // which the recorded type (the left operand's) does not show, so a value
@@ -107,7 +94,7 @@ pub(in crate::evaluator) fn check_numeric_operand_class(
         SigmaType::SLong => 4,
         _ => 5,
     };
-    if own == declared || (!v3_tree && rank(&own) > rank(&declared)) {
+    if own == declared || (!v3_tree && rank(own) > rank(declared)) {
         Ok(())
     } else {
         Err(EvalError::TypeError {
@@ -117,30 +104,29 @@ pub(in crate::evaluator) fn check_numeric_operand_class(
     }
 }
 
-/// The recorded static type of `expr` when it is numeric.
-fn numeric_static_type(expr: &Expr) -> Option<SigmaType> {
-    match crate::evaluator::static_types::node_type(expr) {
-        Some(
-            t @ (SigmaType::SByte
-            | SigmaType::SShort
-            | SigmaType::SInt
-            | SigmaType::SLong
-            | SigmaType::SBigInt
-            | SigmaType::SUnsignedBigInt),
-        ) => Some(t),
+/// Numeric types carry no data. A reference to the corresponding constant
+/// can outlive the type table borrow, without cloning a descriptor.
+fn numeric_type(tpe: &SigmaType) -> Option<&'static SigmaType> {
+    match tpe {
+        SigmaType::SByte => Some(&SigmaType::SByte),
+        SigmaType::SShort => Some(&SigmaType::SShort),
+        SigmaType::SInt => Some(&SigmaType::SInt),
+        SigmaType::SLong => Some(&SigmaType::SLong),
+        SigmaType::SBigInt => Some(&SigmaType::SBigInt),
+        SigmaType::SUnsignedBigInt => Some(&SigmaType::SUnsignedBigInt),
         _ => None,
     }
 }
 
 /// The numeric class of a value.
-fn numeric_class(value: &Value) -> Option<SigmaType> {
+fn numeric_class(value: &Value) -> Option<&'static SigmaType> {
     match value {
-        Value::Byte(_) => Some(SigmaType::SByte),
-        Value::Short(_) => Some(SigmaType::SShort),
-        Value::Int(_) => Some(SigmaType::SInt),
-        Value::Long(_) => Some(SigmaType::SLong),
-        Value::BigInt(_) => Some(SigmaType::SBigInt),
-        Value::UnsignedBigInt(_) => Some(SigmaType::SUnsignedBigInt),
+        Value::Byte(_) => Some(&SigmaType::SByte),
+        Value::Short(_) => Some(&SigmaType::SShort),
+        Value::Int(_) => Some(&SigmaType::SInt),
+        Value::Long(_) => Some(&SigmaType::SLong),
+        Value::BigInt(_) => Some(&SigmaType::SBigInt),
+        Value::UnsignedBigInt(_) => Some(&SigmaType::SUnsignedBigInt),
         _ => None,
     }
 }
@@ -157,7 +143,7 @@ fn numeric_rank(t: &SigmaType) -> u8 {
 }
 
 fn require_class(value: &Value, tpe: &SigmaType) -> Result<(), EvalError> {
-    if numeric_class(value).as_ref() == Some(tpe) {
+    if numeric_class(value) == Some(tpe) {
         Ok(())
     } else {
         Err(EvalError::TypeError {
@@ -204,45 +190,36 @@ pub(in crate::evaluator) fn check_negation_operand(
 pub(in crate::evaluator) fn numeric_operation_operands(
     left: &Expr,
     right: &Expr,
-    l: Value,
-    r: Value,
+    mut l: Value,
+    mut r: Value,
     cx: &mut EvalCtx<'_>,
     charge: impl FnOnce(&mut CostAccumulator, bool) -> Result<(), EvalError>,
 ) -> Result<(Value, Value), EvalError> {
-    let static_types = numeric_static_type(left).and_then(|left| {
-        // The value of an operand of another type must be of the left class.
-        let right = crate::evaluator::static_types::node_type(right)?;
-        let right = if right.is_numeric() {
-            right
-        } else {
-            left.clone()
-        };
-        Some((left, right))
+    let types = with_node_type(left, numeric_type).flatten().and_then(|sl| {
+        // A known nonnumeric right type uses the left class.
+        with_node_type(right, |t| (sl, numeric_type(t).unwrap_or(sl)))
     });
-    let Some((sl, sr)) = static_types else {
+    let Some((sl, sr)) = types else {
         let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
         charge(cx.cost, matches!(l, Value::BigInt(_)))?;
         return Ok((l, r));
     };
-    let v3 = keeps_operand_types(cx);
-    let op_type = if !v3 && numeric_rank(&sr) > numeric_rank(&sl) {
-        sr.clone()
+    // Only distinct numeric types in a pre-v3 tree need a cast, always
+    // on the narrower operand.
+    let op_type = if sl == sr || keeps_operand_types(cx) {
+        sl
+    } else if numeric_rank(sr) > numeric_rank(sl) {
+        add_method_cost(cx.cost, numeric_cast_cost(sr))?;
+        l = upcast_value(l, sr, false)?;
+        sr
     } else {
-        sl.clone()
+        add_method_cost(cx.cost, numeric_cast_cost(sl))?;
+        r = upcast_value(r, sl, false)?;
+        sl
     };
-    let mut upcast = |value: Value, static_type: &SigmaType| {
-        if !v3 && *static_type != op_type {
-            add_method_cost(cx.cost, numeric_cast_cost(&op_type))?;
-            upcast_value(value, &op_type, v3)
-        } else {
-            Ok(value)
-        }
-    };
-    let l = upcast(l, &sl)?;
-    let r = upcast(r, &sr)?;
-    charge(cx.cost, op_type == SigmaType::SBigInt)?;
-    require_class(&l, &op_type)?;
-    require_class(&r, &op_type)?;
+    charge(cx.cost, matches!(op_type, SigmaType::SBigInt))?;
+    require_class(&l, op_type)?;
+    require_class(&r, op_type)?;
     Ok((l, r))
 }
 

@@ -848,4 +848,5 @@ include!("tests/serialization.rs");
 include!("tests/flatmap_and_avl.rs");
 include!("tests/tree_validation_and_box_identity.rs");
 include!("tests/runtime_collections.rs");
+include!("tests/reuse.rs");
 include!("tests/santa_eval.rs");

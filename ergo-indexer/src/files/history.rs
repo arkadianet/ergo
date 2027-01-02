@@ -28,11 +28,7 @@ impl Bounds {
     }
 
     pub fn ranks(&self, run: &Run) -> Result<Range<u64>> {
-        let range = run.before(&self.lo)?..run.before(&self.hi)?;
-        if range.end < range.start {
-            return Err(invalid("inverted history bounds"));
-        }
-        Ok(range)
+        run.bounds(&self.lo, &self.hi)
     }
 
     pub fn check(&self, key: &[u8]) -> Result<()> {
@@ -44,30 +40,6 @@ impl Bounds {
 }
 
 impl View {
-    pub(super) fn history(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        for layer in self.layers().iter().rev() {
-            if let Some(value) = layer.history.get(key) {
-                return Ok(Some(value.clone()));
-            }
-        }
-        if let Some(spill) = &self.spill {
-            if let Some(value) = spill.latest(key)? {
-                return value
-                    .map(Some)
-                    .ok_or_else(|| invalid("removal in private history"));
-            }
-        }
-        for run in self.prefix().runs.iter().rev() {
-            if let Some(row) = run.get(key)? {
-                return row
-                    .value
-                    .map(Some)
-                    .ok_or_else(|| invalid("removal in history"));
-            }
-        }
-        Ok(None)
-    }
-
     /// Return the number skipped. With an offset of u64::MAX this is
     /// the total. The callback stops a page without reading the rest.
     pub(super) fn history_rows(
@@ -88,19 +60,24 @@ impl View {
         for index in 0..n {
             let i = if desc { n - 1 - index } else { index };
             if let Some(run) = runs.get(i) {
-                let mut ranks = bounds.ranks(run)?;
-                let count = ranks.end - ranks.start;
-                if skip >= count {
-                    skip -= count;
-                    continue;
-                }
-                if desc {
-                    ranks.end -= skip;
+                let rows = if skip == 0 {
+                    run.between(&bounds.lo, &bounds.hi, desc)?
                 } else {
-                    ranks.start += skip;
-                }
-                skip = 0;
-                for row in run.ranks(ranks, desc)? {
+                    let mut ranks = bounds.ranks(run)?;
+                    let count = ranks.end - ranks.start;
+                    if skip >= count {
+                        skip -= count;
+                        continue;
+                    }
+                    if desc {
+                        ranks.end -= skip;
+                    } else {
+                        ranks.start += skip;
+                    }
+                    skip = 0;
+                    run.ranks(ranks, desc)?
+                };
+                for row in rows {
                     let row = row?;
                     bounds.check(&row.key)?;
                     let value = row
@@ -160,17 +137,182 @@ impl View {
         Ok(found)
     }
 
+    /// A numbered output can be spent only once, in its own block or
+    /// later. Unlike live bindings, spend rows are immutable. Start in
+    /// the run that created the box so a historical spend usually needs
+    /// one seek and no walk through the unsealed layers.
     pub(super) fn spent(&self, number: u64) -> Result<Option<(u64, u16)>> {
-        let Some(value) = self.history(&rows::list(rows::SPENT, &[], number))? else {
-            return Ok(None);
-        };
-        let mut c = Cursor::new(&value);
-        let tx = c.var()?;
-        let input = c
-            .var()?
-            .try_into()
-            .map_err(|_| invalid("spending ordinal overflow"))?;
-        c.end()?;
-        Ok(Some((tx, input)))
+        let key = spend_key(number);
+        for run in &self.prefix().runs {
+            if number >= run.header().span.next_box()? {
+                continue;
+            }
+            if let Some(row) = run.get(&key)? {
+                let value = row.value.ok_or_else(|| invalid("removal in history"))?;
+                return spend(&value).map(Some);
+            }
+        }
+        self.tail_spend(number, &key)
     }
+
+    /// Resolve neighbouring box numbers together. A payout can have
+    /// thousands of outputs. Keep only a small window of spend keys
+    /// and deliver matches in caller order, including repeated numbers.
+    pub(super) fn visit_spends(
+        &self,
+        numbers: &[u64],
+        mut visit: impl FnMut(usize, u64, u16) -> Result<()>,
+    ) -> Result<()> {
+        const BATCH: usize = 128;
+        let mut pending = Vec::new();
+        let mut base = 0;
+        for neighbours in numbers.chunk_by(|a, b| a.abs_diff(*b) <= 1) {
+            for group in neighbours.chunks(BATCH) {
+                if let &[number] = group {
+                    if let Some((tx, ordinal)) = self.spent(number)? {
+                        visit(base, tx, ordinal)?;
+                    }
+                    base += 1;
+                    continue;
+                }
+                pending.clear();
+                for (slot, &number) in group.iter().enumerate() {
+                    pending.push(SpendKey {
+                        key: spend_key(number),
+                        slot,
+                    });
+                }
+                pending.sort_unstable_by_key(|p| p.key);
+                let mut hits = [None; BATCH];
+                for run in &self.prefix().runs {
+                    let next = run.header().span.next_box()?;
+                    let n = pending.partition_point(|p| group[p.slot] < next);
+                    if n == 0 {
+                        continue;
+                    }
+                    run.visit_sorted(&pending[..n], |p, value| {
+                        let value = value.ok_or_else(|| invalid("removal in history"))?;
+                        hits[p.slot] = Some(spend(value)?);
+                        Ok(())
+                    })?;
+                    pending.retain(|p| hits[p.slot].is_none());
+                    if pending.is_empty() {
+                        break;
+                    }
+                }
+                // Small groups cost less as individual B-tree probes.
+                // Keep spill reads in key order with their usual fallback.
+                if pending.len() >= 8 && self.spill.is_none() {
+                    self.layer_spends(&mut pending, group, &mut hits)?;
+                } else {
+                    for p in &pending {
+                        hits[p.slot] = self.tail_spend(group[p.slot], &p.key)?;
+                    }
+                }
+                for (slot, hit) in hits[..group.len()].iter().enumerate() {
+                    if let Some((tx, ordinal)) = *hit {
+                        visit(base + slot, tx, ordinal)?;
+                    }
+                }
+                base += group.len();
+            }
+        }
+        Ok(())
+    }
+
+    // A neighbouring group spans at most BATCH consecutive box numbers,
+    // even after a subset was answered by the prefix. Walk that small
+    // interval once per eligible layer, including a layer with no hits.
+    fn layer_spends(
+        &self,
+        pending: &mut Vec<SpendKey>,
+        group: &[u64],
+        hits: &mut [Option<(u64, u16)>],
+    ) -> Result<()> {
+        let layers = self.layers();
+        let first = group[pending[0].slot];
+        let start = layers.partition_point(|l| l.tip.next_box <= first);
+        for layer in &layers[start..] {
+            let mut requests = pending.as_slice();
+            if group[requests[0].slot] >= layer.tip.next_box {
+                continue;
+            }
+            let bounds = (
+                Bound::Included(requests[0].as_ref()),
+                Bound::Included(requests[requests.len() - 1].as_ref()),
+            );
+            let mut matched = false;
+            for (key, value) in layer.history.range::<[u8], _>(bounds) {
+                while requests
+                    .first()
+                    .is_some_and(|p| p.as_ref() < key.as_slice())
+                {
+                    requests = &requests[1..];
+                }
+                while let Some(p) = requests.first().filter(|p| p.as_ref() == key.as_slice()) {
+                    // A later member of the group may not exist yet.
+                    if group[p.slot] < layer.tip.next_box {
+                        hits[p.slot] = Some(spend(value)?);
+                        matched = true;
+                    }
+                    requests = &requests[1..];
+                }
+                if requests.is_empty() {
+                    break;
+                }
+            }
+            if matched {
+                pending.retain(|p| hits[p.slot].is_none());
+                if pending.is_empty() {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn tail_spend(&self, number: u64, key: &[u8]) -> Result<Option<(u64, u16)>> {
+        if let Some(spill) = self.spill.as_ref().filter(|s| number < s.tip().next_box) {
+            if let Some(row) = spill.latest(key)? {
+                let value = row.ok_or_else(|| invalid("removal in private history"))?;
+                return spend(&value).map(Some);
+            }
+        }
+        let layers = self.layers();
+        let start = layers.partition_point(|layer| layer.tip.next_box <= number);
+        for layer in &layers[start..] {
+            if let Some(value) = layer.history.get(key) {
+                return spend(value).map(Some);
+            }
+        }
+        Ok(None)
+    }
+}
+
+struct SpendKey {
+    key: [u8; 9],
+    slot: usize,
+}
+
+impl AsRef<[u8]> for SpendKey {
+    fn as_ref(&self) -> &[u8] {
+        &self.key
+    }
+}
+
+fn spend_key(number: u64) -> [u8; 9] {
+    let mut key = [rows::SPENT; 9];
+    key[1..].copy_from_slice(&number.to_be_bytes());
+    key
+}
+
+fn spend(value: &[u8]) -> Result<(u64, u16)> {
+    let mut c = Cursor::new(value);
+    let tx = c.var()?;
+    let input = c
+        .var()?
+        .try_into()
+        .map_err(|_| invalid("spending ordinal overflow"))?;
+    c.end()?;
+    Ok((tx, input))
 }

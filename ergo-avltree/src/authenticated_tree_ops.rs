@@ -118,7 +118,7 @@ pub trait AuthenticatedTreeOps {
         // The reason rootNodeHeight should never be more than 255 is that if height is more than 255,
         // then the AVL tree has at least  2^{255/1.4405} = 2^177 leaves, which is more than the number of atoms on planet Earth.
         if let Some(root) = &this.tree.root {
-            let mut buf = BytesMut::new();
+            let mut buf = BytesMut::with_capacity(DIGEST_LENGTH + 1);
             buf.extend_from_slice(&this.tree.label(root));
             buf.put_u8(this.tree.height as u8);
             Some(buf.freeze())
@@ -242,14 +242,16 @@ pub trait AuthenticatedTreeOps {
         operation: &Operation,
         root_node: &NodeId,
     ) -> Result<Option<ADValue>> {
-        let key = operation.key();
-        ensure!(key > self.tree().negative_infinity_key()); // Key is more than -inf
-        ensure!(key < self.tree().positive_infinity_key()); // Key is less than +inf
+        let key = operation.key_ref();
         ensure!(key.len() == self.tree().key_length);
+        // At equal width the only keys outside the open interval are
+        // the all-zero and all-FF sentinels. Neither needs a buffer.
+        ensure!(key.iter().any(|&b| b != 0), "key must exceed -inf");
+        ensure!(key.iter().any(|&b| b != 0xff), "key must be below +inf");
         let mut saved_node: Option<NodeId> = None;
 
         let (new_root_node, _, height_increased, to_delete, old_value) =
-            self.modify_helper(root_node, &key, operation)?;
+            self.modify_helper(root_node, key, operation)?;
         if to_delete {
             let (post_delete_root_node, height_decreased) =
                 self.delete_helper(&new_root_node, false, operation, &mut saved_node)?;

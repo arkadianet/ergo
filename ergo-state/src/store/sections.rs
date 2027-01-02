@@ -250,11 +250,25 @@ pub(crate) fn modifier_type(
 }
 
 pub(crate) fn tag_of(txn: &impl Tables, id: &[u8; 32]) -> Result<Option<u8>, StateError> {
-    let Some(tags) = txn.table(MODIFIER_TYPE_INDEX)? else {
-        return Ok(None);
-    };
-    let tag = tags.get(id.as_slice())?.map(|tag| tag.value());
-    Ok(tag)
+    tag_reader(txn)(id)
+}
+
+/// Open the modifier table on the first untyped lookup in a batch.
+/// An absent table is a valid result on an old snapshot. An open
+/// error must propagate and must never be remembered as absence.
+pub(crate) fn tag_reader(
+    txn: &impl Tables,
+) -> impl FnMut(&[u8; 32]) -> Result<Option<u8>, StateError> + '_ {
+    let mut table = None;
+    move |id| {
+        let tags = match &mut table {
+            Some(tags) => tags,
+            None => table.insert(txn.table(MODIFIER_TYPE_INDEX)?),
+        };
+        let Some(tags) = tags else { return Ok(None) };
+        let tag = tags.get(id.as_slice())?.map(|tag| tag.value());
+        Ok(tag)
+    }
 }
 
 pub(crate) fn tag_header(txn: &WriteTransaction, id: &[u8; 32]) -> Result<(), StateError> {
@@ -527,6 +541,30 @@ mod tests {
             modifier_type(&wrong, &id),
             Err(StateError::TableError(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn tag_batches_retry_failed_opens_and_remain_bound_to_one_snapshot() -> Result<(), StateError> {
+        let db = database();
+        let old = db.begin_read()?;
+        let mut missing = tag_reader(&old);
+        let id = [6; 32];
+        assert_eq!(missing(&id)?, None);
+        let txn = db.begin_write()?;
+        let mut reader = tag_reader(&txn);
+        let mut held = txn.open_table(MODIFIER_TYPE_INDEX)?;
+        assert!(reader(&id).is_err());
+        held.insert(id.as_slice(), TYPE_EXTENSION)?;
+        drop(held);
+        assert_eq!(reader(&id)?, Some(TYPE_EXTENSION));
+        assert_eq!(reader(&[7; 32])?, None);
+        assert_eq!(reader(&id)?, Some(TYPE_EXTENSION));
+        drop(reader);
+        tag_header(&txn, &[7; 32])?;
+        txn.commit()?;
+        assert_eq!(missing(&id)?, None);
+        assert_eq!(tag_of(&db.begin_read()?, &id)?, Some(TYPE_EXTENSION));
         Ok(())
     }
 

@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import statistics
 import subprocess
@@ -42,6 +43,41 @@ def locked_snapshot(path):
         os.close(descriptor)
 
 
+@contextlib.contextmanager
+def locked_block_store(snapshot, store_id):
+    """The redb catalog names a sibling blocks-<store id> directory."""
+    stores = [path for path in snapshot.parent.glob('blocks-*')
+              if re.fullmatch(r'blocks-[0-9a-f]{32}', path.name)]
+    if store_id is not None:
+        stores = [path for path in stores if path.name == f'blocks-{store_id}']
+        if not stores:
+            raise RuntimeError('requested block store is missing from the snapshot')
+    if len(stores) > 1:
+        raise RuntimeError('multiple block stores beside snapshot, select one with --block-store-id')
+    if not stores:
+        yield None  # Older snapshots keep sections in redb.
+        return
+    store = stores[0]
+    if store.is_symlink() or not store.is_dir():
+        raise RuntimeError('block store must be a regular directory')
+    lock = store / 'LOCK'
+    # A writer creates LOCK on first use. Never create it on the source.
+    if lock.is_symlink() or (lock.exists() and not lock.is_file()):
+        raise RuntimeError('block store lock must be a regular file')
+    with locked_snapshot(lock) if lock.exists() else contextlib.nullcontext():
+        yield store
+
+
+def copy_block_files(store, directory):
+    # A replay rewrites files on rollback. Each run needs private copies.
+    target = directory / store.name
+    target.mkdir()
+    for path in store.glob('*.blk'):
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError('block store must contain regular block files')
+        shutil.copyfile(path, target / path.name)
+
+
 def profile(value):
     try:
         name, avl, redb = value.split(':')
@@ -73,7 +109,8 @@ def run(args):
         if not binary.is_file() or len(commit) != 40 or any(c not in '0123456789abcdef' for c in commit):
             raise RuntimeError('binaries must exist and source commits must be complete lowercase Git hashes')
         command('git', 'cat-file', '-e', commit + '^{commit}')
-    with locked_snapshot(args.snapshot) as snapshot:
+    with (locked_snapshot(args.snapshot) as snapshot,
+          locked_block_store(snapshot, args.block_store_id) as store):
         source_hash = sha(snapshot)
         if source_hash != args.snapshot_sha256:
             raise RuntimeError('snapshot does not match pinned SHA-256')
@@ -81,9 +118,12 @@ def run(args):
         output = args.output_dir.resolve()
         if output.is_relative_to(tree):
             raise RuntimeError('output directory must be outside the source tree')
+        if store is not None and output.is_relative_to(store.resolve()):
+            raise RuntimeError('output directory must be outside the source block store')
         output.mkdir(parents=True)
         metadata = {
             'snapshot_sha256': source_hash, 'snapshot_bytes': snapshot.stat().st_size,
+            'block_store': store.name if store is not None else None,
             'runner_commit': command('git', 'rev-parse', 'HEAD'),
             'runner_dirty': bool(command('git', 'status', '--porcelain')),
             'binaries': {label: {'sha256': sha(binary), 'source_commit': commit} for label, binary, commit in versions},
@@ -111,6 +151,8 @@ def run(args):
                         shutil.copyfile(snapshot, directory / 'state.redb')
                         if tree.is_dir():
                             shutil.copytree(tree, directory / 'state.tree')
+                        if store is not None:
+                            copy_block_files(store, directory)
                         (directory / '.ergo-replay-copy').write_text(MARKER)
                         environment = {**os.environ, 'ERGO_MEM_CSV': str(csv_path)}
                         argv = [str(binary), 'replay', str(directory), '--blocks', str(args.blocks),
@@ -178,6 +220,7 @@ def main():
     parser.add_argument('--baseline-source-commit')
     parser.add_argument('--snapshot', type=Path, required=True)
     parser.add_argument('--snapshot-sha256', required=True)
+    parser.add_argument('--block-store-id', help='32 hex digits after blocks- when several stores are present')
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--runs', type=int, default=3)
     parser.add_argument('--profile', type=profile, nargs='+', default=[profile('constrained:16:16'), profile('default:1024:1024')])

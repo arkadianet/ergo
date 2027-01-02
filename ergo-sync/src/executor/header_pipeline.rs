@@ -632,22 +632,22 @@ impl SyncExecutor {
         // header. Take those retry keys once; rebuffering during this drain
         // defers the next context retry until a later progress event.
         let newly_installed = std::mem::take(&mut self.recently_installed);
-        let eligible_parents = self.orphan_retry_parents(&newly_installed);
-
         if self.orphan_headers.is_empty() {
-            self.cap_orphan_buffer_and_forget(coordinator);
-            all_actions.extend(self.request_orphan_root_parents(store, coordinator, now));
             return all_actions;
         }
 
         // Pull only the orphans whose parent is in the just-installed
         // set. The buffer is keyed by parent_id, so this is O(|newly_installed|)
-        // hashmap lookups instead of O(|buffer|) scans. Cascade
-        // within the drain extends `newly_installed` so children
-        // become eligible as their parents land.
+        // hashmap lookups instead of O(|buffer|) scans. Later cascade
+        // steps pull children directly onto the work queue.
         let mut work_queue: Vec<(PeerId, header_proc::PreValidatedHeader, Vec<u8>)> = Vec::new();
-        for parent_id in &eligible_parents {
-            if let Some(children) = self.orphan_headers.remove(parent_id) {
+        let eligible = if self.context_retry_parents.is_empty() {
+            newly_installed
+        } else {
+            self.orphan_retry_parents(&newly_installed)
+        };
+        for parent_id in eligible {
+            if let Some(children) = self.orphan_headers.remove(&parent_id) {
                 self.orphan_headers_len = self.orphan_headers_len.saturating_sub(children.len());
                 work_queue.extend(children);
             }
@@ -681,7 +681,6 @@ impl SyncExecutor {
         let previous = store.chain_state_meta();
         let previous_best = (previous.best_header_id, previous.best_header_height);
         store.begin_header_batch();
-        let mut newly_installed_local = newly_installed;
         let config = self.chain_config.clone();
         let checkpoint = self.header_checkpoint;
         let genesis_id = self.genesis_id;
@@ -703,7 +702,6 @@ impl SyncExecutor {
                 Ok(processed) => {
                     // Children waiting on THIS header are now eligible
                     // — pull them out of the buffer and onto the queue.
-                    newly_installed_local.insert(processed.header_id);
                     if let Some(children) = self.orphan_headers.remove(&processed.header_id) {
                         self.orphan_headers_len =
                             self.orphan_headers_len.saturating_sub(children.len());
@@ -817,10 +815,6 @@ impl SyncExecutor {
         if previous_best_left_chain(store, previous_best) {
             coordinator.prune_pending_to_best_chain(store);
         }
-        // Suppress dead_code: keep the local set live until end of
-        // function so cascade tracking is observable in trace.
-        let _ = newly_installed_local;
-
         self.cap_orphan_buffer_and_forget(coordinator);
 
         // Parent-walk: if the buffer is still non-empty after drain, the
@@ -899,7 +893,12 @@ impl SyncExecutor {
         coordinator: &mut SyncCoordinator,
     ) -> bool {
         if self.should_buffer_orphan_header(height, store, coordinator) {
-            let siblings = self.orphan_headers.entry(pre.parent_id()).or_default();
+            // A linear chain has one child per missing parent. Avoid
+            // reserving several prevalidated headers for each of them.
+            let siblings = self
+                .orphan_headers
+                .entry(pre.parent_id())
+                .or_insert_with(|| Vec::with_capacity(1));
             if siblings
                 .iter()
                 .any(|(_, held, _)| *held.header_id() == header_id)
@@ -1120,6 +1119,43 @@ impl SyncExecutor {
         actions
     }
 
+    /// Only coordinator recovery needs the height map. Normal apply and
+    /// download-window refills look up the selected chain in the store.
+    /// Keep the map until recovery succeeds and a block is applied. With no
+    /// applied blocks a snapshot or prune-floor repair can still reset it.
+    fn can_release_header_index(&self, applied: u32) -> bool {
+        self.recovery_done && applied != 0
+    }
+
+    /// Called on sync ticks after headers catch up. Neither the recent
+    /// header window nor queued work can be discarded here. If manually
+    /// resetting recovery after release, reload the height index first.
+    pub fn release_header_memory(&mut self, applied: u32, best_header: u32) {
+        if self.can_release_header_index(applied) {
+            self.header_index.clear();
+        }
+
+        // A late parent can drain a large backlog after the latch opens.
+        // Leave small maps and busy buckets alone to avoid repeated rehashes.
+        fn trim<V>(map: &mut HashMap<[u8; 32], V>) {
+            if map.capacity() > 4 * map.len().max(LAST_HEADERS_WINDOW) {
+                map.shrink_to_fit();
+            }
+        }
+        trim(&mut self.orphan_headers);
+        trim(&mut self.context_retry_parents);
+
+        // These queues are drained after an apply batch. Release an
+        // unusually large batch's backing storage once bulk apply ends.
+        if applied == best_header {
+            for queue in [&mut self.applied_blocks, &mut self.reorg_blocks] {
+                if queue.capacity() > 4 * queue.len().max(LAST_HEADERS_WINDOW) {
+                    queue.shrink_to(LAST_HEADERS_WINDOW);
+                }
+            }
+        }
+    }
+
     /// Track every installed header for retries, but cache only best-header
     /// ancestry. A winning reorg rebuilds its window and changed height index.
     pub(super) fn push_validated_header(
@@ -1163,6 +1199,12 @@ impl SyncExecutor {
         height: u32,
     ) -> Result<(), super::startup::HydrationError> {
         self.hydrate_from_store(store)?;
+        // A fork during block sync must not reconstruct the entire gap
+        // just because the height map has been released.
+        if self.can_release_header_index(store.chain_state_meta().best_full_block_height) {
+            self.header_index.clear();
+            return Ok(());
+        }
         if let Some(after_tip) = height.checked_add(1) {
             self.header_index.split_off(&after_tip);
         }
@@ -1265,5 +1307,50 @@ mod classification_tests {
         ] {
             assert!(!is_local_header_failure(&error), "{error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+    use ergo_crypto::difficulty::DifficultyParams;
+    use ergo_validation::context::ProtocolParams;
+
+    #[test]
+    fn release_waits_for_recovery_and_preserves_pending_work() {
+        let mut executor = SyncExecutor::new(
+            ProtocolParams::mainnet_default(),
+            DifficultyParams::mainnet(),
+        );
+        executor
+            .header_index
+            .extend([(1, [1; 32]), (2, [2; 32]), (3, [3; 32])]);
+        executor.context_retry_parents.reserve(1024);
+        executor
+            .context_retry_parents
+            .insert([1; 32], Some([2; 32]));
+        executor.orphan_headers.reserve(1024);
+        executor.applied_blocks.reserve(1024);
+        executor.reorg_blocks.reserve(1024);
+        executor.reorg_blocks.push_back([3; 32]);
+
+        executor.release_header_memory(2, 3);
+        assert_eq!(executor.header_index.len(), 3);
+        executor.recovery_done = true;
+        executor.release_header_memory(0, 3);
+        assert_eq!(executor.header_index.len(), 3);
+        executor.release_header_memory(1, 3);
+        assert!(executor.header_index.is_empty());
+        assert_eq!(executor.context_retry_parents[&[1; 32]], Some([2; 32]));
+        assert!(executor.context_retry_parents.capacity() < 1024);
+        assert_eq!(executor.orphan_headers.capacity(), 0);
+        assert!(executor.applied_blocks.capacity() >= 1024);
+
+        executor.release_header_memory(3, 3);
+        executor.release_header_memory(3, 3);
+        assert!(executor.header_index.is_empty());
+        assert!(executor.applied_blocks.capacity() < 1024);
+        assert!(executor.reorg_blocks.capacity() < 1024);
+        assert_eq!(executor.reorg_blocks.pop_front(), Some([3; 32]));
     }
 }

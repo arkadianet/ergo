@@ -29,34 +29,38 @@ pub(in crate::evaluator) fn eval_extract_creation_info(
     input: &Expr,
     cx: &mut EvalCtx<'_>,
 ) -> Result<Value, EvalError> {
+    creation_info(input, cx, creation_pair)
+}
+
+/// The box and its registers must be evaluated even for creationInfo._1.
+pub(super) fn creation_info(
+    input: &Expr,
+    cx: &mut EvalCtx<'_>,
+    read: impl FnOnce(u32, &[u8; 32], u16) -> Value,
+) -> Result<Value, EvalError> {
     add_cost(cx.cost, 0xC7)?;
     let box_val = cx.eval_expr(input)?;
-    match &box_val {
-        // The bytes reach the script through the tuple, built at an abstract
-        // element type.
-        Value::SelfBox if cx.ctx.self_box.is_none() => Ok(Value::Tuple(
-            vec![
-                Value::Int(cx.ctx.self_creation_height as i32),
-                Value::CollBytes(PrimColl::generic(vec![0u8; 34])),
-            ]
-            .into(),
-        )),
-        _ => {
-            let b = resolve_box(&box_val, cx.ctx)?;
-            // `CBox.creationInfo` is `getReg(3).get`.
-            materialize_registers(b, cx.ctx)?;
-            let mut ref_bytes = Vec::with_capacity(34);
-            ref_bytes.extend_from_slice(&b.transaction_id);
-            ref_bytes.extend_from_slice(&b.output_index.to_be_bytes());
-            Ok(Value::Tuple(
-                vec![
-                    Value::Int(b.creation_height as i32),
-                    Value::CollBytes(PrimColl::generic(ref_bytes)),
-                ]
-                .into(),
-            ))
-        }
+    if matches!(box_val, Value::SelfBox) && cx.ctx.self_box.is_none() {
+        return Ok(read(cx.ctx.self_creation_height, &[0; 32], 0));
     }
+    let b = resolve_box(&box_val, cx.ctx)?;
+    // `CBox.creationInfo` is `getReg(3).get`.
+    materialize_registers(b, cx.ctx)?;
+    Ok(read(b.creation_height, &b.transaction_id, b.output_index))
+}
+
+fn creation_pair(height: u32, tx_id: &[u8; 32], index: u16) -> Value {
+    let mut bytes = Vec::with_capacity(34);
+    bytes.extend_from_slice(tx_id);
+    bytes.extend_from_slice(&index.to_be_bytes());
+    // The bytes reach the script through a tuple at an abstract element type.
+    Value::Tuple(
+        vec![
+            Value::Int(height as i32),
+            Value::CollBytes(PrimColl::generic(bytes)),
+        ]
+        .into(),
+    )
 }
 
 // 0xC1 ExtractAmount(box) -> Long
@@ -89,13 +93,26 @@ pub(in crate::evaluator) fn eval_extract_register_as(
     tpe: &SigmaType,
     cx: &mut EvalCtx<'_>,
 ) -> Result<Value, EvalError> {
+    eval_register(input, reg_id, tpe, cx).map(register_option)
+}
+
+fn register_option(value: Option<Value>) -> Value {
+    Value::Opt(value.map(Boxed::from))
+}
+
+pub(super) fn eval_register(
+    input: &Expr,
+    reg_id: u8,
+    tpe: &SigmaType,
+    cx: &mut EvalCtx<'_>,
+) -> Result<Option<Value>, EvalError> {
     add_cost(cx.cost, 0xC6)?;
     let box_val = cx.eval_expr(input)?;
     let b = resolve_box(&box_val, cx.ctx)?;
     // The requested type's runtime type is resolved before the register is
     // read, so an absent register does not skip it.
     crate::evaluator::helpers::check_rtype(tpe)?;
-    read_register_option(&box_val, b, reg_id, 0xC6, Some(tpe), cx.ctx)
+    read_register(&box_val, b, reg_id, 0xC6, Some(tpe), cx.ctx)
 }
 
 /// Scala `CBox.getReg[T]`: a PRESENT register whose stored type differs
@@ -165,12 +182,23 @@ pub(in crate::evaluator) fn read_register_option(
     requested: Option<&SigmaType>,
     ctx: &ReductionContext<'_>,
 ) -> Result<Value, EvalError> {
+    read_register(box_val, b, reg_id, unsupported_opcode, requested, ctx).map(register_option)
+}
+
+fn read_register(
+    box_val: &Value,
+    b: &EvalBox,
+    reg_id: u8,
+    unsupported_opcode: u8,
+    requested: Option<&SigmaType>,
+    ctx: &ReductionContext<'_>,
+) -> Result<Option<Value>, EvalError> {
     materialize_registers(b, ctx)?;
     match reg_id {
         // R0: box.value (Long)
         0 => {
             check_requested_type(requested, &SigmaType::SLong, 0)?;
-            Ok(Value::Opt(Some(Boxed::from(Value::Long(b.value)))))
+            Ok(Some(Value::Long(b.value)))
         }
         // R1: box.propositionBytes (Coll[Byte])
         1 => {
@@ -182,7 +210,7 @@ pub(in crate::evaluator) fn read_register_option(
                 let bytes = PrimColl::generic(b.script_bytes.clone());
                 Ok(Value::CollBytes(bytes))
             })?;
-            Ok(Value::Opt(Some(Boxed::from(bytes))))
+            Ok(Some(bytes))
         }
         // R2: box.tokens (Coll[(Coll[Byte], Long)])
         2 => {
@@ -193,7 +221,7 @@ pub(in crate::evaluator) fn read_register_option(
                 )),
                 2,
             )?;
-            Ok(Value::Opt(Some(Boxed::from(box_tokens(box_val, b)?))))
+            Ok(Some(box_tokens(box_val, b)?))
         }
         // R3: box.creationInfo ((Int, Coll[Byte]))
         // Scala: (creationHeight, transactionId.toBytes ++ Shorts.toByteArray(index))
@@ -204,18 +232,11 @@ pub(in crate::evaluator) fn read_register_option(
                 &SigmaType::STuple(vec![SigmaType::SInt, SigmaType::coll(SigmaType::SByte)].into()),
                 3,
             )?;
-            let mut ref_bytes = Vec::with_capacity(34);
-            ref_bytes.extend_from_slice(&b.transaction_id);
-            ref_bytes.extend_from_slice(&b.output_index.to_be_bytes());
-            // Read as a register, the bytes are built at an abstract
-            // element type, like R1.
-            Ok(Value::Opt(Some(Boxed::from(Value::Tuple(
-                vec![
-                    Value::Int(b.creation_height as i32),
-                    Value::CollBytes(PrimColl::generic(ref_bytes)),
-                ]
-                .into(),
-            )))))
+            Ok(Some(creation_pair(
+                b.creation_height,
+                &b.transaction_id,
+                b.output_index,
+            )))
         }
         // R4-R9: additional registers
         4..=9 => {
@@ -239,9 +260,9 @@ pub(in crate::evaluator) fn read_register_option(
                         let stored_in = StoredValueRef::Register(reg_idx);
                         Ok(share_stored_boxes(val, &rv.tpe, &rv.value, b, stored_in))
                     })?;
-                    Ok(Value::Opt(Some(Boxed::from(val))))
+                    Ok(Some(val))
                 }
-                None => Ok(Value::Opt(None)),
+                None => Ok(None),
             }
         }
         _ => Err(EvalError::UnsupportedOpcode(unsupported_opcode)),

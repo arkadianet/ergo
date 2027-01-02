@@ -307,9 +307,23 @@ impl DeliveryTracker {
         self.arrived_at = at;
     }
 
-    /// Part of a large message arrived from `peer`.
+    /// Bytes arrived from `peer`. While waiting for sections, this counts
+    /// as progress even before a complete answer can be identified.
     pub fn note_progress(&mut self, peer: &PeerId, now: Instant) {
         self.asked.note_progress(peer, now);
+    }
+
+    /// A best-chain section timed out at the processed-message cutoff.
+    /// Count quiet windows up to `cutoff` and start any scheduling pause
+    /// at `now`, so time queued locally cannot consume the pause.
+    pub fn note_section_timeout(&mut self, peer: &PeerId, cutoff: Instant, now: Instant) {
+        self.asked.note_section_timeout(peer, cutoff, now);
+    }
+
+    /// Prefer other peers for fresh batches for one delivery interval
+    /// after repeated quiet timeouts, or until section data arrives.
+    pub fn sections_paused(&self, peer: &PeerId, now: Instant) -> bool {
+        self.asked.sections_paused(peer, now)
     }
 
     /// Learn the size of a section a peer sent.

@@ -41,6 +41,33 @@ pub(in crate::evaluator) struct EvalCtx<'a> {
 }
 
 impl EvalCtx<'_> {
+    /// A parent can consume an opcode's result directly when the router
+    /// has no pre-evaluated operands and value tracing needs no owned value.
+    #[inline]
+    pub(in crate::evaluator) fn can_inline(&self) -> bool {
+        !cfg!(feature = "value-trace") && !self.depth.keeps_list() && !self.depth.is_root()
+    }
+
+    /// A local policy measures live storage at each node boundary.
+    #[inline]
+    pub(in crate::evaluator) fn can_skip_storage(&self) -> bool {
+        self.can_inline() && crate::policy::active().is_none()
+    }
+
+    /// The same opcode boundary as dispatch::eval_node, including the
+    /// post-node policy check even when the operation failed.
+    #[inline]
+    pub(in crate::evaluator) fn inline_op<T>(
+        &mut self,
+        op: impl FnOnce(&mut Self) -> Result<T, EvalError>,
+    ) -> Result<T, EvalError> {
+        debug_assert!(self.can_inline());
+        self.depth.enter()?;
+        let result = op(self);
+        self.depth.finish_node()?;
+        result
+    }
+
     /// Recurse into the depth-aware router from `dispatch::eval_expr`.
     /// Splits the bundle's borrows back into the underlying six refs;
     /// the reborrows expire at the end of the call so the caller's

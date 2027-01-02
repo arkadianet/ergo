@@ -145,20 +145,38 @@ fn clear_interval(tx: &WriteTransaction, rows: &[Row]) -> Result<bool> {
     Ok(true)
 }
 
-fn still_applied(tx: &WriteTransaction, row: &Row) -> Result<bool> {
-    let Some(header) = row.header else {
-        return Ok(false);
-    };
-    let chain = tx.open_table(CHAIN_INDEX)?;
-    let Some(entry) = chain.get(u64::from(row.height))? else {
-        return Ok(false);
-    };
-    if entry.value() != header {
-        return Ok(false);
+// Classify a batch in the candidate write transaction. Open each table
+// only when a legacy row needs it, and release both before publishing.
+struct Branch<'a> {
+    tx: &'a WriteTransaction,
+    chain: Option<redb::Table<'a, u64, &'static [u8]>>,
+    heights: Option<redb::Table<'a, &'static [u8], u32>>,
+}
+
+impl Branch<'_> {
+    fn still_applied(&mut self, row: &Row) -> Result<bool> {
+        let Some(header) = row.header else {
+            return Ok(false);
+        };
+        let chain = match &mut self.chain {
+            Some(t) => t,
+            None => self.chain.insert(self.tx.open_table(CHAIN_INDEX)?),
+        };
+        let Some(entry) = chain.get(u64::from(row.height))? else {
+            return Ok(false);
+        };
+        if entry.value() != header {
+            return Ok(false);
+        }
+        let heights = match &mut self.heights {
+            Some(t) => t,
+            None => self
+                .heights
+                .insert(self.tx.open_table(SECTION_HEIGHT_INDEX)?),
+        };
+        let current = heights.get(row.id.as_slice())?;
+        Ok(current.is_some_and(|h| h.value() == row.height))
     }
-    let heights = tx.open_table(SECTION_HEIGHT_INDEX)?;
-    let current = heights.get(row.id.as_slice())?;
-    Ok(current.is_some_and(|h| h.value() == row.height))
 }
 
 fn transfer<'a>(
@@ -174,6 +192,11 @@ fn transfer<'a>(
     let mut ordered = Vec::new();
     let mut separate = Vec::new();
     let mut deleted = vec![false; rows.len()];
+    let mut branch = Branch {
+        tx,
+        chain: None,
+        heights: None,
+    };
     for (i, (old, row)) in before.into_iter().zip(rows).enumerate() {
         match old {
             Lookup::Deleted => {
@@ -190,7 +213,7 @@ fn transfer<'a>(
                 }
             }
             Lookup::Legacy => {
-                if clear && still_applied(tx, row)? {
+                if clear && branch.still_applied(row)? {
                     ordered.push(row.input());
                 } else {
                     separate.push(row.input());
@@ -199,6 +222,7 @@ fn transfer<'a>(
             }
         }
     }
+    drop(branch);
     let mut batch = files.batch()?;
     batch.applied(tx, &ordered)?;
     for row in separate {

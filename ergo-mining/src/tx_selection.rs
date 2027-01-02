@@ -12,15 +12,20 @@
 //!    `max_block_size`.
 //!
 //! This module implements the **budget-tracking** half (step 3) on a
-//! pre-validated `MempoolReadSnapshot`. The candidate orchestrator
-//! is responsible for the per-tx validator call (step 2), which
-//! requires a `TxValidationCtx` we don't have at this layer.
+//! pre-validated `MempoolReadSnapshot`. Live candidates use
+//! [`crate::candidate_selection`] for dependency ordering and fresh
+//! validation before charging the actual cost of each included transaction.
 //!
 //! `Entry::cost` and `Entry::size_bytes` are populated during
 //! mempool admission, so reading them here is free.
 
 use ergo_mempool::pool::Entry;
 use ergo_mempool::MempoolReadSnapshot;
+
+/// Bytes written by the unsigned VLQ writer for a value, index or count.
+pub(crate) fn vlq_size(value: u64) -> usize {
+    (u64::BITS - value.leading_zeros()).max(1).div_ceil(7) as usize
+}
 
 /// Scala's candidate reserve, in block-cost units, selected by the voted cap.
 pub fn block_cost_safety_gap(max_block_cost: u64) -> u64 {
@@ -70,14 +75,49 @@ pub fn select_by_budget(
     cost_budget: u64,
     size_budget: u64,
 ) -> Selection {
-    let mut out = Selection::default();
+    let prefix = select_by_budget_ref(snapshot, cost_budget, size_budget);
+    Selection {
+        entries: prefix.entries().cloned().collect(),
+        total_cost: prefix.total_cost,
+        total_size: prefix.total_size,
+    }
+}
+
+/// A contiguous priority prefix. Counting it needs no transaction clones
+/// or allocation, even when the entire snapshot fits.
+#[derive(Debug)]
+pub struct BudgetPrefix<'a> {
+    snapshot: &'a MempoolReadSnapshot,
+    count: usize,
+    pub total_cost: u64,
+    pub total_size: u64,
+}
+
+impl<'a> BudgetPrefix<'a> {
+    pub fn entries(&self) -> impl Iterator<Item = &'a Entry> {
+        self.snapshot.iter().take(self.count)
+    }
+}
+
+/// Borrow the entries [`select_by_budget`] would return, in the same order.
+pub fn select_by_budget_ref(
+    snapshot: &MempoolReadSnapshot,
+    cost_budget: u64,
+    size_budget: u64,
+) -> BudgetPrefix<'_> {
+    let mut out = BudgetPrefix {
+        snapshot,
+        count: 0,
+        total_cost: 0,
+        total_size: 0,
+    };
     for entry in snapshot.iter() {
         let next_cost = out.total_cost.saturating_add(entry.cost);
         let next_size = out.total_size.saturating_add(u64::from(entry.size_bytes));
         if next_cost > cost_budget || next_size > size_budget {
             break;
         }
-        out.entries.push(entry.clone());
+        out.count += 1;
         out.total_cost = next_cost;
         out.total_size = next_size;
     }
@@ -168,6 +208,47 @@ mod tests {
     fn zero_budget_takes_nothing() {
         let snap = MempoolReadSnapshot::from_entries(vec![synth(100, 1, 1, 1)]);
         assert!(select_by_budget(&snap, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn borrowed_budget_includes_equality_and_stops_at_the_first_nonfit() {
+        let snap = MempoolReadSnapshot::from_entries(vec![
+            synth(99, 12, 100, 1),
+            synth(98, 8, 100, 2),
+            synth(97, 10, 33, 3),
+            synth(96, 1, 1, 4),
+        ]);
+        for (cost, size) in [
+            (20, 200),
+            (25, 300),
+            (100, 201),
+            (u64::MAX, u64::MAX),
+            (0, 0),
+        ] {
+            let borrowed = select_by_budget_ref(&snap, cost, size);
+            let owned = select_by_budget(&snap, cost, size);
+            assert_eq!(borrowed.entries().count(), owned.len());
+            assert_eq!(
+                (borrowed.total_cost, borrowed.total_size),
+                (owned.total_cost, owned.total_size)
+            );
+            for (chosen, original) in borrowed.entries().zip(snap.iter()) {
+                assert!(std::ptr::eq(chosen, original));
+            }
+        }
+        assert_eq!(select_by_budget_ref(&snap, 20, 200).entries().count(), 2);
+    }
+
+    #[test]
+    fn vlq_size_matches_the_writer_at_every_encoding_boundary() {
+        let mut w = ergo_primitives::writer::VlqWriter::new();
+        for bit in (0..64).step_by(7) {
+            for value in [(1u64 << bit) - 1, 1u64 << bit, u64::MAX] {
+                w.clear();
+                w.put_u64(value);
+                assert_eq!(vlq_size(value), w.len(), "{value}");
+            }
+        }
     }
 
     #[test]

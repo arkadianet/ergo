@@ -223,6 +223,31 @@ fn failing_spill() -> Result<impl FnOnce() -> Result<()>> {
 }
 
 #[test]
+fn a_failed_trim_republishes_a_recovered_private_prefix() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut chain = Branch::default();
+    chain.extend(4, TREE_A);
+    let feed = Feed::new(0);
+    let mut task = chain.follower(dir.path(), &feed)?;
+    task.step(&chain, 4)?;
+    let before = task.publication().pin(&chain, 0)?.unwrap();
+    let fail = failing_spill()?;
+    feed.lower_memory_limit(before.layers().last().unwrap().memory());
+    task.step(&chain, 0)?;
+    assert!(task.memory() > 0);
+    fail()?;
+    feed.lower_memory_limit(0);
+    assert!(task.step(&chain, 0)?.caught_up);
+    let recovered = task.publication().pin(&chain, 0)?.unwrap();
+    assert_eq!(recovered.layers().len(), 1);
+    assert_eq!(
+        recovered.lookup().transaction(0)?,
+        before.lookup().transaction(0)?
+    );
+    Ok(())
+}
+
+#[test]
 fn an_io_failure_latched_by_redb_replays_only_the_private_layers() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut chain = Branch::default();

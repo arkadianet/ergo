@@ -23,6 +23,16 @@ use crate::types::{
 /// The names of a box's optional registers, in order.
 pub const REGISTER_NAMES: [&str; 6] = ["R4", "R5", "R6", "R7", "R8", "R9"];
 
+/// Lowercase hexadecimal for a 32-byte identifier, without a prefix.
+/// Fill the fixed-size output directly before allocating the JSON string.
+pub fn hex32(bytes: &[u8; 32]) -> String {
+    let mut encoded = [0; 64];
+    hex::encode_to_slice(bytes, &mut encoded).expect("two hex digits per byte");
+    std::str::from_utf8(&encoded)
+        .expect("hex digits are ASCII")
+        .to_owned()
+}
+
 /// A transaction or box that has no JSON form, because its parts cannot be told
 /// apart or written.
 #[derive(Debug)]
@@ -58,7 +68,7 @@ pub fn transaction(tx: &Transaction) -> Result<ScalaTransaction, EncodeError> {
     let mut bytes = VlqWriter::new();
     written("transaction", write_transaction(&mut bytes, tx))?;
     Ok(ScalaTransaction {
-        id: hex::encode(id.as_bytes()),
+        id: hex32(id.as_bytes()),
         inputs: tx.inputs.iter().map(input).collect::<Result<_, _>>()?,
         data_inputs: data_inputs(&tx.data_inputs),
         outputs: outputs(&tx.output_candidates, id)?,
@@ -85,13 +95,13 @@ pub fn unsigned_transaction(
     }
     let id = written("tx_id", transaction_id(&proofless))?;
     Ok(ScalaUnsignedTransaction {
-        id: hex::encode(id.as_bytes()),
+        id: hex32(id.as_bytes()),
         inputs: proofless
             .inputs
             .iter()
             .map(|input| {
                 Ok(ScalaUnsignedInput {
-                    box_id: hex::encode(input.box_id.as_bytes()),
+                    box_id: hex32(input.box_id.as_bytes()),
                     extension: extension(&input.spending_proof)?,
                 })
             })
@@ -106,15 +116,15 @@ pub fn ergo_box(ergo_box: &ErgoBox) -> Result<ScalaOutput, EncodeError> {
     let box_id = written("box_id", ergo_box.box_id())?;
     output(
         &ergo_box.candidate,
-        hex::encode(box_id.as_bytes()),
-        hex::encode(ergo_box.transaction_id.as_bytes()),
+        hex32(box_id.as_bytes()),
+        hex32(ergo_box.transaction_id.as_bytes()),
         ergo_box.index,
     )
 }
 
 pub fn input(input: &Input) -> Result<ScalaInput, EncodeError> {
     Ok(ScalaInput {
-        box_id: hex::encode(input.box_id.as_bytes()),
+        box_id: hex32(input.box_id.as_bytes()),
         spending_proof: ScalaSpendingProof {
             proof_bytes: hex::encode(&input.spending_proof.proof),
             extension: extension(&input.spending_proof)?,
@@ -137,7 +147,7 @@ fn data_inputs(inputs: &[DataInput]) -> Vec<ScalaDataInput> {
     inputs
         .iter()
         .map(|input| ScalaDataInput {
-            box_id: hex::encode(input.box_id.as_bytes()),
+            box_id: hex32(input.box_id.as_bytes()),
         })
         .collect()
 }
@@ -169,7 +179,7 @@ pub fn output(
         .tokens
         .iter()
         .map(|token| ScalaAsset {
-            token_id: hex::encode(token.token_id.as_bytes()),
+            token_id: hex32(token.token_id.as_bytes()),
             amount: token.amount,
         })
         .collect();
@@ -231,6 +241,14 @@ mod tests {
     use super::*;
     use ergo_primitives::reader::VlqReader;
     use ergo_ser::transaction::read_transaction;
+
+    #[test]
+    fn fixed_width_ids_match_lowercase_hex_with_leading_zeroes() {
+        for first in 0..=u8::MAX {
+            let id = std::array::from_fn(|i| first.wrapping_add(i as u8));
+            assert_eq!(hex32(&id), hex::encode(id));
+        }
+    }
 
     /// The spending proof of the last input.
     fn proof_of(tx: &[u8]) -> SpendingProof {

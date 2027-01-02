@@ -357,6 +357,29 @@ fn many_originals(path: &Path) -> Result<Vec<Id>> {
 }
 
 #[test]
+fn conversion_checks_each_section_on_the_current_branch() -> Result<()> {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("state.redb");
+    let ids = many_originals(&path)?;
+    let (db, files, mut converter) = live(&path)?;
+    // The second applied header changed, and a different section lost
+    // its height binding. Only those rows must go into the by-ID stream.
+    let tx = crate::begin_write_qr(&db)?;
+    tx.open_table(crate::store::CHAIN_INDEX)?
+        .insert(2, [71; 32].as_slice())?;
+    tx.open_table(SECTION_HEIGHT_INDEX)?
+        .remove(ids[5].as_slice())?;
+    tx.commit()?;
+    assert_eq!(converter.step()?.heights, 33);
+    let read = db.begin_read()?;
+    for (i, id) in ids[3..].iter().enumerate() {
+        assert_eq!(catalog::by_id(&read, id)?.is_some(), i == 1 || i == 2);
+        assert!(matches!(files.read(&read, id)?, Lookup::Stored(_, bytes) if bytes == b"old"));
+    }
+    Ok(())
+}
+
+#[test]
 fn oversized_receipts_count_each_deleted_original_once_across_restart() -> Result<()> {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("state.redb");
@@ -442,6 +465,45 @@ fn oversized_receipts_still_recheck_applied_bytes_on_the_last_page() -> Result<(
         }
     }
     panic!("conversion accepted conflicting applied bytes")
+}
+
+#[test]
+fn sparse_source_skips_missing_chain_but_rejects_a_bad_entry() -> Result<()> {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("sparse.redb");
+    seed(&path)?;
+    let origin = Origin {
+        nonce: [7; 16],
+        store: [9; 16],
+        height: 1_701,
+        head: [3; 32],
+        sections: 3,
+    };
+    let open = || -> Result<Source> {
+        let db = Database::builder().open_read_only(&path)?;
+        Ok(Source {
+            tx: db.begin_read()?,
+            _database: db,
+        })
+    };
+    {
+        let source = open()?;
+        let mut next = convert::Cursor::default();
+        for count in [512, 1_000, 1_512, 1_701] {
+            assert!(rows::ordered(&source, origin, &mut next)?.is_empty());
+            assert_eq!(next.ordered, count);
+        }
+    }
+    {
+        let db = Database::open(&path)?;
+        let tx = crate::begin_write_qr(&db)?;
+        tx.open_table(crate::store::CHAIN_INDEX)?
+            .insert(702, [1; 31].as_slice())?;
+        tx.commit()?;
+    }
+    let mut next = convert::Cursor::default();
+    assert!(rows::ordered(&open()?, origin, &mut next).is_err());
+    Ok(())
 }
 
 #[test]

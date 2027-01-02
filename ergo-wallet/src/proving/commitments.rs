@@ -169,8 +169,8 @@ fn decompress_point(bytes: &[u8; 33]) -> Result<k256::ProjectivePoint, WalletErr
 /// Tx-level commitment generation. Mirrors Scala
 /// `ErgoProvingInterpreter.generateCommitmentsFor(unsignedTx, ...)`.
 ///
-/// For each input: builds the per-input `ReductionContext`, reduces the
-/// input's `ErgoTree` to a sigma proposition, generates commitments for
+/// For each input: reduces the input's `ErgoTree` to a sigma proposition,
+/// builds the per-input context if needed, generates commitments for
 /// that proposition, and stores the result in the `TransactionHintsBag`
 /// at the input's index. Reduction runs under the node's local script policy,
 /// as for signing.
@@ -190,51 +190,22 @@ pub fn generate_commitments_for_tx(
         )));
     }
 
-    let all_input_extensions: Vec<ergo_ser::input::ContextExtension> = unsigned_tx
-        .inputs
-        .iter()
-        .map(|ui| ui.extension.clone())
-        .collect();
+    let reduction = super::reduction::SyntheticReduction::new(
+        state_context,
+        boxes_to_spend,
+        data_boxes,
+        &unsigned_tx.output_candidates,
+        |i| &unsigned_tx.inputs[i].extension,
+    );
 
     let mut tbag = crate::proving::hints::TransactionHintsBag::empty();
     let _policy = ergo_sigma::policy::ScriptPolicyScope::local(
         ergo_sigma::policy::LocalScriptPolicy::STANDARD,
     );
 
-    for (idx, (unsigned_input, input_box)) in unsigned_tx
-        .inputs
-        .iter()
-        .zip(boxes_to_spend.iter())
-        .enumerate()
-    {
-        let owned_rc = state_context.build_reduction_owned(
-            input_box,
-            &unsigned_input.extension,
-            boxes_to_spend,
-            data_boxes,
-            &unsigned_tx.output_candidates,
-            &all_input_extensions,
-        );
-        let reduction_ctx = owned_rc.as_borrowed();
-
+    for idx in 0..unsigned_tx.inputs.len() {
         let mut reduce_cost = ergo_primitives::cost::CostAccumulator::recording_only();
-        let ergo_tree = input_box.candidate.ergo_tree();
-
-        let residual_sigma: SigmaBoolean = match ergo_sigma::reduce::trivial_reduce(ergo_tree) {
-            Ok(prop) => prop,
-            Err(ergo_sigma::reduce::ReductionError::NotTriviallyReducible)
-            | Err(ergo_sigma::reduce::ReductionError::BodyConstantNotSigmaProp(_)) => {
-                ergo_sigma::evaluator::reduce_expr_with_cost(
-                    &ergo_tree.body,
-                    &reduction_ctx,
-                    &ergo_tree.constants,
-                    &mut reduce_cost,
-                )
-                .map_err(|e| WalletError::TxBuild(format!("reduce: {e:?}")))?
-            }
-            Err(e) => return Err(WalletError::TxBuild(format!("trivial_reduce: {e:?}"))),
-        };
-
+        let residual_sigma = reduction.reduce(idx, &mut reduce_cost)?;
         let bag = generate_commitments_for(&residual_sigma, generate_for, rng)?;
         tbag.replace_for_input(idx as u32, bag);
     }

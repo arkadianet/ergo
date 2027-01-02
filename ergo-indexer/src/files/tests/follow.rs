@@ -192,6 +192,115 @@ fn overflow_falls_back_and_a_tiny_budget_still_reaches_the_tip() -> Result<()> {
 }
 
 #[test]
+fn a_smaller_window_waits_for_both_tips_and_replaces_an_idle_view() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut chain = Branch::default();
+    chain.extend(4, TREE_A);
+    let feed = Feed::new(0);
+    let mut task = chain.follower(dir.path(), &feed)?;
+    feed.lower_memory_limit(0);
+    feed.lower_memory_limit(64 << 20);
+    assert!(!task.step(&chain, 2)?.caught_up);
+    assert!(task.memory() > 0);
+    chain.headers = 5;
+    assert!(task.step(&chain, 2)?.caught_up);
+    let publication = task.publication();
+    let before = publication.pin(&chain, 0)?.unwrap();
+    assert_eq!(before.layers().len(), 4);
+
+    chain.headers = 4;
+    assert!(task.step(&chain, 0)?.caught_up);
+    assert_eq!(task.memory(), 0);
+    let after = publication.pin(&chain, 0)?.unwrap();
+    assert!(after.layers().is_empty());
+    let old = before.lookup().transaction(2)?.unwrap();
+    assert_eq!(after.lookup().transaction(2)?.unwrap(), old);
+    chain.anchors.truncate(2);
+    chain.extend(4, TREE_B);
+    assert_eq!(task.step(&chain, 2)?.rolled_back, 2);
+    let fork = publication.pin(&chain, 0)?.unwrap();
+    assert_ne!(fork.lookup().transaction(2)?.unwrap(), old);
+    assert_eq!(after.lookup().transaction(2)?.unwrap(), old);
+    assert_eq!(before.lookup().transaction(2)?.unwrap(), old);
+    Ok(())
+}
+
+#[test]
+fn a_deferred_or_failed_trim_keeps_the_window_for_retry() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut chain = Branch::default();
+    chain.extend(4, TREE_A);
+    let feed = Feed::new(0);
+    let available = Arc::new(AtomicU32::new(0));
+    let space = available.clone();
+    let mut task = chain
+        .follower(dir.path(), &feed)?
+        .with_space_check(move |extra| {
+            if extra > 0 && space.load(Relaxed) == 0 {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            Ok(())
+        });
+    task.step(&chain, 4)?;
+    let bytes = task.memory();
+    let before = task.publication().pin(&chain, 0)?.unwrap();
+    let limit = before.layers().last().unwrap().memory();
+    feed.lower_memory_limit(limit);
+    task.step(&chain, 0)?;
+    assert_eq!(task.memory(), bytes);
+    assert!(Arc::ptr_eq(
+        &before,
+        &task.publication().pin(&chain, 0)?.unwrap()
+    ));
+    available.store(1, Relaxed);
+    crate::files::spill::FAIL_SNAPSHOT_AFTER.set(Some(0));
+    assert!(task.step(&chain, 0)?.caught_up);
+    assert!(Arc::ptr_eq(
+        &before,
+        &task.publication().pin(&chain, 0)?.unwrap()
+    ));
+    task.step(&chain, 0)?;
+    assert_eq!(task.memory(), bytes);
+    assert_eq!(task.tip(), chain.tip());
+    chain.extend(5, TREE_A);
+    task.step(&chain, 1)?;
+    assert_eq!(task.memory(), limit);
+    let after = task.publication().pin(&chain, 0)?.unwrap();
+    assert_eq!(after.layers().len(), 1);
+    assert_eq!(
+        after.lookup().transaction(0)?,
+        before.lookup().transaction(0)?
+    );
+    Ok(())
+}
+
+#[test]
+fn an_already_fitting_window_only_changes_future_admission() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut chain = Branch::default();
+    chain.extend(3, TREE_A);
+    let feed = Feed::new(0);
+    let mut task = chain
+        .follower(dir.path(), &feed)?
+        .with_space_check(|extra| {
+            assert_eq!(extra, 0);
+            Ok(())
+        });
+    task.step(&chain, 3)?;
+    let pin = task.publication().pin(&chain, 0)?.unwrap();
+    feed.lower_memory_limit(task.memory());
+    task.step(&chain, 0)?;
+    assert!(Arc::ptr_eq(
+        &pin,
+        &task.publication().pin(&chain, 0)?.unwrap()
+    ));
+    chain.extend(4, TREE_A);
+    assert!(task.step(&chain, 1)?.caught_up);
+    assert_eq!(task.memory(), 0);
+    Ok(())
+}
+
+#[test]
 fn followers_resume_at_durable_groups_and_merge_behind_an_old_reader() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut chain = Branch::default();
@@ -328,7 +437,9 @@ fn grouped_box_records_check_spending_identity_and_support_full_transaction_fall
     for fallback in [false, true] {
         let mut chain = Branch::default();
         for (i, mut b) in blocks().into_iter().enumerate() {
-            if i == 0 && fallback {
+            // Exercise whole-transaction fallback for a spending input
+            // as well as a creating output.
+            if (i == 0 || i == 2) && fallback {
                 b.transactions[33] |= 128;
                 b.transactions.insert(34, 0);
             }
@@ -391,15 +502,116 @@ fn grouped_box_records_check_spending_identity_and_support_full_transaction_fall
         assert_eq!(chain.reads.load(Relaxed), 5);
         assert!(records.iter().any(|b| b.is_spent()));
         assert!(records.iter().any(|b| !b.is_spent()));
+        // Mixed, out-of-order and repeated requests must keep both the
+        // output candidate and its optional proof in the original slot.
+        let slots = [0, records.len() - 1, 1, 0, records.len() - 1];
+        let page = slots.map(|i| numbers[i]);
+        assert_eq!(
+            view.boxes(&chain, &page)?,
+            slots.map(|i| records[i].clone())
+        );
+        // Repeated and out-of-order hits across more than two windows.
+        // Absent proofs leave a gap between the range and result slots.
+        let spent: Vec<_> = (0..records.len())
+            .filter(|&i| records[i].is_spent())
+            .collect();
+        let live = records.iter().position(|b| !b.is_spent()).unwrap();
+        let slots = [spent[1], spent[0], live, spent[2], spent[1]].repeat(71);
+        let request: Vec<_> = slots.iter().map(|&i| numbers[i]).collect();
+        let expected: Vec<_> = slots.iter().map(|&i| records[i].clone()).collect();
+        assert_eq!(view.boxes(&chain, &request)?, expected);
+        assert!(view.boxes(&chain, &[])?.is_empty());
         for (n, row) in numbers.into_iter().zip(records) {
             let id = row.box_data.box_id().unwrap();
             assert_eq!(row.global_index, n as i64);
+            assert_eq!(view.boxes(&chain, &[n])?, std::slice::from_ref(&row));
+            let mut created = row.clone();
+            created.spending_tx_id = None;
+            created.spending_height = None;
+            created.spending_proof = None;
+            assert_eq!(
+                view.outputs(&chain, &[n], false)?,
+                [(*id.as_bytes(), created)]
+            );
             assert_eq!(view.box_by_id(&chain, id.as_bytes())?, Some(row));
             let mut alias = *id.as_bytes();
             alias[15] ^= 1;
             assert_eq!(view.box_by_id(&chain, &alias)?, None);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn variable_length_payouts_and_proofs_agree_with_point_reads_in_both_directions() -> Result<()> {
+    use ergo_ser::{
+        input::{ContextExtension, SpendingProof},
+        token::Token,
+    };
+    let k = token_id();
+    let payout = Transaction {
+        inputs: vec![input(k)],
+        data_inputs: vec![],
+        output_candidates: (0..9)
+            .map(|i| {
+                let tokens = if i % 2 == 0 {
+                    vec![Token {
+                        token_id: k,
+                        amount: 1 << i,
+                    }]
+                } else {
+                    vec![]
+                };
+                candidate(TREE_A, tokens)
+            })
+            .collect(),
+    };
+    let spend = Transaction {
+        inputs: (0..9)
+            .map(|i| {
+                let mut s = input(box_id(&payout, i));
+                s.spending_proof = SpendingProof::new(
+                    vec![i as u8; usize::from(i) * 33],
+                    ContextExtension::empty(),
+                )
+                .unwrap();
+                s
+            })
+            .collect(),
+        data_inputs: vec![],
+        output_candidates: vec![candidate(TREE_B, vec![]), candidate(TREE_A, vec![])],
+    };
+    let mut chain = Branch::default();
+    let block = make_block(Tip::default(), vec![payout, spend], 1);
+    let at = Anchor {
+        height: 1,
+        head: hash(&block.header),
+    };
+    chain.blocks.insert(at.head, block);
+    chain.anchors.push((at, k));
+    chain.durable = 1;
+    let dir = tempfile::tempdir()?;
+    let mut task = chain.follower(dir.path(), &Feed::new(0))?;
+    task.step(&chain, 1)?;
+    let view = task.publication().pin(&chain, 0)?.unwrap();
+    assert_eq!(view.tip().next_box, 11);
+    assert!(view.lookup().output(8)?.unwrap().direct.is_some());
+    assert!(view.lookup().spending_input(8)?.unwrap().direct.is_some());
+    let mut order: Vec<_> = (0..11).collect();
+    order.extend((0..11).rev());
+    // Cover every pair of offsets, including gaps in both directions,
+    // repetitions and transitions through outputs without a proof.
+    for from in 0..11 {
+        for to in 0..11 {
+            order.extend([from, to]);
+        }
+    }
+    let expected = order
+        .iter()
+        .map(|n| Ok(view.boxes(&chain, &[*n])?.pop().unwrap()))
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(view.boxes(&chain, &order)?, expected);
+    assert!(view.boxes(&chain, &[9, 10, 11]).is_err());
     Ok(())
 }
 
@@ -411,10 +623,17 @@ fn the_directory_cannot_bind_a_proof_from_a_different_box() -> Result<()> {
     let mut task = chain.follower(dir.path(), &Feed::new(0))?;
     task.step(&chain, 3)?;
     let view = task.publication().pin(&chain, 0)?.unwrap();
+    let expected = view.boxes(&chain, &[0])?.pop().unwrap();
+    let id = expected.box_data.box_id().unwrap();
+    assert_eq!(view.box_by_id(&chain, id.as_bytes())?, Some(expected));
     let input = view.lookup().spending_input(0)?.unwrap();
     let at = input.direct.unwrap().start as usize;
     chain.blocks.get_mut(&input.body.head).unwrap().transactions[at] ^= 1;
     assert!(view.boxes(&chain, &[0]).is_err());
+    let mut page = vec![1; 129];
+    page.extend([1, 2, 0, 1]);
+    assert!(view.boxes(&chain, &page).is_err());
+    assert!(view.box_by_id(&chain, id.as_bytes()).is_err());
     Ok(())
 }
 
@@ -455,6 +674,78 @@ fn offline_revalidation_replays_only_the_requested_tail_without_writing() -> Res
         chain.at(GROUP)
     );
     assert_ne!(std::fs::read(&copy)?, b"torn");
+    Ok(())
+}
+
+#[test]
+fn transaction_page_keeps_mixed_layouts_in_order_and_checks_the_full_read() -> Result<()> {
+    let mut previous = token_id();
+    let mut txs = Vec::new();
+    for i in 0..3 {
+        let tx = Transaction {
+            inputs: vec![input(previous)],
+            data_inputs: if i == 1 {
+                vec![]
+            } else {
+                vec![ergo_ser::input::DataInput {
+                    box_id: Digest32::from_bytes([i + 1; 32]),
+                }]
+            },
+            output_candidates: vec![candidate(TREE_A, vec![])],
+        };
+        previous = box_id(&tx, 0);
+        txs.push(tx);
+    }
+    let mut block = make_block(Tip::default(), txs, 1);
+    // A non-minimal input count in just the first transaction.
+    assert_eq!(block.transactions[33], 1);
+    block.transactions[33] |= 128;
+    block.transactions.insert(34, 0);
+    let mut chain = Branch::default();
+    let head = hash(&block.header);
+    chain.anchors.push((Anchor { height: 1, head }, previous));
+    chain.blocks.insert(head, block);
+    chain.durable = 1;
+    let dir = tempfile::tempdir()?;
+    let mut task = chain.follower(dir.path(), &Feed::new(0))?;
+    task.step(&chain, 1)?;
+    let view = task.publication().pin(&chain, 0)?.unwrap();
+    let numbers = [2, 0, 1, 2, 1, 0];
+    chain.reads.store(0, Relaxed);
+    let rows = view.transactions(&chain, &numbers)?;
+    assert_eq!(chain.reads.load(Relaxed), 1);
+    for (&n, row) in numbers.iter().zip(&rows) {
+        assert_eq!(row.global_index, n as i64);
+        assert_eq!(row.output_nums, [n as i64]);
+        if n == 1 {
+            assert!(row.data_inputs.is_empty());
+        } else {
+            assert_eq!(row.data_inputs, [Digest32::from_bytes([n as u8 + 1; 32])]);
+        }
+        assert_eq!(
+            view.transaction_by_id(&chain, row.id.as_bytes())?.as_ref(),
+            Some(row)
+        );
+    }
+    let ids = rows.iter().map(|row| row.id).collect::<Vec<_>>();
+    assert_eq!(view.transactions_by_id(&chain, &[])?, Some(Vec::new()));
+    assert_eq!(view.transactions_by_id(&chain, &ids)?.unwrap(), rows);
+    let mut alias = *ids[0].as_bytes();
+    alias[31] ^= 1; // Same index prefix, different full ID.
+    let alias = Digest32::from_bytes(alias);
+    assert!(view
+        .transactions_by_id(&chain, &[ids[0], alias, ids[1]])?
+        .is_none());
+
+    // A changed input ID must fail the independent whole-transaction check.
+    chain.blocks.get_mut(&head).unwrap().transactions[35] ^= 1;
+    assert!(view.transactions(&chain, &numbers).is_err());
+    assert!(view
+        .transaction_by_id(&chain, rows[1].id.as_bytes())
+        .is_err());
+    // A miss before the corrupt row must still stop the search.
+    assert!(view.transactions_by_id(&chain, &[alias, ids[1]])?.is_none());
+    assert!(view.transactions_by_id(&chain, &[ids[1], alias]).is_err());
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 //! EGF1 frames. Bounds are independent of the encoder's packing target.
 
-use super::{Dictionary, Section, Stream};
+use super::{Dictionary, Section, Stream, BODY_TARGET, LARGE_TX_TARGET};
 use crate::{hash, invalid, wire::Cursor};
 use std::io::Result;
 use zstd::bulk::{Compressor, Decompressor};
@@ -66,9 +66,15 @@ impl Part {
 fn bounds(parts: &[Part]) -> Result<(u32, u32)> {
     let mut first = u32::MAX;
     let mut last = 0;
-    let mut ids = std::collections::HashSet::new();
-    for part in parts {
-        if parts.len() > 1 && !ids.insert(&part.section.id) {
+    // Small frames are common near the tip. Larger frames have already
+    // passed the part-count bound, so reserve space for all the IDs.
+    let mut ids = (parts.len() > 8).then(|| std::collections::HashSet::with_capacity(parts.len()));
+    for (i, part) in parts.iter().enumerate() {
+        let duplicate = match &mut ids {
+            Some(ids) => !ids.insert(&part.section.id),
+            None => parts[..i].iter().any(|p| p.section.id == part.section.id),
+        };
+        if duplicate {
             return Err(invalid("duplicate section ID in one block frame"));
         }
         first = first.min(part.section.height);
@@ -187,6 +193,37 @@ impl Encoder {
             plain: Vec::with_capacity(target),
             parts: Vec::new(),
         })
+    }
+
+    /// Start a height in an ordered body batch. Pass zero if its transaction
+    /// section is absent. A large section can share with its own extension
+    /// but never with either neighbor, even if both neighbors are large.
+    pub fn begin_batched_body(
+        &mut self,
+        transaction_bytes: usize,
+        emit: &mut impl FnMut(Packed) -> Result<()>,
+    ) -> Result<()> {
+        self.begin_body_with_cap(transaction_bytes, LARGE_TX_TARGET, emit)
+    }
+
+    pub(super) fn begin_body_with_cap(
+        &mut self,
+        transaction_bytes: usize,
+        cap: usize,
+        emit: &mut impl FnMut(Packed) -> Result<()>,
+    ) -> Result<()> {
+        if self.stream != Stream::Body || !(BODY_TARGET..=MAX_RAW).contains(&cap) {
+            return Err(invalid("invalid batched body target"));
+        }
+        let large = transaction_bytes > BODY_TARGET && cap > BODY_TARGET;
+        if large || self.target != BODY_TARGET {
+            self.flush(emit)?;
+            self.target = if large { cap } else { BODY_TARGET };
+            // Grow once, only on demand. Appending a small extension to a
+            // nearly full transaction section could otherwise double capacity.
+            self.plain.reserve_exact(self.target);
+        }
+        Ok(())
     }
 
     /// `emit` receives each complete frame in order. Call `flush` before
@@ -431,6 +468,19 @@ impl<'a> Decoder<'a> {
 
     fn parts(stream: Stream, h: &Header, prefix: &[u8]) -> Result<Vec<Part>> {
         let mut c = Cursor::new(&prefix[HEADER..]);
+        if h.count == 1 {
+            // A single descriptor must cover the entire frame and
+            // establish both ends of its height interval.
+            let part = Part::read(&mut c, stream, 0)?;
+            c.end()?;
+            if part.length > h.raw as u32 {
+                return Err(invalid("section part exceeds block frame"));
+            }
+            if part.length != h.raw as u32 || part.section.height != h.first || h.first != h.last {
+                return Err(invalid("block frame table disagrees with header"));
+            }
+            return Ok(vec![part]);
+        }
         let mut parts = Vec::with_capacity(h.count);
         let mut position = 0;
         for _ in 0..h.count {
@@ -461,12 +511,15 @@ impl<'a> Decoder<'a> {
         {
             return Err(invalid("expected one bounded Zstd frame"));
         }
-        let mut out = vec![0; length];
+        // Zstd's Vec adapter exposes the spare capacity and sets the
+        // initialized length on success. Avoid clearing a whole frame
+        // immediately before the decoder overwrites it.
+        let mut out = Vec::with_capacity(length);
         let n = self
             .zstd
-            .decompress_to_buffer(bytes, out.as_mut_slice())
+            .decompress_to_buffer(bytes, &mut out)
             .map_err(|_| invalid("invalid compressed block frame"))?;
-        if n != length {
+        if n != length || out.len() != length {
             return Err(invalid("wrong decompressed block frame length"));
         }
         Ok(out)

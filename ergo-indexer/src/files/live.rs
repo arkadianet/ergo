@@ -93,9 +93,9 @@ impl View {
         let desc = dir == SortDir::Desc;
         let mut sources: Vec<Source<'_>> = vec![];
         for run in &self.prefix().runs {
-            let range = bounds.ranks(run)?;
-            if !range.is_empty() {
-                sources.push(Box::new(run.ranks(range, desc)?));
+            let rows = run.between(&bounds.lo, &bounds.hi, desc)?;
+            if !rows.is_empty() {
+                sources.push(Box::new(rows));
             }
         }
         if let Some(spill) = &self.spill {

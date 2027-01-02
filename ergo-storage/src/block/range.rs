@@ -45,6 +45,16 @@ impl Assembly {
         Ok(found)
     }
 
+    /// Add a descriptor the caller already located in this checked
+    /// frame. A missing slot or a different section is an error.
+    pub fn add_at(&mut self, frame: &Frame, slot: usize) -> Result<()> {
+        let (part, bytes) = frame
+            .pieces()
+            .nth(slot)
+            .ok_or_else(|| invalid("unknown block frame part"))?;
+        self.piece(part, bytes)
+    }
+
     fn piece(&mut self, part: &Part, bytes: &[u8]) -> Result<()> {
         if self.section != part.section {
             return Err(invalid("inconsistent block section identity"));

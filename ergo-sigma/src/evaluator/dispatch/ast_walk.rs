@@ -253,9 +253,17 @@ pub(in crate::evaluator) fn substitute_deserialize(
     ctx: &super::ReductionContext<'_>,
     cost: &mut ergo_primitives::cost::CostAccumulator,
 ) -> Result<ergo_ser::opcode::ConstructorType, super::EvalError> {
-    let mut types = ergo_ser::opcode::ConstructorTypes::default();
-    let mut extension_bytes = std::collections::HashMap::new();
-    substitute_node(expr, ctx, cost, &mut types, &mut extension_bytes).map(|node| node.now)
+    substitute_node(expr, ctx, cost, &mut Substitution::default()).map(|node| node.now)
+}
+
+#[derive(Default)]
+struct Substitution {
+    types: ergo_ser::opcode::ConstructorTypes,
+    extension_bytes: std::collections::HashMap<u8, std::sync::OnceLock<Option<Vec<u8>>>>,
+    /// Completed siblings on the path from the root. A node consumes just
+    /// its own children's suffix of each stack, in wire order.
+    parsed: Vec<ergo_ser::opcode::ConstructorType>,
+    rebuilt: Vec<ergo_ser::opcode::ConstructorType>,
 }
 
 /// A visited node of the substitution walk.
@@ -274,13 +282,12 @@ fn substitute_node(
     expr: &mut Expr,
     ctx: &super::ReductionContext<'_>,
     cost: &mut ergo_primitives::cost::CostAccumulator,
-    types: &mut ergo_ser::opcode::ConstructorTypes,
-    extension_bytes: &mut std::collections::HashMap<u8, std::sync::OnceLock<Option<Vec<u8>>>>,
+    walk: &mut Substitution,
 ) -> Result<Substituted, super::EvalError> {
     use super::EvalError;
     use ergo_ser::opcode::{check_rebuilt_constructor, ConstructorError};
     let Expr::Op(node) = expr else {
-        let tpe = types.node_type(expr, &[]);
+        let tpe = walk.types.node_type(expr, &[]);
         return Ok(Substituted {
             changed: false,
             parsed: tpe.clone(),
@@ -288,9 +295,18 @@ fn substitute_node(
         });
     };
     if let Payload::FuncValue { args, .. } = &node.payload {
-        types.bind_args(args);
+        walk.types.bind_args(args);
     }
-    let children: Vec<&mut Expr> = match &mut node.payload {
+    let first = walk.parsed.len();
+    let mut changed = false;
+    let mut visit = |child: &mut Expr| -> Result<(), EvalError> {
+        let child = substitute_node(child, ctx, cost, walk)?;
+        changed |= child.changed;
+        walk.parsed.push(child.parsed);
+        walk.rebuilt.push(child.now);
+        Ok(())
+    };
+    match &mut node.payload {
         Payload::Zero
         | Payload::ValUse { .. }
         | Payload::ConstPlaceholder { .. }
@@ -298,69 +314,73 @@ fn substitute_node(
         | Payload::BoolCollection { .. }
         | Payload::GetVar { .. }
         | Payload::DeserializeContext { .. }
-        | Payload::NoneValue { .. } => vec![],
-        Payload::One(a) => vec![a],
-        Payload::Two(a, b) => vec![a, b],
-        Payload::Three(a, b, c) => vec![a, b, c],
-        Payload::Four(a, b, c, d) => vec![a, b, c, d],
-        Payload::ValDef { rhs, .. } | Payload::FunDef { rhs, .. } => vec![rhs],
-        Payload::BlockValue { items, result } => {
-            let mut v: Vec<&mut Expr> = items.iter_mut().collect();
-            v.push(result);
-            v
+        | Payload::NoneValue { .. } => {}
+        Payload::One(a)
+        | Payload::ValDef { rhs: a, .. }
+        | Payload::FunDef { rhs: a, .. }
+        | Payload::FuncValue { body: a, .. }
+        | Payload::SelectField { input: a, .. }
+        | Payload::ExtractRegisterAs { input: a, .. }
+        | Payload::NumericCast { input: a, .. } => visit(a)?,
+        Payload::Two(a, b) => {
+            visit(a)?;
+            visit(b)?;
         }
-        Payload::FuncValue { body, .. } => vec![body],
-        Payload::MethodCall { obj, args, .. } => {
-            let mut v = vec![obj.as_mut()];
-            v.extend(args.iter_mut());
-            v
+        Payload::Three(a, b, c) => {
+            visit(a)?;
+            visit(b)?;
+            visit(c)?;
+        }
+        Payload::Four(a, b, c, d) => {
+            visit(a)?;
+            visit(b)?;
+            visit(c)?;
+            visit(d)?;
+        }
+        Payload::BlockValue { items, result } => {
+            items.iter_mut().try_for_each(&mut visit)?;
+            visit(result)?;
+        }
+        Payload::MethodCall { obj, args, .. } | Payload::FuncApply { func: obj, args } => {
+            visit(obj)?;
+            args.iter_mut().try_for_each(visit)?;
         }
         Payload::ConcreteCollection { items, .. }
         | Payload::Tuple { items }
-        | Payload::SigmaCollection { items } => items.iter_mut().collect(),
-        Payload::SelectField { input, .. }
-        | Payload::ExtractRegisterAs { input, .. }
-        | Payload::NumericCast { input, .. } => vec![input],
+        | Payload::SigmaCollection { items } => items.iter_mut().try_for_each(visit)?,
         Payload::DeserializeRegister { default, .. } => {
-            default.as_deref_mut().into_iter().collect()
+            if let Some(default) = default {
+                visit(default)?;
+            }
         }
         Payload::ByIndex {
             input,
             index,
             default,
         } => {
-            let mut v = vec![input.as_mut(), index.as_mut()];
-            v.extend(default.as_deref_mut());
-            v
+            visit(input)?;
+            visit(index)?;
+            if let Some(default) = default {
+                visit(default)?;
+            }
         }
-        Payload::FuncApply { func, args } => {
-            let mut v = vec![func.as_mut()];
-            v.extend(args.iter_mut());
-            v
-        }
-    };
-    let mut changed = false;
-    let mut parsed_types = Vec::with_capacity(children.len());
-    let mut child_types = Vec::with_capacity(children.len());
-    for child in children {
-        let child = substitute_node(child, ctx, cost, types, extension_bytes)?;
-        changed |= child.changed;
-        parsed_types.push(child.parsed);
-        child_types.push(child.now);
     }
+    let child_types = &walk.rebuilt[first..];
     // Deliberately match the JVM quirk: only the rule's direct ClassCastException
     // is swallowed. Reflective ancestor construction is OUTSIDE that catch and
     // its InvocationTargetException must reject even on a dead branch.
     // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/core/shared/src/main/scala/sigma/kiama/rewriting/Rewriter.scala#L180-L191
     // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/core/shared/src/main/scala/sigma/kiama/rewriting/Rewriter.scala#L448-L473
     if changed {
-        check_rebuilt_constructor(expr, &child_types)
+        check_rebuilt_constructor(expr, child_types)
             .map_err(|_| EvalError::RuntimeException("deserialize ancestor constructor failed"))?;
     }
     // The binding store holds the types the definitions had when parsed, but
     // for those a script in a box value may have bound.
-    let mut parsed_type = types.node_type(expr, &parsed_types);
-    let Expr::Op(node) = expr else { unreachable!() };
+    let mut parsed_type = walk.types.node_type(expr, &walk.parsed[first..]);
+    let Expr::Op(node) = &*expr else {
+        unreachable!()
+    };
     if matches!(node.payload, Payload::ValUse { .. }) {
         if let Some(tpe) = crate::evaluator::static_types::read_type(node) {
             parsed_type = Ok(Some(tpe));
@@ -384,31 +404,42 @@ fn substitute_node(
         // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L1343-L1358
         parsed_type.clone()
     } else {
-        ergo_ser::opcode::ConstructorTypes::default().node_type(expr, &child_types)
+        ergo_ser::opcode::ConstructorTypes::default().node_type(expr, child_types)
     };
+    // A register's only child is its default. Keep its new type in case
+    // the register is absent, then free the suffix for the next subtree.
+    let default_type = if matches!(
+        node.payload,
+        Payload::DeserializeRegister {
+            default: Some(_),
+            ..
+        }
+    ) {
+        walk.rebuilt.pop()
+    } else {
+        None
+    };
+    walk.parsed.truncate(first);
+    walk.rebuilt.truncate(first);
     let unchanged = |parsed, now| Substituted {
         changed,
         parsed,
         now,
     };
     let Expr::Op(node) = expr else { unreachable!() };
-    let (source, tpe, default) = match &node.payload {
+    let (source, tpe) = match &node.payload {
         Payload::DeserializeContext { id, tpe } => {
             let source = match ctx.extension.get(id) {
                 // Interpreter checks the source's declared type BEFORE .value.
                 Some((t @ SigmaType::SColl(elem), v)) if **elem == SigmaType::SByte => {
-                    let cache = extension_bytes.entry(*id).or_default();
+                    let cache = walk.extension_bytes.entry(*id).or_default();
                     Some(deserialize_value_bytes(t, v, cache)?)
                 }
                 _ => None,
             };
-            (source, tpe, None)
+            (source, tpe)
         }
-        Payload::DeserializeRegister {
-            reg_id,
-            tpe,
-            default,
-        } => {
+        Payload::DeserializeRegister { reg_id, tpe, .. } => {
             let source = match ctx.self_box {
                 Some(b) => match reg_id {
                     // ErgoBoxCandidate.get synthesizes every mandatory register.
@@ -434,7 +465,7 @@ fn substitute_node(
                 },
                 None => None,
             };
-            (source, tpe, default.as_deref())
+            (source, tpe)
         }
         _ => return Ok(unchanged(parsed_type, rebuilt_type)),
     };
@@ -485,17 +516,17 @@ fn substitute_node(
     // A failed unchecked source cast leaves the macro unresolved, including its
     // default. Only an absent register selects the already rewritten default.
     // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/interpreter/shared/src/main/scala/org/ergoplatform/ErgoLikeInterpreter.scala#L17-L39
-    if source.is_none() {
-        if let Some(default) = default {
-            let copy = default.clone();
-            crate::evaluator::static_types::copy_fresh_roots(default, &copy);
-            let fresh = crate::evaluator::static_types::take_fresh_root(default);
-            let root_read = crate::evaluator::static_types::take_read_type(default);
-            *expr = copy;
+    if let (None, Payload::DeserializeRegister { default, .. }) = (source, &mut node.payload) {
+        if let Some(default) = default.take() {
+            // Move the default out of its box. Only its root changes
+            // address; every descendant keeps its recorded read type.
+            let fresh = crate::evaluator::static_types::take_fresh_root(&default);
+            let root_read = crate::evaluator::static_types::take_read_type(&default);
+            *expr = *default;
             if fresh {
                 crate::evaluator::static_types::mark_fresh_root(expr);
             }
-            let now = child_types.pop().unwrap_or(Ok(None));
+            let now = default_type.unwrap_or(Ok(None));
             crate::evaluator::static_types::put_read_type(expr, root_read);
             if now != parsed_type {
                 crate::evaluator::static_types::note_retyped();

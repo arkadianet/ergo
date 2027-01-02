@@ -63,62 +63,56 @@ pub(super) fn recent_blocks_for_tip(
             tip_id,
             proof_scan,
             blocks: blocks.clone(),
+            delivered: None,
         });
     }
     blocks
 }
 
-/// Layer the transient `delivered_by` first-deliverer fact onto a
-/// committed (tip-cached) recent-blocks tail.
-///
-/// The tip-keyed `recent_blocks` cache holds committed-state only — its
-/// `Arc` is reused until the full-block tip advances or a proof expires. The
-/// first deliverer of a block, by contrast, is a live P2P observation
-/// that can be recorded AFTER the tip was cached, so it is merged in here
-/// at serve-build time rather than baked into the cache (which would pin a
-/// stale or absent deliverer until the next tip change).
-///
-/// For each block whose `header_id` (hex) resolves in the ring, sets
-/// `delivered_by` to the first deliverer's socket address; blocks not in
-/// the ring keep `None`. Returns the input `Arc` UNCHANGED when no block
-/// in the window has a recorded deliverer — the steady-state synced case,
-/// kept allocation-free — and only clones into a fresh `Vec` when at least
-/// one deliverer is found.
-pub(super) fn merge_delivered_by(
+/// Reuse the projection while both the committed tail and first-deliverer
+/// observations are unchanged. An incomplete walk (or a read failure) may
+/// leave an older cache in place, so only associate the actual cached tail.
+pub(super) fn with_deliverers(
     committed: Arc<Vec<ApiRecentBlock>>,
     ring: &super::super::first_deliverer::FirstDelivererRing,
+    cache: Option<&mut RecentBlocksCache>,
 ) -> Arc<Vec<ApiRecentBlock>> {
-    // First pass: does any block in the window have a recorded deliverer?
-    // Avoids allocating a new Vec on the common (fully-synced, ring-cold-
-    // for-this-window) path where every lookup misses.
-    let any = committed.iter().any(|b| {
-        decode_header_id(&b.header_id)
-            .map(|id| ring.get(&id).is_some())
-            .unwrap_or(false)
-    });
-    if !any {
-        return committed;
-    }
-    let merged: Vec<ApiRecentBlock> = committed
-        .iter()
-        .map(|b| {
-            let delivered_by = decode_header_id(&b.header_id)
-                .and_then(|id| ring.get(&id).map(|d| d.peer.to_string()));
-            ApiRecentBlock {
-                delivered_by,
-                ..b.clone()
+    let Some(cache) = cache.filter(|c| Arc::ptr_eq(&c.blocks, &committed)) else {
+        return merge_delivered_by(committed, ring);
+    };
+    let revision = ring.revision();
+    if let Some((prev, published)) = &cache.delivered {
+        if *prev == revision {
+            if let Some(blocks) = published.upgrade() {
+                return blocks;
             }
-        })
-        .collect();
-    Arc::new(merged)
+        }
+    }
+    let blocks = merge_delivered_by(committed, ring);
+    cache.delivered = Some((revision, Arc::downgrade(&blocks)));
+    blocks
 }
 
-/// Decode a 64-char lowercase-hex header id back to its 32 bytes for a
-/// ring lookup. Returns `None` on any malformed input (wrong length / non-
-/// hex) — those simply miss the ring and surface `delivered_by = None`.
+/// A late delivery must not change the committed tail or earlier snapshots.
+/// Only copy a shared vector on the first match.
+fn merge_delivered_by(
+    mut committed: Arc<Vec<ApiRecentBlock>>,
+    ring: &super::super::first_deliverer::FirstDelivererRing,
+) -> Arc<Vec<ApiRecentBlock>> {
+    for i in 0..committed.len() {
+        if let Some(delivery) =
+            decode_header_id(&committed[i].header_id).and_then(|id| ring.get(&id))
+        {
+            Arc::make_mut(&mut committed)[i].delivered_by = Some(delivery.peer.to_string());
+        }
+    }
+    committed
+}
+
 fn decode_header_id(hex_id: &str) -> Option<[u8; 32]> {
-    let bytes = hex::decode(hex_id).ok()?;
-    bytes.try_into().ok()
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(hex_id, &mut bytes).ok()?;
+    Some(bytes)
 }
 
 fn committed_header(
@@ -1223,5 +1217,60 @@ mod tests {
             Arc::ptr_eq(&committed, &merged),
             "no deliverer in window must reuse the input Arc, not reallocate",
         );
+    }
+
+    #[test]
+    fn late_deliveries_and_evictions_refresh_only_the_matching_tail() {
+        use crate::node::first_deliverer::FirstDelivererRing;
+        use std::time::Instant;
+        let now = Instant::now();
+        let id = [0xAE; 32];
+        let peer = "203.0.113.17:9030".parse().unwrap();
+        let other = "203.0.113.18:9030".parse().unwrap();
+        let mut ring = FirstDelivererRing::new();
+        let committed = Arc::new(vec![recent_block_stub(id, 15)]);
+        let mut cache = RecentBlocksCache {
+            blocks: committed.clone(),
+            tip_id: id,
+            proof_scan: 1,
+            delivered: None,
+        };
+        let initial = with_deliverers(committed.clone(), &ring, Some(&mut cache));
+        assert!(Arc::ptr_eq(&committed, &initial));
+
+        ring.record(id, peer, now);
+        let first = with_deliverers(committed.clone(), &ring, Some(&mut cache));
+        assert_eq!(first[0].delivered_by.as_deref(), Some("203.0.113.17:9030"));
+        assert!(committed[0].delivered_by.is_none());
+        ring.record(id, other, now);
+        let unchanged = with_deliverers(committed.clone(), &ring, Some(&mut cache));
+        assert!(Arc::ptr_eq(&first, &unchanged));
+
+        // An incomplete read must neither reuse nor replace a different cached tail.
+        let gap = Arc::new(vec![recent_block_stub([0x33; 32], 14)]);
+        let partial = with_deliverers(gap.clone(), &ring, Some(&mut cache));
+        assert!(Arc::ptr_eq(&gap, &partial));
+        assert!(Arc::ptr_eq(
+            &first,
+            &with_deliverers(committed.clone(), &ring, Some(&mut cache))
+        ));
+        let weak = Arc::downgrade(&first);
+        drop(unchanged);
+        drop(first);
+        assert!(weak.upgrade().is_none());
+        let rebuilt = with_deliverers(committed.clone(), &ring, Some(&mut cache));
+        assert_eq!(
+            rebuilt[0].delivered_by.as_deref(),
+            Some("203.0.113.17:9030")
+        );
+        for i in 0..FirstDelivererRing::CAP {
+            let mut next = [0u8; 32];
+            next[..4].copy_from_slice(&(i as u32).to_le_bytes());
+            ring.record(next, other, now);
+        }
+        let evicted = with_deliverers(committed.clone(), &ring, Some(&mut cache));
+        assert!(Arc::ptr_eq(&committed, &evicted));
+        assert!(evicted[0].delivered_by.is_none());
+        assert!(rebuilt[0].delivered_by.is_some());
     }
 }

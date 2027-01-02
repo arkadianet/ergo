@@ -22,6 +22,7 @@ use ergo_ser::input::SpendingProof;
 use serde::Serialize;
 
 use super::{internal_error, not_found, parse_modifier_id, BlockchainState};
+use crate::types::hex32;
 
 /// JSON wire shape for `IndexedErgoBox` per `openapi.yaml`. Inlines all
 /// `ErgoTransactionOutput` fields so the on-wire object is flat (Scala
@@ -134,7 +135,7 @@ pub(crate) fn build_indexed_box_response(
         .tokens
         .iter()
         .map(|t| AssetEntry {
-            token_id: hex::encode(t.token_id.as_bytes()),
+            token_id: hex32(t.token_id.as_bytes()),
             amount: t.amount,
         })
         .collect();
@@ -148,19 +149,16 @@ pub(crate) fn build_indexed_box_response(
     let box_id = b.box_data.box_id().map_err(|e| format!("box_id: {e}"))?;
 
     Ok(IndexedErgoBoxResponse {
-        box_id: hex::encode(box_id.as_bytes()),
+        box_id: hex32(box_id.as_bytes()),
         value: candidate.value,
         ergo_tree: hex::encode(candidate.ergo_tree_bytes()),
         assets,
         creation_height: candidate.creation_height,
         additional_registers: registers,
-        transaction_id: hex::encode(b.box_data.transaction_id.as_bytes()),
+        transaction_id: hex32(b.box_data.transaction_id.as_bytes()),
         index: b.box_data.index,
         address,
-        spent_transaction_id: b
-            .spending_tx_id
-            .as_ref()
-            .map(|id| hex::encode(id.as_bytes())),
+        spent_transaction_id: b.spending_tx_id.as_ref().map(|id| hex32(id.as_bytes())),
         inclusion_height: b.inclusion_height,
         spending_proof,
         global_index: b.global_index,

@@ -3,9 +3,8 @@
 //! Mirrors Scala `org.ergoplatform.nodeView.wallet.scanning.ScanningPredicate`
 //! and its JSON codec: a tracking rule is a predicate tree over a box, and the
 //! wallet's apply-hook runs every registered scan's rule over each output box
-//! to decide what to track. This module covers the predicate language and the
-//! box matcher; the registry lives in [`super::registry`]. The apply-hook and
-//! the eight HTTP endpoints are not yet implemented.
+//! to decide what to track. The registry in
+//! [`super::registry`] compiles rules once for repeated matching.
 //!
 //! Verification note: the `/scan` family is auth-gated, so — unlike the other
 //! Scala-compat surfaces — this is grounded against the Scala node source + the
@@ -97,8 +96,8 @@ pub enum ScanningPredicate {
     /// The register's evaluated value equals `value`. Scala
     /// `EqualsScanningPredicate.filter` is type-restricted, not a generic value
     /// equality: it matches **only** `Coll[Byte]`, `GroupElement`, `Boolean`,
-    /// `Int`, and `Long` values (and returns false for any other type, e.g.
-    /// tuples / `BigInt`). See `equals_filter`.
+    /// `Short`, `Int`, and `Long` values (and returns false for any other type, e.g.
+    /// tuples / `BigInt`).
     Equals {
         #[serde(default, deserialize_with = "de_register_or_default")]
         register: ScanRegister,
@@ -123,27 +122,9 @@ impl ScanningPredicate {
     /// `ScanningPredicate.filter(box)`).
     pub fn matches(&self, b: &ErgoBox) -> bool {
         match self {
-            ScanningPredicate::ContainsAsset { asset_id } => b
-                .candidate
-                .tokens
-                .iter()
-                .any(|t| t.token_id.as_bytes() == asset_id),
-            ScanningPredicate::And { args } => args.iter().all(|p| p.matches(b)),
-            ScanningPredicate::Or { args } => args.iter().any(|p| p.matches(b)),
-            ScanningPredicate::Contains { register, value } => {
-                // Scala `ContainsScanningPredicate.filter`: only `Coll[Byte]` —
-                // the predicate value and the register value must both be byte
-                // arrays, then test contiguous-slice membership. Any other type
-                // (on either side) -> false.
-                match (
-                    coll_bytes_of_constant(value),
-                    register_coll_bytes(*register, b),
-                ) {
-                    (Some(needle), Some(haystack)) => contains_slice(&haystack, &needle),
-                    _ => false,
-                }
-            }
-            ScanningPredicate::Equals { register, value } => equals_filter(*register, value, b),
+            Self::And { args } => args.iter().all(|p| p.matches(b)),
+            Self::Or { args } => args.iter().any(|p| p.matches(b)),
+            _ => CompiledPredicate::new(self).matches(b),
         }
     }
 
@@ -217,57 +198,83 @@ impl ScanningPredicate {
     }
 }
 
-/// Mirror of Scala `EqualsScanningPredicate.filter`.
-///
-/// Scala does NOT compare arbitrary evaluated values — it matches on the
-/// predicate value's type and only handles six constant types, returning false
-/// for everything else (tuples, `BigInt`, generic collections, options, …):
-///
-/// ```text
-/// value match {
-///   case ByteArrayConstant(bytes) =>
-///     box.get(regId).isDefined && box.get(regId).get.tpe == value.tpe &&
-///       (box.get(regId) match { case ByteArrayConstant(arr) => arr.sameElements(bytes); case _ => false })
-///   case GroupElementConstant(ge0) => box.get(regId) match { case GroupElementConstant(ge) => ge == ge0; ... }
-///   case BooleanConstant(b0)       => box.get(regId) match { case BooleanConstant(b)       => b  == b0;  ... }
-///   case IntConstant(i0)           => box.get(regId) match { case IntConstant(i)           => i  == i0;  ... }
-///   case Constant(s0, SShort)      => box.get(regId) match { case Constant(s, SShort)      => s  == s0;  ... }
-///   case LongConstant(l0)          => box.get(regId) match { case LongConstant(l)          => l  == l0;  ... }
-///   case _ => false
-/// }
-/// ```
-fn equals_filter(register: ScanRegister, value: &[u8], b: &ErgoBox) -> bool {
-    let Some((pred_tpe, pred_val)) = parse_constant(value) else {
-        return false;
-    };
-    let Some((reg_tpe, reg_val)) = register_value(register, b) else {
-        return false;
-    };
-    match (&pred_tpe, &pred_val) {
-        // ByteArrayConstant: register must be a same-typed `Coll[Byte]` (Scala's
-        // `tpe == value.tpe` guard), then exact byte equality (`sameElements`).
-        (SigmaType::SColl(elem), SigmaValue::Coll(CollValue::Bytes(pred_bytes)))
-            if **elem == SigmaType::SByte =>
-        {
-            reg_tpe == pred_tpe
-                && matches!(&reg_val, SigmaValue::Coll(CollValue::Bytes(arr)) if arr == pred_bytes)
+/// Decoded once per registry snapshot. Keep the wire predicate separate so
+/// listing and persisting a scan always returns its original constant bytes.
+#[derive(Clone, Debug)]
+pub(super) enum CompiledPredicate {
+    Never,
+    Contains(ScanRegister, Vec<u8>),
+    Equals(ScanRegister, SigmaValue),
+    ContainsAsset([u8; 32]),
+    And(Vec<Self>),
+    Or(Vec<Self>),
+}
+
+impl CompiledPredicate {
+    pub(super) fn new(rule: &ScanningPredicate) -> Self {
+        match rule {
+            ScanningPredicate::ContainsAsset { asset_id } => Self::ContainsAsset(*asset_id),
+            ScanningPredicate::And { args } => Self::And(args.iter().map(Self::new).collect()),
+            ScanningPredicate::Or { args } => Self::Or(args.iter().map(Self::new).collect()),
+            ScanningPredicate::Contains { register, value } => match parse_constant(value) {
+                Some((_, SigmaValue::Coll(CollValue::Bytes(bytes)))) => {
+                    Self::Contains(*register, bytes)
+                }
+                _ => Self::Never,
+            },
+            // Scala EqualsScanningPredicate compares only these six kinds.
+            // Unsupported constants remain valid registrations but cannot match.
+            ScanningPredicate::Equals { register, value } => match parse_constant(value) {
+                Some((SigmaType::SColl(elem), v @ SigmaValue::Coll(CollValue::Bytes(_))))
+                    if *elem == SigmaType::SByte =>
+                {
+                    Self::Equals(*register, v)
+                }
+                Some((SigmaType::SGroupElement, v @ SigmaValue::GroupElement(_)))
+                | Some((SigmaType::SBoolean, v @ SigmaValue::Boolean(_)))
+                | Some((SigmaType::SInt, v @ SigmaValue::Int(_)))
+                | Some((SigmaType::SShort, v @ SigmaValue::Short(_)))
+                | Some((SigmaType::SLong, v @ SigmaValue::Long(_))) => Self::Equals(*register, v),
+                _ => Self::Never,
+            },
         }
-        (SigmaType::SGroupElement, SigmaValue::GroupElement(pred_ge)) => {
-            matches!(&reg_val, SigmaValue::GroupElement(ge) if ge == pred_ge)
+    }
+
+    pub(super) fn matches(&self, b: &ErgoBox) -> bool {
+        match self {
+            Self::Never => false,
+            Self::ContainsAsset(id) => b
+                .candidate
+                .tokens
+                .iter()
+                .any(|t| t.token_id.as_bytes() == id),
+            Self::And(args) => args.iter().all(|p| p.matches(b)),
+            Self::Or(args) => args.iter().any(|p| p.matches(b)),
+            Self::Contains(register, needle) => {
+                register_coll_bytes(*register, b).is_some_and(|bytes| contains_slice(bytes, needle))
+            }
+            Self::Equals(ScanRegister::R0, value) => {
+                matches!(value, SigmaValue::Long(n) if i64::try_from(b.candidate.value) == Ok(*n))
+            }
+            Self::Equals(ScanRegister::R1, value) => {
+                matches!(value, SigmaValue::Coll(CollValue::Bytes(bytes)) if bytes == b.candidate.ergo_tree_bytes())
+            }
+            Self::Equals(register, value) => {
+                let Some(rv) = register
+                    .additional()
+                    .and_then(|r| b.candidate.additional_registers().get(r))
+                else {
+                    return false;
+                };
+                // Scala also checks the register type for byte-array equality.
+                if matches!(value, SigmaValue::Coll(_))
+                    && !matches!(&rv.tpe, SigmaType::SColl(elem) if **elem == SigmaType::SByte)
+                {
+                    return false;
+                }
+                &rv.value == value
+            }
         }
-        (SigmaType::SBoolean, SigmaValue::Boolean(pred_b)) => {
-            matches!(&reg_val, SigmaValue::Boolean(rb) if rb == pred_b)
-        }
-        (SigmaType::SInt, SigmaValue::Int(pred_i)) => {
-            matches!(&reg_val, SigmaValue::Int(ri) if ri == pred_i)
-        }
-        (SigmaType::SShort, SigmaValue::Short(pred_s)) => {
-            matches!(&reg_val, SigmaValue::Short(rs) if rs == pred_s)
-        }
-        (SigmaType::SLong, SigmaValue::Long(pred_l)) => {
-            matches!(&reg_val, SigmaValue::Long(rl) if rl == pred_l)
-        }
-        _ => false,
     }
 }
 
@@ -298,14 +305,6 @@ fn parse_constant(bytes: &[u8]) -> Option<(SigmaType, SigmaValue)> {
     }
 }
 
-/// Decode a serialized constant and, if it is a `Coll[Byte]`, return its bytes.
-fn coll_bytes_of_constant(bytes: &[u8]) -> Option<Vec<u8>> {
-    match parse_constant(bytes)? {
-        (_, SigmaValue::Coll(CollValue::Bytes(b))) => Some(b),
-        _ => None,
-    }
-}
-
 /// Deserialize the optional `register` field, treating both an absent field and
 /// an explicit JSON `null` as the default (R1) — matching Scala's
 /// `cursor.downField("register").as[Option[RegisterId]]`, where missing and
@@ -317,31 +316,17 @@ where
     Ok(Option::<ScanRegister>::deserialize(d)?.unwrap_or_default())
 }
 
-/// The box register's evaluated value as `(type, value)`. R0 is the value of
-/// the box (a `Long`), R1 the propositionBytes (a `Coll[Byte]`); R4-R9 are the
-/// stored additional registers. `None` for R2 and R3.
-fn register_value(register: ScanRegister, b: &ErgoBox) -> Option<(SigmaType, SigmaValue)> {
-    match register {
-        ScanRegister::R0 => Some((
-            SigmaType::SLong,
-            SigmaValue::Long(i64::try_from(b.candidate.value).ok()?),
-        )),
-        ScanRegister::R1 => Some((
-            SigmaType::coll(SigmaType::SByte),
-            SigmaValue::Coll(CollValue::Bytes(b.candidate.ergo_tree_bytes().to_vec())),
-        )),
-        other => {
-            let rid = other.additional()?;
-            let rv = b.candidate.additional_registers().get(rid)?;
-            Some((rv.tpe.clone(), rv.value.clone()))
-        }
+/// Borrow proposition bytes and register arrays without allocating a SigmaValue.
+fn register_coll_bytes(register: ScanRegister, b: &ErgoBox) -> Option<&[u8]> {
+    if register == ScanRegister::R1 {
+        return Some(b.candidate.ergo_tree_bytes());
     }
-}
-
-/// The box register's value as raw bytes, when it is a `Coll[Byte]`.
-fn register_coll_bytes(register: ScanRegister, b: &ErgoBox) -> Option<Vec<u8>> {
-    match register_value(register, b)? {
-        (_, SigmaValue::Coll(CollValue::Bytes(bytes))) => Some(bytes),
+    let rv = b
+        .candidate
+        .additional_registers()
+        .get(register.additional()?)?;
+    match &rv.value {
+        SigmaValue::Coll(CollValue::Bytes(bytes)) => Some(bytes),
         _ => None,
     }
 }
