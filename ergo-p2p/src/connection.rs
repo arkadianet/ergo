@@ -575,18 +575,39 @@ impl Connection {
         }
 
         loop {
-            match framing::deserialize_frame(&self.magic, &self.read_buf[self.read_pos..]) {
-                Ok(Some((frame, consumed))) => {
-                    self.read_pos += consumed;
-                    if self.buffered_bytes() == 0 {
-                        self.read_buf = Vec::new();
-                        self.read_pos = 0;
-                    } else if self.read_buf.capacity() > READ_BUF_SIZE
-                        && self.buffered_bytes() <= READ_BUF_SIZE
+            match framing::verified_payload(header, &self.read_buf[self.read_pos..]) {
+                Ok(Some(payload)) => {
+                    let payload = if want > READ_BUF_SIZE
+                        && self.read_pos == 0
+                        && self.read_buf.len() == want
                     {
-                        self.compact();
-                        self.read_buf.shrink_to(READ_BUF_SIZE);
-                    }
+                        // The admitted allocation contains exactly this frame.
+                        // Move the body down over the prefix and return its
+                        // storage instead of allocating a second large buffer.
+                        let len = payload.len();
+                        let mut body = std::mem::take(&mut self.read_buf);
+                        body.copy_within(want - len.., 0);
+                        body.truncate(len);
+                        body.shrink_to_fit();
+                        body
+                    } else {
+                        let body = payload.to_vec();
+                        self.read_pos += want;
+                        if self.buffered_bytes() == 0 {
+                            self.read_buf = Vec::new();
+                            self.read_pos = 0;
+                        } else if self.read_buf.capacity() > READ_BUF_SIZE
+                            && self.buffered_bytes() <= READ_BUF_SIZE
+                        {
+                            self.compact();
+                            self.read_buf.shrink_to(READ_BUF_SIZE);
+                        }
+                        body
+                    };
+                    let frame = MessageFrame {
+                        code: header.code,
+                        payload,
+                    };
                     // This frame is done; the next one arms its own.
                     self.frame_deadline = None;
                     let held = self.admission.bytes.take();
@@ -917,6 +938,67 @@ mod tests {
     }
 
     // ----- happy path -----
+
+    #[tokio::test]
+    async fn complete_large_bodies_keep_boundaries_and_reject_bad_checksums() {
+        let (mut client, mut server) = metered_pair().await;
+        let budget = ReadBudget::new(PER_READER_MAX);
+        let overhead = framing::wire_len(1) - 1;
+        for n in [
+            READ_BUF_SIZE - overhead,
+            READ_BUF_SIZE - overhead + 1,
+            3 * READ_BUF_SIZE + 17,
+        ] {
+            let frame = MessageFrame {
+                code: 55,
+                payload: (0..n).map(|i| (i % 239) as u8).collect(),
+            };
+            let mut wire = serialize_frame(&MAINNET_MAGIC, &frame);
+            let (sent, read) = tokio::join!(
+                client.write_all(&wire),
+                server.read_frame_body_metered(&budget)
+            );
+            sent.unwrap();
+            let (got, charge) = read.unwrap();
+            assert_eq!(got.code, frame.code);
+            assert_eq!(got.payload, frame.payload);
+            // Only frames larger than the header peek plus its possible
+            // partial prefix are guaranteed to need a metered body read.
+            if wire.len() >= READ_BUF_SIZE + HEADER_LENGTH {
+                assert_eq!(charge.as_ref().unwrap().num_permits(), wire.len());
+            }
+            drop(charge);
+            assert_eq!(server.read_buf.capacity(), 0);
+            assert_eq!(budget.bytes().available_permits(), budget.capacity());
+
+            // The same allocation may contain bytes from the next frame.
+            // They must survive extraction of the first one.
+            let next = MessageFrame {
+                code: 1,
+                payload: vec![5; 29],
+            };
+            server.read_buf = wire.clone();
+            server
+                .read_buf
+                .extend(serialize_frame(&MAINNET_MAGIC, &next));
+            assert_eq!(server.read_message().await.unwrap().payload, frame.payload);
+            assert_eq!(server.read_message().await.unwrap().payload, next.payload);
+            assert_eq!(server.buffered_bytes(), 0);
+
+            *wire.last_mut().unwrap() ^= 1;
+            let (sent, bad) = tokio::join!(
+                client.write_all(&wire),
+                server.read_frame_body_metered(&budget)
+            );
+            sent.unwrap();
+            assert!(matches!(
+                bad,
+                Err(ConnectionError::Frame(FrameError::ChecksumMismatch))
+            ));
+            assert_eq!(server.read_buf.capacity(), 0);
+            assert_eq!(budget.bytes().available_permits(), budget.capacity());
+        }
+    }
 
     #[tokio::test]
     async fn pipelined_frames_count_only_the_unread_suffix_and_resume_partial_reads() {
