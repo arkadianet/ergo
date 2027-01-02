@@ -27,6 +27,8 @@ pub use range::Assembly;
 
 /// Target lengths for new writes. The decoder never consults these values.
 pub const BODY_TARGET: usize = 64 * 1024;
+/// Only for isolated large transaction sections in multi-height batches.
+pub const LARGE_TX_TARGET: usize = 256 * 1024;
 pub const PROOF_TARGET: usize = 128 * 1024;
 /// Excludes the checksum table and parity.
 pub const MAX_FILE_DATA: u32 = 64 * 1024 * 1024;

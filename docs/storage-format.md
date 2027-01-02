@@ -139,11 +139,18 @@ outside the committed data. A frame never crosses a file boundary.
 | 32+52K | Stored payload | `[S]` |
 
 The exact frame length is `32 + 52*K + S`. **Readers accept every size
-within these bounds.** Writers currently use Zstd level 3, targeting 64 KiB
-for stream 1 and 128 KiB for stream 2. The same targets apply during sync,
-conversion and tip writes. Flush at batch end and after each AD proof.
-Targets are writer policy and may change between frames in one file.
-Neither target is needed for decoding or locating a frame.
+within these bounds.** Writers use Zstd level 3. Targets are writer policy
+and may change between frames in one file. Decoding and locating a frame
+are independent of the targets.
+
+* Stream 1 normally targets 64 KiB, including single-height tip writes and
+  by-ID writes. In a multi-height applied batch (including conversion), a
+  transaction section **larger than 64 KiB** starts a fresh frame with a
+  256 KiB target. Split at that limit as needed. Its extension can share
+  the final frame. Flush before the next height, even if the extension is
+  absent, and select the target for that height independently.
+* Stream 2 targets 128 KiB and flushes after each AD proof. Both streams
+  flush at batch end.
 
 Codec 0 requires `S = U`. Codec 1 is exactly one standard Zstd frame using
 the file dictionary. Require the **exact** decoded window size, including

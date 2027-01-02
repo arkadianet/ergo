@@ -190,6 +190,71 @@ fn replay() -> Result<()> {
     Ok(())
 }
 
+// Compare packing policies over a contiguous history. The converted archive
+// also contains recent and side sections outside the ordered height walk.
+#[test]
+#[ignore = "requires the ordered mainnet archive through height 1,947,408"]
+fn repack() -> Result<()> {
+    const LAST: u32 = 1_947_408;
+    let dict = dictionary()?;
+    let adaptive = var("ADAPTIVE").is_ok();
+    let target = if adaptive {
+        BODY_TARGET
+    } else {
+        var("KIB").map_or(BODY_TARGET, |s| s.parse::<usize>().unwrap() * 1024)
+    };
+    let new_batch = || Encoder::new(&dict, Stream::Body, target);
+    let mut encoder = new_batch()?;
+    let mut frames = 0;
+    let mut size = 0u64;
+    let mut emit = |frame: Packed| {
+        frames += 1;
+        size += frame.bytes.len() as u64;
+        Ok(())
+    };
+    let mut large = 0;
+    let mut data = Vec::new();
+    let mut expected = (1, 102);
+    let mut current = None;
+    visit(Stream::Body, |frame, _| {
+        for (part, bytes) in frame.pieces() {
+            let s = part.section;
+            if s.height > LAST || expected.0 > LAST {
+                continue;
+            }
+            assert_eq!((s.height, s.kind), expected);
+            assert_eq!(current.get_or_insert(s), &s);
+            assert_eq!(part.offset as usize, data.len());
+            data.extend_from_slice(bytes);
+            if data.len() != s.length as usize {
+                continue;
+            }
+            if s.kind == 102 {
+                if data.len() > BODY_TARGET {
+                    large += 1;
+                }
+                if adaptive {
+                    encoder.begin_batched_body(data.len(), &mut emit)?;
+                }
+                expected.1 = 108;
+            } else {
+                expected = (s.height + 1, 102);
+            }
+            encoder.push(s.id, s.kind, s.height, &data, &mut emit)?;
+            if s.kind == 108 && (s.height.is_multiple_of(16) || s.height == LAST) {
+                encoder.flush(&mut emit)?;
+                encoder = new_batch()?;
+            }
+            data.clear();
+            current = None;
+        }
+        Ok(())
+    })?;
+    assert_eq!(expected, (LAST + 1, 102));
+    println!("heights={LAST} large={large} frames={frames} frame_bytes={size}");
+    Ok(())
+}
+
 fn counter(path: &str, key: &str) -> u64 {
     let stats = fs::read_to_string(path).unwrap();
     let value = stats
@@ -235,7 +300,11 @@ impl Archive {
                 for (slot, part) in frame.parts().iter().enumerate().filter(|(_, p)| wanted(p)) {
                     let s = part.section;
                     let mid = s.length / 2;
-                    let range = if slice { mid..mid + 128 } else { 0..s.length };
+                    let range = if slice {
+                        mid..(mid + 128).min(s.length)
+                    } else {
+                        0..s.length
+                    };
                     sections
                         .entry(s.kind)
                         .or_insert_with(|| Assembly::new(s, range, 64 << 20).unwrap())
@@ -254,14 +323,19 @@ impl Archive {
         &self,
         dict: &Dictionary,
         stream: Stream,
-        heights: &mut [u32],
-        slice: bool,
+        heights: &[u32],
+        name: &str,
     ) -> Result<()> {
         if heights.is_empty() {
             return Ok(());
         }
+        let mut heights = heights.to_vec();
         heights.shuffle(&mut StdRng::seed_from_u64(41));
-        let queries = heights.iter().cycle().take(if slice { 2048 } else { 8192 });
+        let slice = name != "full";
+        let queries = heights
+            .iter()
+            .cycle()
+            .take(if name == "large_slice" { 2048 } else { 8192 });
         for &h in queries.clone() {
             self.read(dict, stream, h, slice)?;
         }
@@ -275,7 +349,6 @@ impl Archive {
         }
         let physical = io() - before;
         times.sort_unstable();
-        let name = if slice { "slice" } else { "full" };
         println!(
             "{name} p50_ns={} p95_ns={} physical={physical}",
             times[times.len() / 2],
@@ -290,8 +363,13 @@ impl Archive {
 fn measure() -> Result<()> {
     let stream = stream();
     let batch = var("BATCH").map_or(16, |s| s.parse::<u32>().unwrap());
-    let target = var("KIB").map_or(stream.target(), |s| s.parse::<usize>().unwrap() * 1024);
-    let adaptive = var("ADAPTIVE").is_ok();
+    let adaptive = stream == Stream::Body && var("ADAPTIVE").is_ok();
+    let default = if adaptive {
+        LARGE_TX_TARGET
+    } else {
+        stream.target()
+    };
+    let target = var("KIB").map_or(default, |s| s.parse::<usize>().unwrap() * 1024);
     let dict = dictionary()?;
     let mut source = BufReader::new(File::open(scratch().join(format!("{stream:?}")))?);
     let temp = tempfile::tempdir_in(scratch())?;
@@ -318,9 +396,10 @@ fn measure() -> Result<()> {
             Ok(())
         };
         for lower in (start..start + COUNT).step_by(batch as usize) {
-            let mut encoder = None;
-            let mut current = 0;
-            for h in lower..(lower + batch).min(start + COUNT) {
+            let end = (lower + batch).min(start + COUNT);
+            let initial = if adaptive { BODY_TARGET } else { target };
+            let mut encoder = Encoder::new(&dict, stream, initial)?;
+            for h in lower..end {
                 heights.push(h);
                 for &kind in kinds(stream) {
                     let mut entry = [0; 41];
@@ -336,26 +415,16 @@ fn measure() -> Result<()> {
                     if kind == 102 && n > BODY_TARGET {
                         large.push(h);
                     }
-                    let wanted = if adaptive && large.last() != Some(&h) {
-                        BODY_TARGET
-                    } else {
-                        target
-                    };
-                    if current != wanted {
-                        if let Some(ref mut e) = encoder {
-                            Encoder::flush(e, &mut emit)?;
-                        }
-                        encoder = Some(Encoder::new(&dict, stream, wanted)?);
-                        current = wanted;
+                    if adaptive && kind == 102 && end - lower > 1 {
+                        encoder.begin_body_with_cap(n, target, &mut emit)?;
                     }
-                    let e = encoder.as_mut().unwrap();
-                    e.push(id, kind, h, &data, &mut emit)?;
-                    if stream == Stream::Proof || adaptive && kind == 108 && current > BODY_TARGET {
-                        e.flush(&mut emit)?;
+                    encoder.push(id, kind, h, &data, &mut emit)?;
+                    if stream == Stream::Proof {
+                        encoder.flush(&mut emit)?;
                     }
                 }
             }
-            encoder.unwrap().flush(&mut emit)?;
+            encoder.flush(&mut emit)?;
         }
     }
     archive.seal(active)?;
@@ -367,10 +436,13 @@ fn measure() -> Result<()> {
         .map(|(f, _)| fs::metadata(f.path()).unwrap().len())
         .sum();
     println!(
-        "write {stream:?} batch={batch} kib={} raw={raw} disk={disk} cpu_ms={} rss_kib={rss}",
+        "write {stream:?} batch={batch} adaptive={adaptive} kib={} raw={raw} disk={disk} cpu_ms={} rss_kib={rss}",
         target / 1024,
         elapsed / 1_000_000
     );
-    archive.latency(&dict, stream, &mut heights, false)?;
-    archive.latency(&dict, stream, &mut large, true)
+    if stream == Stream::Body {
+        archive.latency(&dict, stream, &heights, "slice")?;
+    }
+    archive.latency(&dict, stream, &heights, "full")?;
+    archive.latency(&dict, stream, &large, "large_slice")
 }

@@ -1,11 +1,17 @@
 # Mainnet block compression measurements, 2027-01-02
 
-**Keep level 3 and 64 KiB body frames. Use the mixed 112 KiB dictionary
-for new stores.** Across all sealed files in this archive the dictionary
-saved 279 MB of frame bytes. Larger frames saved more space on the sample
-but made single-block reads slower. Existing stores keep their pinned
-dictionary, including on rollover. Upgrading a binary reclaims no space
-in an existing store. No migration or background rewrite runs.
+**Use level 3, 64 KiB ordinary body frames and a 256 KiB cap for large
+transaction sections in multi-height batches.** New stores use the mixed
+112 KiB dictionary. Together these changes saved **422 MB of body frame
+bytes (5.56%)** in a [replay of nearly 1.95 million heights](#packing-policy-for-batched-writes)
+with fixed batches. A separate [dictionary replay](#dictionary-replay)
+preserved the archive's original frames and included proofs. It saved
+279 MB overall. The two estimates overlap and should not be added.
+
+The new cap applies to future batched writes on existing stores too.
+They keep their pinned dictionary, including on rollover. Upgrading a
+binary leaves all previously stored frames unchanged. No migration or
+background rewrite runs.
 
 ## Disk inventory
 
@@ -139,9 +145,9 @@ The mixed dictionary improved the raw-to-sealed body ratio at 64 KiB from
 
 ### Large transactions and range reads
 
-A separate trial kept ordinary bodies at 64 KiB, isolated each transaction
-section larger than 64 KiB with its extension, and capped those frames as
-shown. The 64 KiB row is the unchanged control. All rows used the mixed
+The first prototype kept ordinary bodies at 64 KiB, isolated each transaction
+section larger than 64 KiB with its extension, and rebuilt the encoder on
+target changes. The 64 KiB row is the unchanged control. All rows used the mixed
 dictionary, level 3 and 16-height batches. The range test requests 128
 bytes at the midpoint of a large transaction section, cycling through
 1,313 shuffled heights for 2,048 reads. Skip decompression for frames
@@ -155,8 +161,8 @@ outside the range, as on the API path.
 | 512 KiB | 137.348 | 1.620 | 11,268 | 23.71/41.44 | 30.14/74.87 |
 
 Large frames helped some whole-block requests, but each small range
-still pays for its intersecting frame. Keep the smaller target. Since
-range timings varied on the shared host, a second comparison alternated
+still pays for its intersecting frame. Since range timings varied
+on the shared host, a second comparison alternated
 the two dictionaries at 64 KiB in eight pairs, reversing order each
 pair. Median whole-body p50/p95 was 24.02/45.58 µs with the original
 and 23.55/45.37 µs with the mixed dictionary. Range p50/p95 was
@@ -176,6 +182,60 @@ substantially more CPU and raise read latency.
 | 7, original | 222.258 | 3.564 | 10,152 | 13.69/45.78 |
 | 9, original | 222.241 | 3.870 | 10,256 | 13.45/44.45 |
 | 3, mixed | 226.870 | 1.987 | 10,168 | 10.52/32.33 |
+
+## Packing policy for batched writes
+
+The writer keeps one encoder per stream per batch. For multiple applied
+heights, it isolates each transaction section larger than 64 KiB with
+its own extension and caps those frames at 256 KiB. Ordinary frames,
+single-height writes and by-ID writes keep the 64 KiB target. The proof
+stream and the 1 MiB decode window are unchanged.
+
+To measure the effect across eras, repack the ordered bodies from height
+1 through 1,947,408 in batches of 16 with the mixed dictionary at level 3.
+Only 34,877 transaction sections (1.79%) exceeded 64 KiB. These totals
+include frame headers and part tables and exclude file-level overhead.
+The baseline is the writer at `2d7ccf011`.
+
+| Policy | Frames | Body frame bytes | Savings |
+| --- | ---: | ---: | ---: |
+| Uniform 64 KiB | 352,850 | 7,263,013,606 | — |
+| 256 KiB large-section cap | 311,947 | 7,175,131,516 | 87.88 MB (1.21%) |
+| Uniform 256 KiB | 149,953 | 6,851,380,394 | 411.63 MB (5.67%) |
+
+Repeating the same batches with the 0.20 dictionary gave 7,597,230,005
+bytes at 64 KiB and 7,476,494,837 with the cap, a saving of 120.74 MB
+(1.59%) for that dictionary. Comparing the original 64 KiB writer with
+the mixed dictionary and cap gives the combined 422.10 MB saving above.
+This comparison covers bodies only. The proof stream uses the same
+dictionary as the body stream, and its size grew in the dictionary replay.
+
+For timing, use the 28,672-height sample above with the same dictionary,
+level and batch size. Each row gives the median of six processes, running
+the three policies in all six orders. Read columns give warm p50/p95 in
+µs. Measure 8,192 whole bodies and 8,192 ranges at shuffled heights, plus
+2,048 ranges restricted to the 1,313 large transaction sections. Each
+range starts halfway through a transaction section and covers up to 128
+bytes. All timed passes recorded zero physical read bytes.
+
+| Policy | Sealed MB | Write CPU (s) | Peak KiB | Whole body | Range, all heights | Range, large only |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Uniform 64 KiB | 145.769 | 1.790 | 9,562 | 23.28/44.65 | 22.65/33.55 | 23.81/52.47 |
+| 256 KiB large-section cap | 139.049 | 1.565 | 10,558 | 23.07/40.11 | 22.43/35.68 | 29.67/65.38 |
+| Uniform 256 KiB | 131.276 | 1.419 | 10,460 | 38.67/78.67 | 40.01/76.12 | 48.73/94.29 |
+
+The cap reduced write CPU by 13% and whole-body p95 by 10%. Peak writer
+RSS rose by 996 KiB. Small reads within large sections pay for decoding
+more data, adding 12.9 µs at p95 in that subset and 2.1 µs across the
+sample. The uniform 256 KiB target raised whole-body p95 by 76% and
+more than doubled range p95 across the sample. In a single-height control
+both the baseline and the capped writer produced 157,105,540 sealed bytes.
+
+For stores pinned to the 0.20 dictionary, six further pairs of runs
+alternated which policy ran first. Whole-body p95 went from 48.11 to
+43.48 µs and all-height range p95 from 39.49 to 39.43 µs. Large-section
+range p95 rose from 50.44 to 64.04 µs. Peak writer RSS went from 9,618
+to 10,848 KiB and write CPU from 1.781 to 1.623 s.
 
 ## Reproduction
 
@@ -213,14 +273,33 @@ DICT="$mixed" LEVEL=3 block_trial measure
 DICT="$mixed" PROOFS=1 LEVEL=3 block_trial measure
 DICT="$mixed" block_trial replay
 DICT="$mixed" PROOFS=1 block_trial replay
+
+# Compare the three packing policies with the default mixed dictionary.
+KIB=64 block_trial measure
+ADAPTIVE=1 block_trial measure
+KIB=256 block_trial measure
+BATCH=1 ADAPTIVE=1 block_trial measure
+KIB=64 block_trial repack
+ADAPTIVE=1 block_trial repack
+KIB=256 block_trial repack
+for trial in measure repack; do
+  DICT="$old" KIB=64 block_trial "$trial"
+  DICT="$old" ADAPTIVE=1 block_trial "$trial"
+done
 ```
 
 Repeat each measured configuration in a fresh test process. Set
-`BATCH=1` or `BATCH=512` for the other batch sizes. Set `ADAPTIVE=1`
-with `KIB` for the isolated large transaction trial. The default body
-target is 64 KiB and the default proof target is 128 KiB. Supplying
-`LEVEL` prepares a replacement compression dictionary before timing
-so all matrix rows include the same startup procedure in peak RSS.
+`BATCH=1` or `BATCH=512` for the other batch sizes in `measure`. Without
+`ADAPTIVE`, the benchmark uses a fixed target of `KIB` KiB (default 64 for
+bodies and 128 for proofs). With `ADAPTIVE=1`, `measure` uses `KIB` as
+the large transaction cap, defaulting to 256. Supplying `LEVEL` prepares
+a replacement compression dictionary before timing so all matrix rows
+include the same startup procedure in peak RSS.
+
+`repack` requires sealed transaction sections and extensions in physical
+height order from 1 through 1,947,408. It always uses batches of 16 and
+reads the archive directly. Its `ADAPTIVE=1` mode uses the production
+cap, ignoring `KIB`.
 
 ### Rebuild the mixed dictionary
 
