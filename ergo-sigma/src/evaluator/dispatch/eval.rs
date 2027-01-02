@@ -84,9 +84,7 @@ pub(super) fn eval_node(
         // box is UNSPENDABLE rather than trivially `true`.
         Expr::Unparsed(_) => Err(EvalError::UnparsedErgoTree),
     };
-    depth.leave();
-    // One node evaluated. Checked after it, so its result counts as held.
-    crate::policy::spend(5)?;
+    depth.finish_node()?;
     #[cfg(feature = "value-trace")]
     if let Ok(v) = &result {
         crate::value_trace::record(expr, v);

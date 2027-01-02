@@ -34,8 +34,10 @@ thread_local! {
     pub(crate) static UNPACKED_ELEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The error [`collection_to_values`] reports for a value that is not a
-/// collection.
+/// Bound the initial reservation at the first match of a filter. The number
+/// of remaining inputs can greatly exceed the number of matches.
+pub(crate) const FILTER_RESERVE: usize = 32;
+
 /// The reference's `MaxArrayLength`: every array-backed collection
 /// (`CollOverArray`) requires at most this many items, and v5+ array
 /// concatenation checks it before allocating.
@@ -74,9 +76,11 @@ pub(crate) fn is_any_typed_tuple_item(
     // The recorded node types mirror the reference's `Value.tpe`, which also
     // carries an item's `Any` through bindings and `If`; the syntactic test
     // below covers evaluation without a recorded table.
-    if let Some(tpe) = crate::evaluator::static_types::node_type(expr) {
-        return tpe == SigmaType::SAny;
-    }
+    crate::evaluator::static_types::with_node_type(expr, |tpe| matches!(tpe, SigmaType::SAny))
+        .unwrap_or_else(|| unrecorded_any_item(expr, constants))
+}
+
+fn unrecorded_any_item(expr: &Expr, constants: &[(SigmaType, SigmaValue)]) -> bool {
     let ergo_ser::opcode::Expr::Op(node) = expr else {
         return false;
     };
@@ -109,8 +113,8 @@ pub(crate) fn has_no_numeric_implementation(
     expr: &ergo_ser::opcode::Expr,
     constants: &[(SigmaType, ergo_ser::sigma_value::SigmaValue)],
 ) -> bool {
-    is_any_typed_tuple_item(expr, constants)
-        || crate::evaluator::static_types::node_type(expr).is_some_and(|t| !t.is_numeric())
+    crate::evaluator::static_types::with_node_type(expr, |tpe| !tpe.is_numeric())
+        .unwrap_or_else(|| unrecorded_any_item(expr, constants))
 }
 
 /// [`is_any_typed_tuple_item`] for `expr` or any item of a tuple built by
@@ -174,6 +178,7 @@ pub(crate) fn tuple_array_class_mismatch(receiver: &Value, arg: &Value) -> bool 
             || matches!(receiver, Value::CollGeneric(_, t) if **t == SigmaType::SAny))
 }
 
+/// The error [`collection_to_values`] reports for a non-collection.
 pub(crate) fn not_a_collection(value: &Value) -> EvalError {
     EvalError::TypeError {
         expected: "collection for lambda operation",
@@ -259,7 +264,9 @@ pub(crate) fn listed(coll: Value, ctx: &ReductionContext<'_>) -> Value {
     };
     crate::evaluator::lowered::listed(&coll, view, || {
         let len = crate::evaluator::cost::collection_len(&coll, ctx);
-        let items = CollItems::new((0..len).filter_map(|i| any_element(&coll, i)).collect());
+        let mut items = Vec::with_capacity(len);
+        items.extend((0..len).filter_map(|i| any_element(&coll, i)));
+        let items = CollItems::new(items);
         match &coll {
             Value::BoxCollection(_) => Value::CollBox(items),
             coll => {
@@ -334,7 +341,13 @@ impl Elements {
             _ => return Err(not_a_collection(&coll)),
         };
         let len = crate::evaluator::cost::collection_len(&coll, ctx);
-        let coll = listed(coll, ctx);
+        // Transaction boxes already have stable indices. A scan can yield a
+        // BoxRef directly, including when a predicate stops at the first box.
+        // Local policy accounts for the shared list as live memory.
+        let coll = match coll {
+            Value::BoxCollection(_) if crate::policy::active().is_none() => coll,
+            other => listed(other, ctx),
+        };
         Ok((kind, Self { coll, next: 0, len }))
     }
 }
@@ -455,122 +468,54 @@ pub(crate) fn values_to_collection(
     elem_type: SigmaType,
 ) -> Result<Value, EvalError> {
     match kind {
-        CollKind::Int => {
-            let mut v = Vec::with_capacity(items.len());
-            for item in items {
-                match item {
-                    Value::Int(n) => v.push(n),
-                    _ => {
-                        return Err(EvalError::TypeError {
-                            expected: "Int in collection",
-                            got: format!("{item:?}"),
-                        })
-                    }
-                }
-            }
-            Ok(Value::CollInt(v.into()))
-        }
-        CollKind::Long => {
-            let mut v = Vec::with_capacity(items.len());
-            for item in items {
-                match item {
-                    Value::Long(n) => v.push(n),
-                    _ => {
-                        return Err(EvalError::TypeError {
-                            expected: "Long in collection",
-                            got: format!("{item:?}"),
-                        })
-                    }
-                }
-            }
-            Ok(Value::CollLong(v.into()))
-        }
-        CollKind::Bool => {
-            let mut v = Vec::with_capacity(items.len());
-            for item in items {
-                match item {
-                    Value::Bool(b) => v.push(b),
-                    _ => {
-                        return Err(EvalError::TypeError {
-                            expected: "Bool in collection",
-                            got: format!("{item:?}"),
-                        })
-                    }
-                }
-            }
-            Ok(Value::CollBool(v.into()))
-        }
-        CollKind::SigmaProp => {
-            let mut v = Vec::with_capacity(items.len());
-            for item in items {
-                match item {
-                    Value::SigmaProp(sb) => v.push(sb),
-                    _ => {
-                        return Err(EvalError::TypeError {
-                            expected: "SigmaProp in collection",
-                            got: format!("{item:?}"),
-                        })
-                    }
-                }
-            }
-            Ok(Value::CollSigmaProp(v.into()))
-        }
-        CollKind::Byte => {
-            let mut v = Vec::with_capacity(items.len());
-            for item in items {
-                match item {
-                    Value::Byte(n) => v.push(n as u8),
-                    _ => {
-                        return Err(EvalError::TypeError {
-                            expected: "Byte in collection",
-                            got: format!("{item:?}"),
-                        })
-                    }
-                }
-            }
-            Ok(Value::CollBytes(v.into()))
-        }
-        CollKind::Short => {
-            let mut v = Vec::with_capacity(items.len());
-            for item in items {
-                match item {
-                    Value::Short(n) => v.push(n),
-                    _ => {
-                        return Err(EvalError::TypeError {
-                            expected: "Short in collection",
-                            got: format!("{item:?}"),
-                        })
-                    }
-                }
-            }
-            Ok(Value::CollShort(v.into()))
-        }
-        // Box: typed CollBox (preserves element type even when empty)
         CollKind::Box => Ok(Value::CollBox(items.into())),
-        // Header: typed CollHeader
-        CollKind::Header => {
-            let mut v = Vec::with_capacity(items.len());
-            for item in items {
+        // Only SBox.tokens itself uses Tokens. A collection built from its
+        // items is held as two columns like any other collection of pairs.
+        CollKind::Tuple | CollKind::Token => Ok(Value::CollGeneric(items.into(), elem_type.into())),
+        _ => collect_native(kind, items.into_iter().map(Ok)),
+    }
+}
+
+/// Stream checked items straight into a typed array. An iterator error is
+/// returned at the item that raised it. Callers without a known item class
+/// must evaluate all their items before inferring the class.
+pub(crate) fn collect_native(
+    kind: CollKind,
+    items: impl Iterator<Item = Result<Value, EvalError>>,
+) -> Result<Value, EvalError> {
+    macro_rules! array {
+        ($item:ident, $coll:ident, $convert:expr) => {{
+            let mut items = items;
+            // A map can fail in its first callback. Bound the initial
+            // reservation, and wait for the first match in a filter.
+            let mut out = Vec::with_capacity(items.size_hint().0.min(1024));
+            while let Some(item) = items.next() {
+                let item = item?;
+                if out.capacity() == 0 {
+                    out.reserve(1 + items.size_hint().1.unwrap_or(0).min(FILTER_RESERVE - 1));
+                }
                 match item {
-                    Value::Header(h) => v.push(h),
-                    _ => {
+                    Value::$item(n) => out.push($convert(n)),
+                    other => {
                         return Err(EvalError::TypeError {
-                            expected: "Header in collection",
-                            got: format!("{item:?}"),
+                            expected: concat!(stringify!($item), " in collection"),
+                            got: format!("{other:?}"),
                         })
                     }
                 }
             }
-            Ok(Value::CollHeader(v.into()))
-        }
-        // Token pairs stay boxed: `Value::Tokens` is the one array of pairs
-        // `SBox.tokens` gives, and a collection built from its items is held
-        // as two columns in the reference, as every collection of pairs is.
-        // Fallback: boxed-element collection. The `elem_type` carried
-        // here flows from the caller's static type knowledge (input
-        // collection's elem type, IR-inferred type, etc.) so an
-        // empty result preserves the original `Coll[T]` shape.
-        _ => Ok(Value::CollGeneric(items.into(), elem_type.into())),
+            Ok(Value::$coll(out.into()))
+        }};
+    }
+    match kind {
+        CollKind::Byte => array!(Byte, CollBytes, |n| n as u8),
+        CollKind::Int => array!(Int, CollInt, std::convert::identity),
+        CollKind::Long => array!(Long, CollLong, std::convert::identity),
+        CollKind::Short => array!(Short, CollShort, std::convert::identity),
+        CollKind::Bool => array!(Bool, CollBool, std::convert::identity),
+        CollKind::SigmaProp => array!(SigmaProp, CollSigmaProp, std::convert::identity),
+        CollKind::Header => array!(Header, CollHeader, std::convert::identity),
+        CollKind::Box | CollKind::Tuple | CollKind::Token => unreachable!("boxed collection"),
     }
 }
 

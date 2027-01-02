@@ -15,7 +15,7 @@
 //! so depth accounting stays in one place.
 
 use ergo_primitives::cost::{CostAccumulator, JitCost};
-use ergo_ser::opcode::{Expr, Payload};
+use ergo_ser::opcode::{Expr, IrNode, Payload};
 use ergo_ser::sigma_type::SigmaType;
 use ergo_ser::sigma_value::SigmaValue;
 
@@ -343,6 +343,24 @@ pub(in crate::evaluator) fn eval_select_field(
     field_idx: u8,
     cx: &mut EvalCtx<'_>,
 ) -> Result<Value, EvalError> {
+    if let (
+        1,
+        Expr::Op(IrNode {
+            opcode: 0xC7,
+            payload: Payload::One(box_expr),
+        }),
+    ) = (field_idx, input)
+    {
+        if cx.can_skip_storage() {
+            let height = cx.inline_op(|cx| {
+                super::box_context::creation_info(box_expr, cx, |height, _, _| {
+                    Value::Int(height as i32)
+                })
+            })?;
+            add_cost(cx.cost, 0x8C)?;
+            return Ok(height);
+        }
+    }
     let tuple = cx.eval_expr(input)?;
     // Scala v6.0.2 transformers.scala:298-299 charges after receiver evaluation.
     add_cost(cx.cost, 0x8C)?;
@@ -382,6 +400,22 @@ pub(in crate::evaluator) fn eval_func_value(
     env: &Env,
     cost: &mut CostAccumulator,
 ) -> Result<Value, EvalError> {
+    check_func_value(args, cost)?;
+    let params: Vec<u32> = args.iter().map(|(id, _)| *id).collect();
+    let (param_types, body) = crate::evaluator::static_types::func_parts(args, body);
+    Ok(Value::Func(std::rc::Rc::new(Closure {
+        captured_env: env.clone(),
+        params,
+        param_types,
+        body,
+    })))
+}
+
+/// Charge and validate a function literal, including one used immediately.
+pub(super) fn check_func_value(
+    args: &[(u32, Option<SigmaType>)],
+    cost: &mut CostAccumulator,
+) -> Result<(), EvalError> {
     add_cost(cost, 0xD9)?;
     // Scala `FuncValue.eval` (values.scala:1040-1056): after charging the
     // fixed cost, `if (args.length == 1) <closure> else syntax.error(...)`.
@@ -394,14 +428,7 @@ pub(in crate::evaluator) fn eval_func_value(
             "FuncValue must have exactly 1 argument",
         ));
     }
-    let params: Vec<u32> = args.iter().map(|(id, _)| *id).collect();
-    let (param_types, body) = crate::evaluator::static_types::func_parts(args, body);
-    Ok(Value::Func(std::rc::Rc::new(Closure {
-        captured_env: env.clone(),
-        params,
-        param_types,
-        body,
-    })))
+    Ok(())
 }
 
 /// Scala `FuncValue.eval` closures run `Value.checkType(argTpe, vArg)`

@@ -1,8 +1,9 @@
 //! Runtime values already built from stored ones during an evaluation.
 //!
 //! The reference materializes a constant, a context variable, a register or a
-//! box's bytes once and hands out the same object at every read. The values built here are kept for one evaluation (the
-//! [`super::static_types::Scope`] at its root) and shared by every read.
+//! box's bytes once and hands out the same object at every read. The values
+//! built here are shared for one evaluation (the [`super::static_types::Scope`]
+//! at its root).
 //!
 //! A value is found by the address of what it was built from. The context, the
 //! constants and the evaluated tree are borrowed, unmoved, for the whole
@@ -14,10 +15,12 @@ use std::collections::HashMap;
 
 use ergo_ser::sigma_value::SigmaValue;
 
+use super::cache::AddressMap;
 use super::types::{EvalBox, EvalError, Value};
 
 /// What was read from the storage at an address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub(crate) enum Slot {
     /// A stored value itself: a constant, a variable or a register.
     Stored,
@@ -31,7 +34,7 @@ pub(crate) enum Slot {
     Headers,
 }
 
-type Built = HashMap<(usize, Slot), Value>;
+type Built = AddressMap<(usize, Slot), Value>;
 
 /// A collection by its storage and the items shown of it.
 type View = (usize, u32, u32);
@@ -39,27 +42,49 @@ type View = (usize, u32, u32);
 /// Collections kept as lists at most.
 const MAX_LISTED: usize = 1 << 10;
 
+/// The maps may keep small bucket arrays between evaluations, never keys or
+/// values. Limit both retained space per worker and the cost of clearing them
+/// after a much smaller script.
+const REUSE_CAPACITY: usize = 128;
+
+#[derive(Default)]
+struct Cache {
+    built: Built,
+    /// An entry holds the collection, so its address names no other.
+    listed: AddressMap<View, (Value, Value)>,
+    active: bool,
+}
+
 thread_local! {
-    /// Values of the evaluation in progress; `None` outside one.
-    static BUILT: RefCell<Option<Built>> = const { RefCell::new(None) };
-    /// Collections and their items as a list, during an evaluation. An entry
-    /// holds the collection, so its address names no other.
-    static LISTED: RefCell<HashMap<View, (Value, Value)>> = RefCell::default();
+    static CACHE: RefCell<Cache> = RefCell::default();
 }
 
 /// Start keeping values.
 pub(super) fn begin() {
-    BUILT.with(|b| *b.borrow_mut() = Some(Built::new()));
+    CACHE.with(|c| c.borrow_mut().active = true);
     super::helpers::keep_templates(true);
     super::cost::keep_proof_trees(true);
 }
 
 /// Drop the values kept.
 pub(super) fn end() {
-    // Dropping a value can run other code; do it outside the borrow.
-    let built = BUILT.with(|b| b.borrow_mut().take());
-    drop(built);
-    drop(LISTED.with(|l| std::mem::take(&mut *l.borrow_mut())));
+    // Dropping a value can run other code. Leave an inactive, empty cache in
+    // its place and release all references outside the borrow.
+    CACHE.with(|c| {
+        let mut cache = c.take();
+        cache.active = false;
+        if cache.built.capacity() > REUSE_CAPACITY {
+            cache.built = Built::default();
+        } else {
+            cache.built.clear();
+        }
+        if cache.listed.capacity() > REUSE_CAPACITY {
+            cache.listed = AddressMap::default();
+        } else {
+            cache.listed.clear();
+        }
+        c.replace(cache);
+    });
     super::helpers::keep_templates(false);
     super::cost::keep_proof_trees(false);
 }
@@ -71,18 +96,15 @@ pub(crate) fn once<T: ?Sized>(
     build: impl FnOnce() -> Result<Value, EvalError>,
 ) -> Result<Value, EvalError> {
     let key = (source as *const T as *const () as usize, slot);
-    let known = BUILT.with(|b| {
-        b.borrow()
-            .as_ref()
-            .and_then(|built| built.get(&key).cloned())
-    });
+    let known = CACHE.with(|c| c.borrow().built.get(&key).cloned());
     if let Some(value) = known {
         return Ok(value);
     }
     let value = build()?;
-    BUILT.with(|b| {
-        if let Some(built) = b.borrow_mut().as_mut() {
-            built.insert(key, value.clone());
+    CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.active {
+            cache.built.insert(key, value.clone());
         }
     });
     Ok(value)
@@ -91,21 +113,22 @@ pub(crate) fn once<T: ?Sized>(
 /// The list of the items of `coll`, whose `view` this is, built by `build` at
 /// the first use.
 pub(crate) fn listed(coll: &Value, view: View, build: impl FnOnce() -> Value) -> Value {
-    let known = LISTED.with(|l| l.borrow().get(&view).map(|(_, list)| list.clone()));
+    let known = CACHE.with(|c| c.borrow().listed.get(&view).map(|(_, list)| list.clone()));
     if let Some(list) = known {
         return list;
     }
     let list = build();
-    if BUILT.with(|b| b.borrow().is_some()) {
-        let entry = (coll.clone(), list.clone());
-        let full = LISTED.with(|l| {
-            let mut l = l.borrow_mut();
-            let full = (l.len() >= MAX_LISTED).then(|| std::mem::take(&mut *l));
-            l.insert(view, entry);
-            full
-        });
-        drop(full);
-    }
+    let full = CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if !cache.active {
+            return None;
+        }
+        let listed = &mut cache.listed;
+        let full = (listed.len() >= MAX_LISTED).then(|| std::mem::take(listed));
+        listed.insert(view, (coll.clone(), list.clone()));
+        full
+    });
+    drop(full);
     list
 }
 
@@ -151,7 +174,7 @@ pub(crate) fn of_box<T: ?Sized>(
 #[derive(Debug)]
 pub struct InlineBox {
     data: EvalBox,
-    built: RefCell<Built>,
+    built: RefCell<HashMap<(usize, Slot), Value>>,
 }
 
 /// Bytes counted for a box value (see `crate::policy`), about what it holds.
@@ -216,6 +239,58 @@ mod tests {
         let third = stored(&source, bytes).unwrap();
         let fourth = stored(&source, bytes).unwrap();
         assert_ne!(storage(&third), storage(&fourth));
+    }
+
+    #[test]
+    fn only_empty_buckets_survive_the_outer_scope() {
+        use crate::evaluator::static_types::Scope;
+
+        let source = SigmaValue::Str("shared address".into());
+        let before = crate::policy::live_bytes();
+        let capacity = CACHE.with(|cache| {
+            let _scope = Scope::enter();
+            let first = stored(&source, bytes).unwrap();
+            let view = storage(&first);
+            let _ = listed(&first, view, || Value::Int(1));
+            {
+                let _nested = Scope::enter();
+                assert_eq!(listed(&first, view, || panic!()), Value::Int(1));
+            }
+            assert_eq!(storage(&stored(&source, || panic!()).unwrap()), view);
+            let cache = cache.borrow();
+            (cache.built.capacity(), cache.listed.capacity())
+        });
+        assert_eq!(crate::policy::live_bytes(), before);
+        CACHE.with(|cache| {
+            let cache = cache.borrow();
+            assert!(!cache.active && cache.built.is_empty() && cache.listed.is_empty());
+            assert_eq!((cache.built.capacity(), cache.listed.capacity()), capacity);
+        });
+        let _scope = Scope::enter();
+        assert_eq!(
+            stored(&source, || Ok(Value::Int(2))).unwrap(),
+            Value::Int(2)
+        );
+    }
+
+    #[test]
+    fn large_caches_are_released() {
+        let sources = vec![0u8; MAX_LISTED + 1];
+        begin();
+        for (i, source) in sources.iter().enumerate() {
+            let v = once(source, Slot::Stored, || Ok(Value::Int(i as i32))).unwrap();
+            listed(&v, (i, 0, 1), || v.clone());
+        }
+        // Reaching MAX_LISTED evicts the old lists even within this evaluation.
+        assert_eq!(listed(&Value::Unit, (0, 0, 1), || Value::Unit), Value::Unit);
+        for i in 1..=REUSE_CAPACITY {
+            listed(&Value::Unit, (i, 0, 1), || Value::Unit);
+        }
+        end();
+        CACHE.with(|c| {
+            assert_eq!(c.borrow().built.capacity(), 0);
+            assert_eq!(c.borrow().listed.capacity(), 0);
+        });
     }
 
     #[test]

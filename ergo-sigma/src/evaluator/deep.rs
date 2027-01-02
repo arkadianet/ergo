@@ -163,6 +163,14 @@ impl EvalDepth {
         self.level -= 1;
     }
 
+    /// One node evaluated. Check after leaving it, with the result still held.
+    #[inline]
+    pub(crate) fn finish_node(&mut self) -> Result<(), EvalError> {
+        self.leave();
+        crate::policy::spend(5)?;
+        Ok(())
+    }
+
     /// Whether the evaluation stopped for want of a larger stack, so that its
     /// result says nothing about the script.
     pub(crate) fn needs_more_stack(&self) -> bool {

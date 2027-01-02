@@ -278,8 +278,7 @@ impl<'e> Walk<'_, 'e> {
             },
             Waiting::EmptyBlocks(count) => {
                 for _ in 0..count {
-                    self.cx.depth.leave();
-                    crate::policy::spend(5)?;
+                    self.cx.depth.finish_node()?;
                 }
                 Ok(Step::Value(value))
             }
@@ -372,8 +371,7 @@ impl<'e> Walk<'_, 'e> {
 
     /// What [`eval_node`] does once an expression has a value.
     fn leave(&mut self, _expr: &'e Expr, value: Value) -> Result<Step<'e>, EvalError> {
-        self.cx.depth.leave();
-        crate::policy::spend(5)?;
+        self.cx.depth.finish_node()?;
         #[cfg(feature = "value-trace")]
         crate::value_trace::record(_expr, &value);
         Ok(Step::Value(value))

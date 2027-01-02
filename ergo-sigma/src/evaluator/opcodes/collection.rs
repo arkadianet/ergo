@@ -15,19 +15,19 @@
 
 use crate::evaluator::helpers::reject_sstring;
 use ergo_primitives::cost::JitCost;
-use ergo_ser::opcode::Expr;
+use ergo_ser::opcode::{Expr, IrNode, Payload};
 use ergo_ser::sigma_type::SigmaType;
 
 use super::super::cost::{add_cost, add_cost_per_item, collection_len};
 use super::super::dispatch::eval_expr;
 use super::super::eval_ctx::EvalCtx;
 use super::super::helpers::{
-    check_pair_depth, coll_elem_type, collection_to_values, concat_pairs, first_misfit,
-    infer_collection, list_of, new_list, take_pairs, values_to_collection, ArrayUse, Elements,
-    FuncVars,
+    check_pair_depth, coll_elem_type, collect_native, collection_to_values, concat_pairs,
+    first_misfit, infer_collection, list_of, new_list, sigma_type_to_coll_kind, take_pairs,
+    values_to_collection, ArrayUse, CollKind, Elements, FuncVars, FILTER_RESERVE,
 };
-use super::super::types::{BoxSource, CollItems, EvalError, Items, Value};
-use super::binding::{check_closure_arg, check_closure_result};
+use super::super::types::{BoxSource, CollItems, Env, EvalError, Items, Value};
+use super::binding::{check_closure_arg, check_func_value};
 use super::method_call::Rebuild;
 
 // 0xB1 SizeOf
@@ -315,62 +315,171 @@ fn take_default(
     }
 }
 
+/// A function consumed by this operation. A literal's body stays in the
+/// evaluated tree, with its node types already recorded. Only a function
+/// passed around as a value needs a separate, owned copy of its body.
+pub(super) enum Callback<'a> {
+    Literal {
+        captured: Env,
+        args: &'a [(u32, Option<SigmaType>)],
+        body: &'a Expr,
+    },
+    Evaluated(Value),
+}
+
+impl<'a> Callback<'a> {
+    pub(super) fn eval(expr: &'a Expr, cx: &mut EvalCtx<'_>) -> Result<Self, EvalError> {
+        if cx.can_inline() {
+            if let Expr::Op(IrNode {
+                opcode: 0xD9,
+                payload: Payload::FuncValue { args, body },
+            }) = expr
+            {
+                cx.inline_op(|cx| check_func_value(args, cx.cost))?;
+                return Ok(Self::Literal {
+                    captured: cx.env.clone(),
+                    args,
+                    body,
+                });
+            }
+        }
+        cx.eval_expr(expr).map(Self::Evaluated)
+    }
+
+    // Check the operand's class only after the per-item charge and receiver
+    // checks, just as for a function obtained by evaluating an expression.
+    fn prepare(&self, expected: &'static str) -> Result<Call<'_>, EvalError> {
+        let (captured, params, ids, body) = match self {
+            Self::Literal {
+                captured,
+                args,
+                body,
+            } => (captured, *args, std::slice::from_ref(&args[0].0), *body),
+            Self::Evaluated(Value::Func(f)) => {
+                (&f.captured_env, &*f.param_types, &*f.params, &*f.body)
+            }
+            Self::Evaluated(other) => {
+                return Err(EvalError::TypeError {
+                    expected,
+                    got: format!("{other:?}"),
+                })
+            }
+        };
+        Ok(Call {
+            body,
+            result_type: crate::evaluator::static_types::node_type(body),
+            vars: FuncVars { captured, params },
+            ids,
+            env: captured.clone(),
+            calls: 0,
+        })
+    }
+}
+
+/// One environment for the whole loop. Rebinding the parameter leaves
+/// captures of earlier invocations intact through Env's copy-on-write.
+struct Call<'a> {
+    body: &'a Expr,
+    result_type: Option<SigmaType>,
+    vars: FuncVars<'a>,
+    ids: &'a [u32],
+    env: Env,
+    calls: usize,
+}
+
+impl Call<'_> {
+    #[inline]
+    fn invoke(&mut self, arg: Value, cx: &mut EvalCtx<'_>) -> Result<Value, EvalError> {
+        self.check_arg(&arg, cx)?;
+        if let Some(id) = self.ids.first() {
+            self.env.insert(*id, arg);
+        }
+        self.eval_body(cx)
+    }
+
+    // Value.checkType on the argument precedes AddToEnvironment.
+    #[inline]
+    fn check_arg(&self, arg: &Value, cx: &mut EvalCtx<'_>) -> Result<(), EvalError> {
+        check_closure_arg(self.vars.params, arg, cx.ctx)?;
+        cx.cost.add(JitCost::from_jit(5))?;
+        #[cfg(feature = "cost-trace")]
+        crate::cost_trace::record("AddToEnv", 5, cx.cost.total().value());
+        Ok(())
+    }
+
+    fn eval_body(&mut self, cx: &mut EvalCtx<'_>) -> Result<Value, EvalError> {
+        self.calls += 1;
+        if self.calls == 2 {
+            crate::evaluator::static_types::repeated_call();
+        }
+        let result = eval_expr(
+            self.body,
+            cx.ctx,
+            cx.constants,
+            &mut self.env,
+            cx.depth,
+            cx.cost,
+            cx.trace,
+        )
+        .and_then(reject_sstring)?;
+        // The body's static type is the same on every invocation.
+        if let Some(tpe) = &self.result_type {
+            super::super::helpers::check_value_type(tpe, &result, cx.ctx.is_v3_ergo_tree())?;
+        }
+        Ok(result)
+    }
+}
+
 // 0xAF ForAll(collection, predicate)
 pub(in crate::evaluator) fn eval_forall(
     coll_expr: &Expr,
     pred_expr: &Expr,
     cx: &mut EvalCtx<'_>,
 ) -> Result<Value, EvalError> {
+    eval_quantifier(coll_expr, pred_expr, true, cx)
+}
+
+// 0xAE Exists(collection, predicate)
+pub(in crate::evaluator) fn eval_exists(
+    coll_expr: &Expr,
+    pred_expr: &Expr,
+    cx: &mut EvalCtx<'_>,
+) -> Result<Value, EvalError> {
+    eval_quantifier(coll_expr, pred_expr, false, cx)
+}
+
+fn eval_quantifier(
+    coll_expr: &Expr,
+    pred_expr: &Expr,
+    forall: bool,
+    cx: &mut EvalCtx<'_>,
+) -> Result<Value, EvalError> {
     let coll = cx.eval_expr(coll_expr)?;
     let n = collection_len(&coll, cx.ctx);
-    let pred = cx.eval_expr(pred_expr)?;
-    add_cost_per_item(cx.cost, 0xAF, n as u32)?;
-    let (_coll_kind, items) = Elements::of(coll, cx.ctx)?;
-    match pred {
-        Value::Func(f) => {
-            // One environment for every call: the body never mutates it and
-            // each call rebinds the parameter, so the captured values are
-            // not copied per element.
-            let mut call_env = f.captured_env.clone();
-            for item in items {
-                // Scala closure invocation: Value.checkType runs before
-                // the AddToEnvironment charge (see check_closure_param_types).
-                check_closure_arg(&f.param_types, &item, cx.ctx)?;
-                cx.cost.add(JitCost::from_jit(5))?;
-                #[cfg(feature = "cost-trace")]
-                crate::cost_trace::record("AddToEnv", 5, cx.cost.total().value());
-                if let Some(param_id) = f.params.first() {
-                    call_env.insert(*param_id, item);
-                }
-                let result = eval_expr(
-                    &f.body,
-                    cx.ctx,
-                    cx.constants,
-                    &mut call_env,
-                    cx.depth,
-                    cx.cost,
-                    cx.trace,
-                )
-                .and_then(reject_sstring)
-                .and_then(|r| check_closure_result(&f.body, r, cx.ctx))?;
-                match result {
-                    Value::Bool(false) => return Ok(Value::Bool(false)),
-                    Value::Bool(true) => {}
-                    _ => {
-                        return Err(EvalError::TypeError {
-                            expected: "Bool from ForAll predicate",
-                            got: format!("{result:?}"),
-                        })
-                    }
-                }
+    let pred = Callback::eval(pred_expr, cx)?;
+    let (opcode, expected, result_type) = if forall {
+        (0xAF, "Func for ForAll", "Bool from ForAll predicate")
+    } else {
+        (0xAE, "Func for Exists", "Bool from Exists predicate")
+    };
+    add_cost_per_item(cx.cost, opcode, n as u32)?;
+    let (_, items) = Elements::of(coll, cx.ctx)?;
+    let mut call = pred.prepare(expected)?;
+    for item in items {
+        // Unbox only predicates actually invoked, stopping at the first
+        // false for ForAll or the first true for Exists.
+        match call.invoke(item, cx)? {
+            Value::Bool(b) if b != forall => return Ok(Value::Bool(b)),
+            Value::Bool(_) => {}
+            other => {
+                return Err(EvalError::TypeError {
+                    expected: result_type,
+                    got: format!("{other:?}"),
+                })
             }
-            Ok(Value::Bool(true))
         }
-        _ => Err(EvalError::TypeError {
-            expected: "Func for ForAll",
-            got: format!("{pred:?}"),
-        }),
     }
+    Ok(Value::Bool(forall))
 }
 
 // 0xB5 Filter(collection, predicate)
@@ -381,7 +490,7 @@ pub(in crate::evaluator) fn eval_filter(
 ) -> Result<Value, EvalError> {
     let coll = cx.eval_expr(coll_expr)?;
     let n = collection_len(&coll, cx.ctx);
-    let pred = cx.eval_expr(pred_expr)?;
+    let pred = Callback::eval(pred_expr, cx)?;
     add_cost_per_item(cx.cost, 0xB5, n as u32)?;
     // Filter preserves the input's element type; capture before
     // `collection_to_values` consumes the carrier so the rebuild
@@ -397,69 +506,48 @@ pub(in crate::evaluator) fn eval_filter(
         let empty = new_list(&coll, CollItems::new(Vec::new()), elem_type.clone().into());
         (items, empty)
     });
-    let mut rows = Vec::new();
     let (coll_kind, items) = Elements::of(coll, cx.ctx)?;
-    match pred {
-        Value::Func(f) => {
-            let mut result = Vec::new();
-            // One environment for every call: the body never mutates it and
-            // each call rebinds the parameter, so the captured values are
-            // not copied per element.
-            let mut call_env = f.captured_env.clone();
-            for (row, item) in items.enumerate() {
-                // Scala closure invocation: Value.checkType runs before
-                // the AddToEnvironment charge (see check_closure_param_types).
-                check_closure_arg(&f.param_types, &item, cx.ctx)?;
-                cx.cost.add(JitCost::from_jit(5))?;
-                #[cfg(feature = "cost-trace")]
-                crate::cost_trace::record("AddToEnv", 5, cx.cost.total().value());
-                if let Some(param_id) = f.params.first() {
-                    call_env.insert(*param_id, item.clone());
-                }
-                let keep = eval_expr(
-                    &f.body,
-                    cx.ctx,
-                    cx.constants,
-                    &mut call_env,
-                    cx.depth,
-                    cx.cost,
-                    cx.trace,
-                )
-                .and_then(reject_sstring)
-                .and_then(|r| check_closure_result(&f.body, r, cx.ctx))?;
-                // The reference unboxes each invoked predicate result as Boolean.
-                // Empty collections never invoke the callback or perform this cast.
-                // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/transformers.scala#L123-L127
-                match keep {
-                    Value::Bool(true) if columns.is_some() => rows.push(row as u32),
-                    Value::Bool(true) => result.push(item),
-                    Value::Bool(false) => {}
-                    other => {
-                        return Err(EvalError::TypeError {
-                            expected: "Bool from Filter predicate",
-                            got: format!("{other:?}"),
-                        })
-                    }
-                }
-            }
-            let kept = match columns {
-                Some((items, like)) => {
-                    let kept = take_pairs(&items, &rows).unwrap_or_else(|| {
-                        rows.iter()
-                            .filter_map(|i| items.item(*i as usize))
-                            .collect()
-                    });
-                    new_list(&like, kept, elem_type.into())
-                }
-                None => keep_class.apply(values_to_collection(coll_kind, result, elem_type)?),
-            };
-            rebuild.finish(kept, cx.ctx)
-        }
-        _ => Err(EvalError::TypeError {
-            expected: "Func for Filter",
-            got: format!("{pred:?}"),
+    let mut call = pred.prepare("Func for Filter")?;
+    // Only invoked predicates are unboxed. Empty collections never perform
+    // this cast (transformers.scala:123-127).
+    let mut keep = |item| match call.invoke(item, cx)? {
+        Value::Bool(b) => Ok(b),
+        other => Err(EvalError::TypeError {
+            expected: "Bool from Filter predicate",
+            got: format!("{other:?}"),
         }),
-    }
+    };
+    let kept = if let Some((source, like)) = columns {
+        let mut rows = Vec::new();
+        for (row, item) in items.enumerate() {
+            if keep(item)? {
+                if rows.is_empty() {
+                    rows.reserve((n - row).min(FILTER_RESERVE));
+                }
+                rows.push(row as u32);
+            }
+        }
+        let kept = take_pairs(&source, &rows).unwrap_or_else(|| {
+            rows.iter()
+                .filter_map(|i| source.item(*i as usize))
+                .collect()
+        });
+        new_list(&like, kept, elem_type.into())
+    } else {
+        let filtered = items.filter_map(|item| {
+            keep(item.clone())
+                .map(|yes| yes.then_some(item))
+                .transpose()
+        });
+        let kept = match coll_kind {
+            CollKind::Box | CollKind::Tuple | CollKind::Token => {
+                values_to_collection(coll_kind, filtered.collect::<Result<_, _>>()?, elem_type)?
+            }
+            kind => collect_native(kind, filtered)?,
+        };
+        keep_class.apply(kept)
+    };
+    rebuild.finish(kept, cx.ctx)
 }
 
 // 0xB0 Fold(collection, zero, op) — left fold
@@ -474,54 +562,38 @@ pub(in crate::evaluator) fn eval_fold(
     let mut acc = cx.eval_expr(zero_expr).and_then(reject_sstring)?;
     // Value.checkType(zero, zeroV) (transformers.scala:227).
     crate::evaluator::static_types::check_node(zero_expr, &acc, cx.ctx.is_v3_ergo_tree())?;
-    let op = cx.eval_expr(op_expr)?;
+    let op = Callback::eval(op_expr, cx)?;
     add_cost_per_item(cx.cost, 0xB0, n as u32)?;
     let (_coll_kind, items) = Elements::of(coll, cx.ctx)?;
-    match op {
-        Value::Func(f) => {
-            // One environment for every call: the body never mutates it and
-            // each call rebinds the parameter, so the captured values are
-            // not copied per element.
-            let mut call_env = f.captured_env.clone();
-            for item in items {
-                // Scala closure invocation: Value.checkType runs before
-                // the AddToEnvironment charge (see check_closure_param_types).
-                // Fold's closure takes the (acc, item) pair.
-                let arg = Value::Tuple(Items::pair(acc, item));
-                check_closure_arg(&f.param_types, &arg, cx.ctx)?;
-                cx.cost.add(JitCost::from_jit(5))?;
-                #[cfg(feature = "cost-trace")]
-                crate::cost_trace::record("AddToEnv", 5, cx.cost.total().value());
-                // Fold function takes (acc, item) as a tuple via params
-                if f.params.len() >= 2 {
-                    let Value::Tuple(pair) = arg else {
-                        unreachable!()
-                    };
-                    call_env.insert(f.params[0], pair[0].clone());
-                    call_env.insert(f.params[1], pair[1].clone());
-                } else if f.params.len() == 1 {
-                    // Single param: receives (acc, item) as tuple
-                    call_env.insert(f.params[0], arg);
-                }
-                acc = eval_expr(
-                    &f.body,
-                    cx.ctx,
-                    cx.constants,
-                    &mut call_env,
-                    cx.depth,
-                    cx.cost,
-                    cx.trace,
-                )
-                .and_then(reject_sstring)
-                .and_then(|r| check_closure_result(&f.body, r, cx.ctx))?;
-            }
-            Ok(acc)
-        }
-        _ => Err(EvalError::TypeError {
-            expected: "Func for Fold",
-            got: format!("{op:?}"),
-        }),
+    let mut call = op.prepare("Func for Fold")?;
+    for (index, item) in items.enumerate() {
+        // A unary fold rebinds its argument on every call. It may have
+        // escaped into the accumulator or a closure, so reuse it only if
+        // this binding is its last owner.
+        let previous = match call.ids {
+            [id] if index != 0 => call.env.remove(id),
+            _ => None,
+        };
+        let pair = match previous {
+            Some(Value::Tuple(pair)) => pair.replace_pair(acc, item),
+            _ => Items::pair(acc, item),
+        };
+        acc = if let [first, second, ..] = call.ids {
+            // A prebuilt function can bind the two fields separately.
+            let arg = Value::Tuple(pair);
+            call.check_arg(&arg, cx)?;
+            let Value::Tuple(pair) = arg else {
+                unreachable!()
+            };
+            call.env.insert(*first, pair[0].clone());
+            call.env.insert(*second, pair[1].clone());
+            drop(pair);
+            call.eval_body(cx)?
+        } else {
+            call.invoke(Value::Tuple(pair), cx)?
+        };
     }
+    Ok(acc)
 }
 
 // 0xAD MapCollection(collection, mapper)
@@ -533,7 +605,7 @@ pub(in crate::evaluator) fn eval_map_collection(
 ) -> Result<Value, EvalError> {
     let coll = cx.eval_expr(coll_expr)?;
     let n = collection_len(&coll, cx.ctx);
-    let mapper = cx.eval_expr(mapper_expr)?;
+    let mapper = Callback::eval(mapper_expr, cx)?;
     add_cost_per_item(cx.cost, 0xAD, n as u32)?;
     // The node is typed by its mapper, rebuilt with it.
     let declared = match crate::evaluator::static_types::node_type(mapper_expr) {
@@ -546,9 +618,9 @@ pub(in crate::evaluator) fn eval_map_collection(
 /// Map an evaluated collection and closure after the caller's scheduled charge.
 /// `declared` is the item type of the call's static type, which selects the
 /// class of the result.
-pub(in crate::evaluator) fn map_values(
+pub(super) fn map_values(
     coll: Value,
-    mapper: Value,
+    mapper: Callback<'_>,
     declared: Option<ergo_ser::sigma_type::TypeRef>,
     cx: &mut EvalCtx<'_>,
 ) -> Result<Value, EvalError> {
@@ -561,154 +633,67 @@ pub(in crate::evaluator) fn map_values(
         && !matches!(&coll, Value::CollLegacyPair(_, _, None) | Value::Tokens(_))
         && !matches!(&coll, Value::CollGeneric(items, _) if items.is_one_array());
     let (_input_kind, items) = Elements::of(coll, cx.ctx)?;
-    match mapper {
-        Value::Func(f) => {
-            let mut result = Vec::new();
-            // One environment for every call: the body never mutates it and
-            // each call rebinds the parameter, so the captured values are
-            // not copied per element.
-            let mut call_env = f.captured_env.clone();
-            for item in items {
-                // Scala closure invocation: Value.checkType runs before
-                // the AddToEnvironment charge (see check_closure_param_types).
-                check_closure_arg(&f.param_types, &item, cx.ctx)?;
-                cx.cost.add(JitCost::from_jit(5))?;
-                #[cfg(feature = "cost-trace")]
-                crate::cost_trace::record("AddToEnv", 5, cx.cost.total().value());
-                if let Some(param_id) = f.params.first() {
-                    call_env.insert(*param_id, item);
-                }
-                result.push(
-                    eval_expr(
-                        &f.body,
-                        cx.ctx,
-                        cx.constants,
-                        &mut call_env,
-                        cx.depth,
-                        cx.cost,
-                        cx.trace,
-                    )
-                    .and_then(reject_sstring)
-                    .and_then(|r| check_closure_result(&f.body, r, cx.ctx))?,
-                );
-            }
-            let param_bindings = FuncVars {
-                captured: &f.captured_env,
-                params: &f.param_types,
-            };
-            let result = infer_collection(result, &f.body, &param_bindings, cx.constants)?;
-            // The reference's result has the mapper's declared item type
-            // (`MapCollection.tpe`, transformers.scala:43), whatever the
-            // items turned out to be; an array of objects takes them all.
-            let result = match (result, crate::evaluator::static_types::node_type(&f.body)) {
-                (Value::CollGeneric(items, _), Some(declared))
-                    if crate::evaluator::helpers::is_exact_type(&declared) =>
-                {
-                    Value::CollGeneric(items, declared.into())
-                }
-                (other, _) => other,
-            };
-            // Only PairOfCols.map leaves a Tuple2 array for pre-JIT append.
-            if (cx.ctx.activated_script_version as i8) < 2 && maps_pair_columns {
-                if let Value::CollGeneric(items, elem_type) = result {
-                    if matches!(elem_type.as_ref(), SigmaType::STuple(ts) if ts.len() == 2) {
-                        return Ok(Value::CollLegacyPair(items, elem_type, None));
-                    }
-                    return Ok(Value::CollGeneric(items, elem_type));
-                }
-            }
-            // `map` builds its result at an abstract element type: a
-            // primitive result is not a specialised collection, and the pairs
-            // of a two-column receiver land in one array.
-            let result = match result.into_generic_array() {
-                Value::CollGeneric(items, elem_type) if maps_pair_columns => {
-                    let one_array = Value::CollGeneric(items.in_one_array(), elem_type);
-                    // The array is built at the mapper's declared result type
-                    // (`MapCollection.tpe`, transformers.scala:43).
-                    match crate::evaluator::static_types::node_type(&f.body) {
-                        Some(declared) => {
-                            super::method_call::with_declared_pair(one_array, &declared)
-                        }
-                        None => one_array,
-                    }
-                }
-                other => other,
-            };
-            let result = match declared {
-                Some(item) => {
-                    super::method_call::with_item_type(item, result, maps_pair_columns, cx.ctx)?
-                }
-                None => result,
-            };
-            check_pair_depth(&result)?;
-            Ok(result)
+    let mut call = mapper.prepare("Func for MapCollection")?;
+    // A primitive body type is checked on every return, so there is no
+    // possibility of a later class mismatch. For other types keep the
+    // reference's inference and error order, including empty maps.
+    let kind = call.result_type.as_ref().and_then(sigma_type_to_coll_kind);
+    let mapped = items.map(|item| call.invoke(item, cx));
+    let result = match kind {
+        Some(
+            kind @ (CollKind::Byte
+            | CollKind::Short
+            | CollKind::Int
+            | CollKind::Long
+            | CollKind::Bool
+            | CollKind::SigmaProp),
+        ) => collect_native(kind, mapped)?,
+        _ => {
+            let result = mapped.collect::<Result<_, _>>()?;
+            infer_collection(result, call.body, &call.vars, cx.constants)?
         }
-        _ => Err(EvalError::TypeError {
-            expected: "Func for MapCollection",
-            got: format!("{mapper:?}"),
-        }),
-    }
-}
-
-// 0xAE Exists(collection, predicate)
-pub(in crate::evaluator) fn eval_exists(
-    coll_expr: &Expr,
-    pred_expr: &Expr,
-    cx: &mut EvalCtx<'_>,
-) -> Result<Value, EvalError> {
-    let coll = cx.eval_expr(coll_expr)?;
-    let n = collection_len(&coll, cx.ctx);
-    let pred = cx.eval_expr(pred_expr)?;
-    add_cost_per_item(cx.cost, 0xAE, n as u32)?;
-    let (_coll_kind, items) = Elements::of(coll, cx.ctx)?;
-    match pred {
-        Value::Func(f) => {
-            // One environment for every call: the body never mutates it and
-            // each call rebinds the parameter, so the captured values are
-            // not copied per element.
-            let mut call_env = f.captured_env.clone();
-            for item in items {
-                // Scala closure invocation: Value.checkType runs before
-                // the AddToEnvironment charge (see check_closure_param_types).
-                check_closure_arg(&f.param_types, &item, cx.ctx)?;
-                cx.cost.add(JitCost::from_jit(5))?;
-                #[cfg(feature = "cost-trace")]
-                crate::cost_trace::record("AddToEnv", 5, cx.cost.total().value());
-                if let Some(param_id) = f.params.first() {
-                    call_env.insert(*param_id, item);
-                }
-                let result = eval_expr(
-                    &f.body,
-                    cx.ctx,
-                    cx.constants,
-                    &mut call_env,
-                    cx.depth,
-                    cx.cost,
-                    cx.trace,
-                )
-                .and_then(reject_sstring)
-                .and_then(|r| check_closure_result(&f.body, r, cx.ctx))?;
-                // Deliberately match the reference's Boolean unboxing failure
-                // instead of treating a non-Boolean result as false.
-                // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/transformers.scala#L160-L164
-                match result {
-                    Value::Bool(true) => return Ok(Value::Bool(true)),
-                    Value::Bool(false) => {}
-                    other => {
-                        return Err(EvalError::TypeError {
-                            expected: "Bool from Exists predicate",
-                            got: format!("{other:?}"),
-                        })
-                    }
-                }
-            }
-            Ok(Value::Bool(false))
+    };
+    // The reference's result has the mapper's declared item type
+    // (`MapCollection.tpe`, transformers.scala:43), whatever the
+    // items turned out to be; an array of objects takes them all.
+    let result = match (result, call.result_type.clone()) {
+        (Value::CollGeneric(items, _), Some(declared))
+            if crate::evaluator::helpers::is_exact_type(&declared) =>
+        {
+            Value::CollGeneric(items, declared.into())
         }
-        _ => Err(EvalError::TypeError {
-            expected: "Func for Exists",
-            got: format!("{pred:?}"),
-        }),
+        (other, _) => other,
+    };
+    // Only PairOfCols.map leaves a Tuple2 array for pre-JIT append.
+    if (cx.ctx.activated_script_version as i8) < 2 && maps_pair_columns {
+        if let Value::CollGeneric(items, elem_type) = result {
+            if matches!(elem_type.as_ref(), SigmaType::STuple(ts) if ts.len() == 2) {
+                return Ok(Value::CollLegacyPair(items, elem_type, None));
+            }
+            return Ok(Value::CollGeneric(items, elem_type));
+        }
     }
+    // `map` builds its result at an abstract element type: a
+    // primitive result is not a specialised collection, and the pairs
+    // of a two-column receiver land in one array.
+    let result = match result.into_generic_array() {
+        Value::CollGeneric(items, elem_type) if maps_pair_columns => {
+            let one_array = Value::CollGeneric(items.in_one_array(), elem_type);
+            // The array is built at the mapper's declared result type
+            // (`MapCollection.tpe`, transformers.scala:43).
+            match &call.result_type {
+                Some(declared) => super::method_call::with_declared_pair(one_array, declared),
+                None => one_array,
+            }
+        }
+        other => other,
+    };
+    let result = match declared {
+        Some(item) => super::method_call::with_item_type(item, result, maps_pair_columns, cx.ctx)?,
+        None => result,
+    };
+    check_pair_depth(&result)?;
+    Ok(result)
 }
 
 // 0xB3 Append(left, right) — concatenate two collections

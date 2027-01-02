@@ -1038,11 +1038,6 @@ fn visit_type_puts(
         Type(&'t SigmaType),
         Byte,
     }
-    // The type writer decides what can be written (depth, counts, codes).
-    let mut w = ergo_primitives::writer::VlqWriter::new();
-    ergo_ser::sigma_type::write_type(&mut w, tpe).map_err(|_| {
-        EvalError::RuntimeException("TypeSerializer.serialize: type too large for wire format")
-    })?;
     // `SEmbeddable`: written inside the code of the type that holds it.
     let embeddable = |t: &SigmaType| {
         matches!(
@@ -1058,6 +1053,18 @@ fn visit_type_puts(
                 | T::SUnsignedBigInt
         )
     };
+    let in_code =
+        |elem: &T| embeddable(elem) || matches!(elem, T::SColl(inner) if embeddable(inner));
+    // These descriptors always fit in one type code. Avoid a scratch
+    // serialization and two traversal stacks just to charge that byte.
+    if embeddable(tpe) || matches!(tpe, T::SColl(e) | T::SOption(e) if in_code(e)) {
+        return charge(1);
+    }
+    // The type writer decides what can be written (depth, counts, codes).
+    let mut w = ergo_primitives::writer::VlqWriter::new();
+    ergo_ser::sigma_type::write_type(&mut w, tpe).map_err(|_| {
+        EvalError::RuntimeException("TypeSerializer.serialize: type too large for wire format")
+    })?;
     let mut pending = vec![Put::Type(tpe)];
     while let Some(put) = pending.pop() {
         let Put::Type(t) = put else {
@@ -1072,9 +1079,7 @@ fn visit_type_puts(
                 charge(3 + name.len() as u64)?;
             }
             T::SColl(elem) | T::SOption(elem) => {
-                let in_code =
-                    embeddable(elem) || matches!(&**elem, T::SColl(inner) if embeddable(inner));
-                if !in_code {
+                if !in_code(elem) {
                     pending.push(Put::Type(elem));
                 }
             }
