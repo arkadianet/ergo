@@ -55,6 +55,10 @@ node_name = "my-ergo-node"
 # nipopow_bootstrap = false
 
 [peers]
+# Set true on both peers to compress bulk block replies with Zstd.
+# Set false (the default) to disable both sending and receiving. Restart to apply.
+# block_compression = false
+
 # Current defaults: target 96 outbound peers, 256 inbound budget
 # (independent `max_inbound` key), 384 total-connection ceiling.
 target_outbound = 96

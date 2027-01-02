@@ -140,6 +140,22 @@ ergo_bans {bans}
 # HELP ergo_known_addrs Address-book pool size.
 # TYPE ergo_known_addrs gauge
 ergo_known_addrs {known_addrs}
+# HELP ergo_p2p_block_reply_wire_bytes_total Framed bytes of eligible block replies, including plain replies.
+# TYPE ergo_p2p_block_reply_wire_bytes_total counter
+ergo_p2p_block_reply_wire_bytes_total{{direction=\"in\"}} {wire_bytes_in}
+ergo_p2p_block_reply_wire_bytes_total{{direction=\"out\"}} {wire_bytes_out}
+# HELP ergo_p2p_block_reply_saved_bytes_total Bytes saved against standard framing for the same block replies.
+# TYPE ergo_p2p_block_reply_saved_bytes_total counter
+ergo_p2p_block_reply_saved_bytes_total{{direction=\"in\"}} {saved_bytes_in}
+ergo_p2p_block_reply_saved_bytes_total{{direction=\"out\"}} {saved_bytes_out}
+# HELP ergo_p2p_block_reply_compressed_total Eligible block replies sent or received compressed.
+# TYPE ergo_p2p_block_reply_compressed_total counter
+ergo_p2p_block_reply_compressed_total{{direction=\"in\"}} {compressed_in}
+ergo_p2p_block_reply_compressed_total{{direction=\"out\"}} {compressed_out}
+# HELP ergo_p2p_block_reply_plain_total Eligible block replies sent or received uncompressed.
+# TYPE ergo_p2p_block_reply_plain_total counter
+ergo_p2p_block_reply_plain_total{{direction=\"in\"}} {plain_in}
+ergo_p2p_block_reply_plain_total{{direction=\"out\"}} {plain_out}
 # HELP ergo_solutions_accepted_total Mining solutions accepted since boot.
 # TYPE ergo_solutions_accepted_total counter
 ergo_solutions_accepted_total {solutions_accepted}
@@ -218,6 +234,14 @@ ergo_disk_total_bytes {disk_total_bytes}
         orphan_headers = g.orphan_headers,
         bans = g.bans,
         known_addrs = g.known_addrs,
+        wire_bytes_in = g.block_replies_in.wire_bytes,
+        wire_bytes_out = g.block_replies_out.wire_bytes,
+        saved_bytes_in = g.block_replies_in.saved_bytes,
+        saved_bytes_out = g.block_replies_out.saved_bytes,
+        compressed_in = g.block_replies_in.compressed,
+        compressed_out = g.block_replies_out.compressed,
+        plain_in = g.block_replies_in.plain,
+        plain_out = g.block_replies_out.plain,
         solutions_accepted = g.solutions_accepted,
         solutions_invalid_pow = g.solutions_invalid_pow,
         solutions_stale_parent = g.solutions_stale_parent,

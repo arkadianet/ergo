@@ -30,6 +30,7 @@ pub(super) fn cfg_with_mode(
         data_dir: std::env::temp_dir().join("ergo-mode-label-cfg"),
         known_peers: vec!["127.0.0.1:1".parse().unwrap()],
         allow_local: false,
+        block_compression: false,
         peer_limits: PeerLimits::default(),
         bind_addr: None,
         declared_addr: None,

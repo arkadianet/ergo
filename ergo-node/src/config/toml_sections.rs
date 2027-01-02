@@ -507,6 +507,7 @@ pub(super) struct TomlPeers {
     /// other node's dial pool. Operator-configured `[peers] known`
     /// entries are dialable regardless of this setting.
     pub(super) allow_local: Option<bool>,
+    pub(super) block_compression: Option<bool>,
 }
 
 /// `[sync]` TOML section: tunables for the download pipeline.

@@ -1,4 +1,5 @@
 mod api_key;
+mod block_compression;
 #[path = "../common/mod.rs"]
 mod common;
 mod identity_live_refresh;

@@ -635,6 +635,19 @@ mod tests {
     }
 }
 
+/// Complete bulk transaction-section and extension replies since startup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ApiBlockReplyCounters {
+    /// Bytes on the wire, including framing and plain fallbacks.
+    pub wire_bytes: u64,
+    /// Difference from sending all these replies as code 33.
+    pub saved_bytes: u64,
+    /// Number of compressed frames.
+    pub compressed: u64,
+    /// Number of standard frames.
+    pub plain: u64,
+}
+
 /// Live subsystem gauges for `/metrics` (issue #257 attribution work).
 /// Sourced from the delivery tracker, orphan buffer, peer manager, and
 /// the mining solution verdict counters. All monotonic-ish sizes; values
@@ -659,6 +672,10 @@ pub struct ApiSyncGauges {
     pub bans: u64,
     /// Address-book pool size.
     pub known_addrs: u64,
+    /// Bulk block replies received.
+    pub block_replies_in: ApiBlockReplyCounters,
+    /// Bulk block replies sent.
+    pub block_replies_out: ApiBlockReplyCounters,
     /// Mining solutions verified as `accepted` since boot.
     pub solutions_accepted: u64,
     /// Solutions rejected as invalid PoW since boot.

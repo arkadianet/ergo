@@ -76,6 +76,53 @@ at that point. The oracle records both states separately. Reproduction and
 the exact production storage/serving seams are documented in
 [the pinned oracle archive](https://github.com/arkadianet/ergo/tree/ba2ac17932c8ca818594f110b5b25e9c07ac6dba/scripts/jvm_section_oracle/README.md).
 
+### Optional block reply compression
+
+Set `block_compression = true` under `[peers]` on both ends and restart to
+opt in. It defaults to false. This can save transfer time on a limited link
+and cost extra CPU and latency on a fast one. The
+[peer counters](metrics.md#peers-and-downloads) measure traffic before
+block validation.
+
+The handshake feature and message envelope share the
+[provisional byte `P2P_EXTENSION_ID`](../ergo-p2p/src/lib.rs) in two separate
+registries. The handshake feature body is ASCII `ERGO-EX`, revision byte
+`01`, then one or more `(id: u8, version: u8)` pairs through the end of the
+feature. Both fields are nonzero and IDs strictly increase. The offer for
+compression alone is `45 52 47 4f 2d 45 58 01 01 01`. Unknown pairs are
+ignored. Duplicate features, malformed lists and unknown list revisions
+disable negotiation. Only identical pairs in the two handshakes on this
+socket count. Reconnecting starts over. Peer gossip, software names and
+software versions play no part.
+
+For pair `(1, 1)`, the envelope uses normal framing and its normal checksum
+over the complete payload.
+
+| Bytes | Meaning |
+| --- | --- |
+| 0–1 | Extension ID `01`, version `01` |
+| 2–5 | Original payload length, unsigned 32-bit big-endian |
+| 6–end | One Zstd frame containing exactly the original code 33 payload |
+
+The sender uses level 1 without a dictionary. The frame must have its own
+checksum, a matching content size, dictionary ID zero and a window no larger
+than 2,048,576 bytes. The decoded payload must start with type 102 (block
+transactions) or 108 (extension), declare 2–400 sections, be
+4,096–2,048,576 bytes long and fit in
+`max(65,536, 128 × encoded payload length)` bytes. The complete envelope
+must be strictly shorter than the original payload. Trailing data and
+concatenated frames are rejected. An unnegotiated envelope closes the
+connection without a score penalty. A malformed compression envelope after
+negotiation counts as misbehavior.
+
+Code 33 remains valid on every connection. Senders use it for Scala 6.0.9,
+older or disabled peers, single sections, unsupported types, out-of-range
+sizes, insufficient savings, and when both encoder workers are busy.
+Requests are unchanged. The receiver checks the outer checksum, admits
+the decoded allocation, and restores code 33 before the normal throttle,
+parser and section checks.
+Queue and serving limits continue to use uncompressed sizes.
+
 ### Sync and API behavior
 
 Header admission enforces Scala's fatal rule 209 (`hdrTooOld`): a child's

@@ -5,15 +5,15 @@ use axum::http::{Request, StatusCode};
 use ergo_api::server::{router_with_mempool_and_security, ServerCtx};
 use ergo_api::traits::NodeReadState;
 use ergo_api::types::{
-    ApiHealth, ApiInfo, ApiMempoolSummary, ApiMempoolTransaction, ApiMempoolTransactions, ApiPeer,
-    ApiStatus, ApiSyncGauges, ApiSyncStatus, ApiTip,
+    ApiBlockReplyCounters, ApiHealth, ApiInfo, ApiMempoolSummary, ApiMempoolTransaction,
+    ApiMempoolTransactions, ApiPeer, ApiStatus, ApiSyncGauges, ApiSyncStatus, ApiTip,
 };
 use ergo_api::NoopNodeAdmin;
 use ergo_ser::address::NetworkPrefix;
 use tower::ServiceExt;
 
 /// Stub read view: `/metrics` reads only `info`, `status`,
-/// `mempool_summary`, and `sync_gauges` (trait-default zeros).
+/// `mempool_summary`, and `sync_gauges`.
 struct MetricsReadState;
 
 impl NodeReadState for MetricsReadState {
@@ -30,6 +30,23 @@ impl NodeReadState for MetricsReadState {
     }
     fn status(&self) -> ApiStatus {
         ApiStatus::default()
+    }
+    fn sync_gauges(&self) -> ApiSyncGauges {
+        ApiSyncGauges {
+            block_replies_in: ApiBlockReplyCounters {
+                wire_bytes: 51732,
+                saved_bytes: 8078,
+                compressed: 3,
+                plain: 5,
+            },
+            block_replies_out: ApiBlockReplyCounters {
+                wire_bytes: 21236,
+                saved_bytes: 3015,
+                compressed: 2,
+                plain: 1,
+            },
+            ..Default::default()
+        }
     }
     fn tip(&self) -> ApiTip {
         unreachable!()
@@ -99,8 +116,8 @@ async fn metrics_renders_subsystem_gauge_series() {
         .await
         .unwrap();
     let text = String::from_utf8(body.to_vec()).unwrap();
-    // Trait-default gauges are all zeros; the handler must still render
-    // every series (a missing line is the regression this test pins).
+    // The handler must render zero gauges too. Distinct reply counters
+    // catch swapped directions and wrong names.
     let zeros = ApiSyncGauges::default();
     assert_eq!(zeros.dl_late_acceptable, 0);
 
@@ -114,6 +131,14 @@ async fn metrics_renders_subsystem_gauge_series() {
         "ergo_orphan_headers 0",
         "ergo_bans 0",
         "ergo_known_addrs 0",
+        "ergo_p2p_block_reply_wire_bytes_total{direction=\"in\"} 51732",
+        "ergo_p2p_block_reply_wire_bytes_total{direction=\"out\"} 21236",
+        "ergo_p2p_block_reply_saved_bytes_total{direction=\"in\"} 8078",
+        "ergo_p2p_block_reply_saved_bytes_total{direction=\"out\"} 3015",
+        "ergo_p2p_block_reply_compressed_total{direction=\"in\"} 3",
+        "ergo_p2p_block_reply_compressed_total{direction=\"out\"} 2",
+        "ergo_p2p_block_reply_plain_total{direction=\"in\"} 5",
+        "ergo_p2p_block_reply_plain_total{direction=\"out\"} 1",
         "ergo_solutions_accepted_total 0",
         "ergo_solutions_invalid_pow_total 0",
         "ergo_solutions_stale_parent_total 0",

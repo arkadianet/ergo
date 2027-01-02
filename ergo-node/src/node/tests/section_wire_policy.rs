@@ -335,3 +335,156 @@ fn transactions_section_with_another_version_marker_is_not_admitted() {
         "honest copy stored as received"
     );
 }
+
+#[tokio::test]
+async fn compressed_extension_keeps_serve_cost_throttle_and_section_verification() {
+    use ergo_p2p::block_compression;
+    use ergo_p2p::connection::Connection;
+    use ergo_p2p::delivery::ModifierStatus;
+    use ergo_p2p::handshake::PeerFeature;
+    use ergo_primitives::{digest::ModifierId, writer::VlqWriter};
+    use ergo_ser::extension::{write_extension, Extension, ExtensionField};
+    use ergo_ser::modifier_id::{compute_section_id, TYPE_EXTENSION};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut serving = make_state(&dir.path().join("source.redb"));
+    let mut receiving = make_state(&dir.path().join("target.redb"));
+    let now = Instant::now();
+    let peer = test_peer();
+    let mut ids = Vec::new();
+    for header in [[7; 32], [8; 32]] {
+        let ext = Extension {
+            header_id: ModifierId::from_bytes(header),
+            fields: (0..36)
+                .map(|i| ExtensionField {
+                    key: [1, i],
+                    value: vec![3; 64],
+                })
+                .collect(),
+        };
+        let fields: Vec<_> = ext
+            .fields
+            .iter()
+            .map(|f| (f.key.as_slice(), f.value.as_slice()))
+            .collect();
+        let root = ergo_crypto::merkle::extension_root(&fields);
+        let id = compute_section_id(TYPE_EXTENSION, &header, &root);
+        let mut w = VlqWriter::new();
+        write_extension(&mut w, &ext).unwrap();
+        serving
+            .store
+            .store_block_section_typed(&id, &w.result(), TYPE_EXTENSION)
+            .unwrap();
+        ids.push(id);
+    }
+    let request = message::serialize_inv(&InvData {
+        type_id: TYPE_EXTENSION,
+        ids: ids.clone(),
+    })
+    .unwrap();
+    let before = serving.serve_throttle.remaining_bytes(peer, now);
+    let replies = handle_message(
+        &mut serving,
+        peer,
+        message::CODE_REQUEST_MODIFIER,
+        &request,
+        now,
+    );
+    let [Action::SendToPeer { code, payload, .. }] = replies.as_slice() else {
+        panic!("expected one extension reply")
+    };
+    assert_eq!(*code, message::CODE_MODIFIER);
+    assert_eq!(
+        before - serving.serve_throttle.remaining_bytes(peer, now),
+        payload.len() as u64
+    );
+    let packed = block_compression::encode(payload).unwrap();
+    let mut hs = receiving.our_handshake.clone();
+    hs.peer_spec
+        .features
+        .push(PeerFeature::P2pExtensions(vec![block_compression::V1]));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socket = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let mut sender = Connection::new(socket, receiving.magic);
+    let mut reader = Connection::after_handshake(
+        listener.accept().await.unwrap().0,
+        receiving.magic,
+        vec![],
+        &hs,
+        &hs,
+    );
+    sender
+        .send(message::CODE_P2P_EXTENSION, packed.clone())
+        .await
+        .unwrap();
+    let (frame, _charge) = reader
+        .read_frame_body_metered(&receiving.event_byte_budget)
+        .await
+        .unwrap();
+    assert_eq!(frame.code, message::CODE_MODIFIER);
+    assert_eq!(&frame.payload, payload);
+
+    // Only a real request can exempt the reply from the decoded byte cap.
+    fill_byte_window_leaving(&mut receiving, peer, now, packed.len() as u64 + 32);
+    assert!(refused_for_rate(
+        &mut receiving,
+        peer,
+        frame.code,
+        &frame.payload,
+        now
+    ));
+    receiving
+        .coordinator
+        .delivery_mut()
+        .request(peer, TYPE_EXTENSION, &ids, now);
+    let actions = handle_message(&mut receiving, peer, frame.code, &frame.payload, now);
+    assert!(!actions.iter().any(|a| matches!(a, Action::Penalize { .. })));
+    for id in ids {
+        assert_eq!(
+            receiving.coordinator.delivery().status(TYPE_EXTENSION, &id),
+            ModifierStatus::Received
+        );
+    }
+
+    // A valid Zstd checksum cannot authorize sections with the wrong IDs.
+    let another: SocketAddr = "127.0.0.1:9998".parse().unwrap();
+    let mut bad = message::deserialize_modifiers(&frame.payload).unwrap();
+    let wrong_ids = [[9; 32], [10; 32]];
+    for ((id, _), wrong) in bad.modifiers.iter_mut().zip(wrong_ids) {
+        *id = wrong;
+    }
+    let bad = message::serialize_modifiers(&bad).unwrap();
+    receiving
+        .coordinator
+        .delivery_mut()
+        .request(another, TYPE_EXTENSION, &wrong_ids, now);
+    sender
+        .send(
+            message::CODE_P2P_EXTENSION,
+            block_compression::encode(&bad).unwrap(),
+        )
+        .await
+        .unwrap();
+    let (frame, _charge) = reader
+        .read_frame_body_metered(&receiving.event_byte_budget)
+        .await
+        .unwrap();
+    let actions = handle_message(&mut receiving, another, frame.code, &frame.payload, now);
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::Penalize {
+            penalty: Penalty::Misbehavior,
+            ..
+        }
+    )));
+    assert_ne!(
+        receiving
+            .coordinator
+            .delivery()
+            .status(TYPE_EXTENSION, &wrong_ids[0]),
+        ModifierStatus::Received
+    );
+}

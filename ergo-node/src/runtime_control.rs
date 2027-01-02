@@ -108,6 +108,7 @@ impl RuntimeControl {
                 "max_inbound": config.peer_limits.max_inbound,
                 "max_connections": config.peer_limits.max_connections,
                 "allow_local": config.allow_local,
+                "block_compression": config.block_compression,
             },
             "sync": {
                 "download_window": config.download_window,

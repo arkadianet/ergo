@@ -534,6 +534,8 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
             orphan_headers: orphan_headers as u64,
             bans: bans as u64,
             known_addrs: known_addrs as u64,
+            block_replies_in: crate::metrics_counters::BLOCK_REPLIES_IN.snapshot(),
+            block_replies_out: crate::metrics_counters::BLOCK_REPLIES_OUT.snapshot(),
             solutions_accepted: solutions.0,
             solutions_invalid_pow: solutions.1,
             solutions_stale_parent: solutions.2,

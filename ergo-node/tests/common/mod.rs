@@ -38,6 +38,7 @@ pub fn make_test_config(data_dir: PathBuf) -> NodeConfig {
         data_dir,
         known_peers: vec![unreachable_peer],
         allow_local: false,
+        block_compression: false,
         peer_limits: PeerLimits::default(),
         bind_addr: None,
         declared_addr: None,
