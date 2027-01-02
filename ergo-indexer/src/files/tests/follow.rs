@@ -192,6 +192,115 @@ fn overflow_falls_back_and_a_tiny_budget_still_reaches_the_tip() -> Result<()> {
 }
 
 #[test]
+fn a_smaller_window_waits_for_both_tips_and_replaces_an_idle_view() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut chain = Branch::default();
+    chain.extend(4, TREE_A);
+    let feed = Feed::new(0);
+    let mut task = chain.follower(dir.path(), &feed)?;
+    feed.lower_memory_limit(0);
+    feed.lower_memory_limit(64 << 20);
+    assert!(!task.step(&chain, 2)?.caught_up);
+    assert!(task.memory() > 0);
+    chain.headers = 5;
+    assert!(task.step(&chain, 2)?.caught_up);
+    let publication = task.publication();
+    let before = publication.pin(&chain, 0)?.unwrap();
+    assert_eq!(before.layers().len(), 4);
+
+    chain.headers = 4;
+    assert!(task.step(&chain, 0)?.caught_up);
+    assert_eq!(task.memory(), 0);
+    let after = publication.pin(&chain, 0)?.unwrap();
+    assert!(after.layers().is_empty());
+    let old = before.lookup().transaction(2)?.unwrap();
+    assert_eq!(after.lookup().transaction(2)?.unwrap(), old);
+    chain.anchors.truncate(2);
+    chain.extend(4, TREE_B);
+    assert_eq!(task.step(&chain, 2)?.rolled_back, 2);
+    let fork = publication.pin(&chain, 0)?.unwrap();
+    assert_ne!(fork.lookup().transaction(2)?.unwrap(), old);
+    assert_eq!(after.lookup().transaction(2)?.unwrap(), old);
+    assert_eq!(before.lookup().transaction(2)?.unwrap(), old);
+    Ok(())
+}
+
+#[test]
+fn a_deferred_or_failed_trim_keeps_the_window_for_retry() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut chain = Branch::default();
+    chain.extend(4, TREE_A);
+    let feed = Feed::new(0);
+    let available = Arc::new(AtomicU32::new(0));
+    let space = available.clone();
+    let mut task = chain
+        .follower(dir.path(), &feed)?
+        .with_space_check(move |extra| {
+            if extra > 0 && space.load(Relaxed) == 0 {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            Ok(())
+        });
+    task.step(&chain, 4)?;
+    let bytes = task.memory();
+    let before = task.publication().pin(&chain, 0)?.unwrap();
+    let limit = before.layers().last().unwrap().memory();
+    feed.lower_memory_limit(limit);
+    task.step(&chain, 0)?;
+    assert_eq!(task.memory(), bytes);
+    assert!(Arc::ptr_eq(
+        &before,
+        &task.publication().pin(&chain, 0)?.unwrap()
+    ));
+    available.store(1, Relaxed);
+    crate::files::spill::FAIL_SNAPSHOT_AFTER.set(Some(0));
+    assert!(task.step(&chain, 0)?.caught_up);
+    assert!(Arc::ptr_eq(
+        &before,
+        &task.publication().pin(&chain, 0)?.unwrap()
+    ));
+    task.step(&chain, 0)?;
+    assert_eq!(task.memory(), bytes);
+    assert_eq!(task.tip(), chain.tip());
+    chain.extend(5, TREE_A);
+    task.step(&chain, 1)?;
+    assert_eq!(task.memory(), limit);
+    let after = task.publication().pin(&chain, 0)?.unwrap();
+    assert_eq!(after.layers().len(), 1);
+    assert_eq!(
+        after.lookup().transaction(0)?,
+        before.lookup().transaction(0)?
+    );
+    Ok(())
+}
+
+#[test]
+fn an_already_fitting_window_only_changes_future_admission() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut chain = Branch::default();
+    chain.extend(3, TREE_A);
+    let feed = Feed::new(0);
+    let mut task = chain
+        .follower(dir.path(), &feed)?
+        .with_space_check(|extra| {
+            assert_eq!(extra, 0);
+            Ok(())
+        });
+    task.step(&chain, 3)?;
+    let pin = task.publication().pin(&chain, 0)?.unwrap();
+    feed.lower_memory_limit(task.memory());
+    task.step(&chain, 0)?;
+    assert!(Arc::ptr_eq(
+        &pin,
+        &task.publication().pin(&chain, 0)?.unwrap()
+    ));
+    chain.extend(4, TREE_A);
+    assert!(task.step(&chain, 1)?.caught_up);
+    assert_eq!(task.memory(), 0);
+    Ok(())
+}
+
+#[test]
 fn followers_resume_at_durable_groups_and_merge_behind_an_old_reader() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut chain = Branch::default();

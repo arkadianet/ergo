@@ -232,6 +232,10 @@ impl Index {
         &self.window
     }
 
+    pub(super) fn lower_memory_limit(&mut self, bytes: usize) -> Result<bool> {
+        self.window.lower_memory_limit(bytes)
+    }
+
     pub fn apply(&mut self, genesis: &[Id], source: Applied<'_>) -> Result<()> {
         self.ready()?;
         self.window.apply(
@@ -253,14 +257,15 @@ impl Index {
         self.files.collect()
     }
 
+    /// Return whether the current window needs to be republished.
     pub(super) fn recover_spills(
         &mut self,
         snapshot: &impl super::Snapshot,
         genesis: &[Id],
         retract: Option<&mut View>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let dir = self.window.dir.as_deref();
-        Spill::recover(
+        let replaced = Spill::recover(
             &mut self.window.spill,
             dir,
             &*self.prefix,
@@ -270,7 +275,7 @@ impl Index {
         if let Some(view) = retract {
             Spill::recover(&mut view.spill, dir, &*view.prefix, snapshot, genesis)?;
         }
-        Ok(())
+        Ok(replaced)
     }
 
     fn ready(&self) -> Result<()> {

@@ -5,7 +5,7 @@ use super::{Anchor, Applied};
 use std::{
     collections::BTreeMap,
     sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
         Arc, Mutex, OnceLock,
     },
     thread::Thread,
@@ -46,6 +46,7 @@ impl Queue {
 struct Inner {
     queue: Mutex<Queue>,
     budget: usize,
+    memory_limit: AtomicUsize,
     wake: OnceLock<Thread>,
     offered: AtomicU64,
     used: AtomicU64,
@@ -67,12 +68,27 @@ impl Feed {
     pub fn new(budget: usize) -> Self {
         Self(Arc::new(Inner {
             budget,
+            memory_limit: AtomicUsize::new(usize::MAX),
             queue: Mutex::default(),
             wake: OnceLock::new(),
             offered: AtomicU64::new(0),
             used: AtomicU64::new(0),
             from_store: AtomicU64::new(0),
         }))
+    }
+
+    /// Request a smaller resident layer window once the follower reaches
+    /// the tip. The handoff queue has its own, independent byte budget.
+    pub fn lower_memory_limit(&self, bytes: usize) {
+        if self.0.memory_limit.fetch_min(bytes, Relaxed) > bytes {
+            if let Some(worker) = self.0.wake.get() {
+                worker.unpark();
+            }
+        }
+    }
+
+    pub(super) fn memory_limit(&self) -> usize {
+        self.0.memory_limit.load(Relaxed)
     }
 
     /// The caller is completing a successful apply. It can precede

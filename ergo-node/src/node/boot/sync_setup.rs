@@ -126,6 +126,7 @@ pub(super) struct SyncSetup {
     pub coordinator: SyncCoordinator,
     pub executor: SyncExecutor,
     pub indexer_handle: Option<Arc<dyn IndexerQuery>>,
+    pub indexer_tip_budget: Option<(ergo_indexer::files::Feed, usize)>,
     pub indexer_task_handle: Option<IndexerWorker>,
     pub indexer_event_observer:
         Option<Arc<crate::realtime_indexer_bridge::RealtimeIndexerObserver>>,
@@ -370,11 +371,17 @@ pub(super) fn setup(
     // spawned. `indexer_task_handle` is `Some` only when a task is live.
     let indexer_cancel = Arc::new(AtomicBool::new(false));
     let mut indexer_event_observer = None;
+    let mut indexer_tip_budget = None;
     let legacy = config.data_dir.join(&config.indexer_config.db_filename);
     let index_dir = ergo_indexer::files::directory(&legacy);
     let (indexer_handle, indexer_task_handle) = if config.indexer_config.enabled {
         use ergo_indexer::files::{Anchor, Feed, Service, Wire};
         let feed = Feed::new(32 << 20);
+        let budget = super::file_index_budget(config.redb_cache_budgets.indexer);
+        let memory = budget.bytes(at_tip);
+        if memory > budget.at_tip {
+            indexer_tip_budget = Some((feed.clone(), budget.at_tip));
+        }
         let offered = feed.clone();
         executor.set_index_feed(move |b| {
             offered.offer(
@@ -403,9 +410,7 @@ pub(super) fn setup(
                 .map(|(id, _)| id)
                 .collect(),
             keep: config.keep_versions,
-            // Honor the operator's existing setting for the retained
-            // layer budget, including a smaller at-tip allowance.
-            memory: config.redb_cache_budgets.indexer.bytes(at_tip),
+            memory,
             idle: Duration::from_millis(config.indexer_config.poll_idle_ms),
             feed,
             observer: indexer_event_observer
@@ -649,6 +654,7 @@ pub(super) fn setup(
         coordinator,
         executor,
         indexer_handle,
+        indexer_tip_budget,
         indexer_task_handle,
         indexer_event_observer,
         indexer_cancel,
