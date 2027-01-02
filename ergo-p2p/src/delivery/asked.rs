@@ -74,13 +74,6 @@ struct Open {
     given_up: bool,
 }
 
-/// A whole batch can time out together or across several adjacent ticks.
-/// Count at most one miss per delivery interval, regardless of batch size.
-struct QuietTimeout {
-    at: Instant,
-    repeated: bool,
-}
-
 struct PeerAsked {
     open: HashMap<ModifierKey, Open>,
     /// Every open request by number, oldest first.
@@ -91,7 +84,10 @@ struct PeerAsked {
     last_shrunk: Option<Instant>,
     /// When section data last arrived from the peer.
     progress: Option<Instant>,
-    quiet_timeout: Option<QuietTimeout>,
+    /// Message read cutoff of the last quiet timeout.
+    last_quiet_cutoff: Option<Instant>,
+    /// When the scheduler detected a repeated miss and paused refills.
+    paused_at: Option<Instant>,
     /// Number of the newest section request it has answered.
     answered: u64,
 }
@@ -105,7 +101,8 @@ impl Default for PeerAsked {
             window: START_WINDOW,
             last_shrunk: None,
             progress: None,
-            quiet_timeout: None,
+            last_quiet_cutoff: None,
+            paused_at: None,
             answered: 0,
         }
     }
@@ -114,7 +111,8 @@ impl Default for PeerAsked {
 impl PeerAsked {
     fn made_progress(&mut self, now: Instant) {
         self.progress = Some(now);
-        self.quiet_timeout = None;
+        self.last_quiet_cutoff = None;
+        self.paused_at = None;
     }
 
     fn stop_waiting(&mut self, key: &ModifierKey) {
@@ -302,7 +300,8 @@ impl Asked {
         }
     }
 
-    /// Section data is arriving from `peer`, though no section is complete.
+    /// Socket bytes can belong to any message. Count them as progress only
+    /// during an active section wait. A late answer still counts in `answered`.
     pub(super) fn note_progress(&mut self, peer: &PeerId, now: Instant) {
         if let Some(asked) = self.peers.get_mut(peer) {
             if asked.waiting != [0; 3] {
@@ -316,7 +315,7 @@ impl Asked {
         self.peers.get(peer)?.progress
     }
 
-    pub(super) fn note_section_timeout(&mut self, peer: &PeerId, now: Instant) {
+    pub(super) fn note_section_timeout(&mut self, peer: &PeerId, cutoff: Instant, now: Instant) {
         let Some(asked) = self.peers.get_mut(peer) else {
             return;
         };
@@ -324,32 +323,32 @@ impl Asked {
         // is still sending other sections or part of a large message.
         if asked
             .progress
-            .is_some_and(|at| now.saturating_duration_since(at) <= DELIVERY_TIMEOUT)
+            .is_some_and(|at| cutoff.saturating_duration_since(at) <= DELIVERY_TIMEOUT)
         {
             return;
         }
+        // A batch can time out across adjacent ticks. Count at most one
+        // miss per delivery interval, measured at the message read cutoff.
         let age = asked
-            .quiet_timeout
-            .as_ref()
-            .map(|miss| now.saturating_duration_since(miss.at));
+            .last_quiet_cutoff
+            .map(|last| cutoff.saturating_duration_since(last));
         if age.is_some_and(|age| age < DELIVERY_TIMEOUT) {
             return;
         }
+        asked.last_quiet_cutoff = Some(cutoff);
         // Allow time for the previous pause, another request and tick
-        // jitter. Two isolated misses far apart start separate histories.
-        asked.quiet_timeout = Some(QuietTimeout {
-            at: now,
-            repeated: age.is_some_and(|age| age <= DELIVERY_TIMEOUT * 4),
-        });
+        // jitter. If the cutoff jumps forward as the queue drains, an
+        // isolated miss leaves any current scheduling pause alone.
+        if age.is_some_and(|age| age <= DELIVERY_TIMEOUT * 4) {
+            asked.paused_at = Some(now);
+        }
     }
 
     pub(super) fn sections_paused(&self, peer: &PeerId, now: Instant) -> bool {
         self.peers
             .get(peer)
-            .and_then(|asked| asked.quiet_timeout.as_ref())
-            .is_some_and(|miss| {
-                miss.repeated && now.saturating_duration_since(miss.at) < DELIVERY_TIMEOUT
-            })
+            .and_then(|asked| asked.paused_at)
+            .is_some_and(|start| now.saturating_duration_since(start) < DELIVERY_TIMEOUT)
     }
 
     /// Sections of `type_id` that `peer` may still be asked for. A peer that

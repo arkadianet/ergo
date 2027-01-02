@@ -1986,6 +1986,40 @@ fn repeated_silent_windows_pause_fresh_buckets_without_penalizing() {
 }
 
 #[test]
+fn a_backlog_neither_causes_a_timeout_nor_consumes_the_pause() {
+    use ergo_p2p::delivery::DELIVERY_TIMEOUT;
+
+    let slow = peer(9030);
+    let fast = peer(9031);
+    let (mut coord, chain, sent) = quiet_section_rounds(1);
+    coord.request_missing_sections_bucketed(&chain, sent, &[slow]);
+    coord.last_modifier_got_time = Some(sent + Duration::from_secs(1));
+
+    // The second window is still open at the queue's read position, even
+    // though enough wall time has passed to forget the first miss.
+    let cutoff = sent + DELIVERY_TIMEOUT;
+    let now = cutoff + DELIVERY_TIMEOUT * 4;
+    coord.set_messages_read_to(Some(cutoff));
+    assert!(coord.check_timeouts(now, &[slow]).is_empty());
+    assert!(coord.delivery.inflight_count(&slow) > 0);
+
+    // Advancing through the queue uncovers a second consecutive miss.
+    // The scheduler should give the other peer a full interval from here.
+    let detected = now + Duration::from_secs(1);
+    coord.set_messages_read_to(Some(cutoff + Duration::from_secs(1)));
+    assert!(coord.check_timeouts(detected, &[slow]).is_empty());
+    assert_eq!(coord.delivery.inflight_count(&slow), 0);
+    coord.request_missing_sections_bucketed(&chain, detected, &[slow, fast]);
+    assert!(coord.delivery.inflight_count(&fast) > 0);
+    assert_eq!(coord.delivery.inflight_count(&slow), 0);
+    let expiry = detected + DELIVERY_TIMEOUT;
+    assert!(coord
+        .delivery
+        .sections_paused(&slow, expiry - Duration::from_millis(1)));
+    assert!(!coord.delivery.sections_paused(&slow, expiry));
+}
+
+#[test]
 fn quiet_sections_still_use_the_only_source_and_accept_late_answers() {
     let slow = peer(9030);
     let (mut coord, chain, now) = quiet_section_rounds(2);
@@ -1997,6 +2031,11 @@ fn quiet_sections_still_use_the_only_source_and_accept_late_answers() {
 
     let (mut coord, chain, now) = quiet_section_rounds(2);
     let (t, id) = coord.assembly.expected_section_ids(&mk32(1)).unwrap()[0];
+    // With no active waits, bytes on the socket could belong to any
+    // message. The outstanding late answer itself clears the pause.
+    assert!(coord.delivery.owes(t, &id, &slow));
+    coord.delivery.note_progress(&slow, now);
+    assert!(coord.delivery.sections_paused(&slow, now));
     let actions = coord.on_modifier_received(slow, t, id, vec![1], now);
     assert!(actions.iter().any(
         |a| matches!(a, Action::NoteDeliveryOutcome { peer, succeeded: true } if *peer == slow)

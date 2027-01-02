@@ -1076,7 +1076,8 @@ impl SyncCoordinator {
             if block_ids.iter().any(|key| {
                 ModifierTypeId::is_block_body_section(key.0) && !self.is_off_chain_section(key)
             }) {
-                self.delivery.note_section_timeout(failed_peer, read_to);
+                self.delivery
+                    .note_section_timeout(failed_peer, read_to, now);
             }
             // Hard vs soft: penalize only when at least one timed-out
             // block modifier is in the delivery tracker's `penalize` set
