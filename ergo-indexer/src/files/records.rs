@@ -280,6 +280,24 @@ impl SingleBox {
     }
 }
 
+// Keep a reordered batch within one spending lookup window, so grouping
+// outputs cannot split spends of the same transaction across windows.
+const SPEND_WINDOW: usize = 128;
+const _: () = assert!(SPEND_WINDOW <= u8::MAX as usize + 1);
+
+// Each item carries its unique destination in the original batch. Both
+// callers use at most SPEND_WINDOW slots. Walk cycles without a second buffer.
+fn restore_order<T, S>(values: &mut [T], slots: &mut [S], original: impl Fn(&S) -> u8) {
+    debug_assert_eq!(values.len(), slots.len());
+    for i in 0..slots.len() {
+        while usize::from(original(&slots[i])) != i {
+            let j = usize::from(original(&slots[i]));
+            values.swap(i, j);
+            slots.swap(i, j);
+        }
+    }
+}
+
 impl View {
     pub(super) fn outputs(
         &self,
@@ -325,14 +343,7 @@ impl View {
                 // Each hit adds one range, even on the full-transaction
                 // fallback. Return these to hit order, skipping unspent slots.
                 let added = &mut ranges[start..];
-                debug_assert_eq!(added.len(), hits.len());
-                for i in 0..hits.len() {
-                    while usize::from(hits[i].order) != i {
-                        let j = usize::from(hits[i].order);
-                        added.swap(i, j);
-                        hits.swap(i, j);
-                    }
-                }
+                restore_order(added, hits, |h| h.order);
             }
             Ok(())
         };
@@ -340,7 +351,7 @@ impl View {
         let mut pending = None;
         let mut used = 0;
         self.visit_spends(numbers, |slot, tx, ordinal| {
-            let hits = pending.get_or_insert_with(|| [Hit::default(); 128]);
+            let hits = pending.get_or_insert_with(|| [Hit::default(); SPEND_WINDOW]);
             hits[used] = Hit {
                 slot,
                 tx,
@@ -416,6 +427,35 @@ impl View {
             result.push(project(record));
         }
         Ok(result)
+    }
+
+    /// Transaction pages interleave old inputs with consecutive outputs.
+    /// Read by creation order to share directories, then give each result
+    /// back to its original slot, including repeated box numbers.
+    pub(super) fn transaction_boxes(
+        &self,
+        snapshot: &impl Snapshot,
+        numbers: &[u64],
+    ) -> Result<Vec<IndexedErgoBox>> {
+        if !(4..=SPEND_WINDOW).contains(&numbers.len())
+            || numbers.is_sorted()
+            || numbers.is_sorted_by(|a, b| a >= b)
+        {
+            return self.boxes(snapshot, numbers);
+        }
+        let mut slots = [0u8; SPEND_WINDOW];
+        let slots = &mut slots[..numbers.len()];
+        for (i, slot) in slots.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        slots.sort_unstable_by_key(|&slot| numbers[usize::from(slot)]);
+        let mut ordered = [0; SPEND_WINDOW];
+        for (&slot, n) in slots.iter().zip(&mut ordered) {
+            *n = numbers[usize::from(slot)];
+        }
+        let mut rows = self.boxes(snapshot, &ordered[..numbers.len()])?;
+        restore_order(&mut rows, slots, |&i| i);
+        Ok(rows)
     }
 
     pub fn boxes(&self, snapshot: &impl Snapshot, numbers: &[u64]) -> Result<Vec<IndexedErgoBox>> {

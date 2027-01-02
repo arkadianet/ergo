@@ -212,7 +212,7 @@ impl<S: Snapshot + Send + Sync + 'static> IndexerQuery for Queries<S> {
     fn transaction_boxes(&self, numbers: &[u64]) -> Answer<Vec<Option<IndexedBoxDto>>> {
         let p = self.pin()?;
         p.view
-            .boxes(&p.chain, numbers)
+            .transaction_boxes(&p.chain, numbers)
             .map(|rows| rows.into_iter().map(Some).collect())
             .map_err(failed)
     }
